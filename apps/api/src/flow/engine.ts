@@ -225,11 +225,10 @@ function predicateOf(conditions: FilterCondition[]): Expr {
  * "void-only branch") yields signal `false` rather than aborting the
  * run; failures on the data path still throw, attributed to the node.
  * A normal node with an inactive incoming signal still builds (and
- * validates) its frame but emits `false`. In full-run mode (target is
- * the output node — flow runs and exports) such a node contributes no
- * rows downstream: its frames are replaced with `limit(0)` versions
- * (schemas intact). Per-node previews always see the frame the node
- * would produce, inactive or not.
+ * validates) its frame but emits `false`. In full-run mode (flow runs
+ * and exports) such a node contributes no rows downstream: its frames
+ * are replaced with `limit(0)` versions (schemas intact). Per-node
+ * previews always see the frame the node would produce, inactive or not.
  *
  * Sink nodes (`insert`, `executeSql`) produce no frame: builds only
  * validate (insert) / queue a pending side effect, which
@@ -240,6 +239,7 @@ async function buildFrames(
   validated: ValidatedFlow,
   sources: FlowSources,
   targetNodeId: string,
+  runMode: boolean,
 ): Promise<BuiltFrames> {
   const { nodeById, incoming, topoOrder } = validated;
 
@@ -274,10 +274,6 @@ async function buildFrames(
       }
     }
   }
-
-  // Full-run mode (targeting the output node) vs per-node preview:
-  // inactive nodes suppress their output only in full-run mode.
-  const runMode = targetNodeId === validated.outputId;
 
   const frames = new Map<string, LazyFrame>();
   const nodeSchemas: Record<string, ColumnSchema[]> = {};
@@ -482,6 +478,22 @@ function frameForPreview(
   return frames.get(`${nodeId}#out`) ?? frames.get(`${nodeId}#matching`)!;
 }
 
+/**
+ * Node a full run/export previews when no per-node preview is requested:
+ * the first declared output, else the last data-producing node in topo
+ * order (an insert previews its would-be frame), else the last node
+ * overall (executeSql/logic-only flows). Undefined for an empty flow.
+ */
+function previewTargetId(validated: ValidatedFlow): string | undefined {
+  if (validated.outputId) return validated.outputId;
+  const { nodeById, topoOrder } = validated;
+  for (let i = topoOrder.length - 1; i >= 0; i--) {
+    const node = nodeById.get(topoOrder[i])!;
+    if (!isLogicKind(node.type) && node.type !== "executeSql") return node.id;
+  }
+  return topoOrder[topoOrder.length - 1];
+}
+
 export async function executeValidatedFlow(
   validated: ValidatedFlow,
   sources: FlowSources,
@@ -490,7 +502,14 @@ export async function executeValidatedFlow(
   const started = performance.now();
   const { nodeById } = validated;
 
-  const previewedNodeId = options.nodeId ?? validated.outputId;
+  // No explicit nodeId = full run: preview the flow's target node and
+  // execute sink side effects. An explicit nodeId (even the output) is a
+  // per-node preview: ancestors only, never any side effects.
+  const fullRun = options.nodeId === undefined;
+  const previewedNodeId = options.nodeId ?? previewTargetId(validated);
+  if (previewedNodeId === undefined) {
+    throw new FlowError(400, "Flow is empty — add a node to run it.");
+  }
   if (!nodeById.has(previewedNodeId)) {
     throw new FlowError(400, `Unknown node "${previewedNodeId}".`, previewedNodeId);
   }
@@ -499,6 +518,7 @@ export async function executeValidatedFlow(
     validated,
     sources,
     previewedNodeId,
+    fullRun,
   );
   const previewedLf = frameForPreview(validated, frames, previewedNodeId);
   const limit = clampPreviewLimit(options.previewLimit);
@@ -515,13 +535,13 @@ export async function executeValidatedFlow(
   }
 
   // Deferred sink side effects (insert writes + executeSql commands):
-  // execute only on a full run (target = output), after the preview collect
-  // has validated the data path, in topological order, and only for nodes
-  // whose dependency signal is active. Per-node previews and the
-  // download-export path (collectFlowFrame) never reach this code.
+  // execute only on a full run, after the preview collect has validated
+  // the data path, in topological order, and only for nodes whose
+  // dependency signal is active. Per-node previews and the download-export
+  // path (collectFlowFrame) never reach this code.
   const inserts: NonNullable<RunResponse["inserts"]> = {};
   const executes: NonNullable<RunResponse["executes"]> = {};
-  if (previewedNodeId === validated.outputId) {
+  if (fullRun) {
     for (const pending of pendingSideEffects) {
       if (signals[pending.nodeId] !== true) continue;
       if (pending.kind === "executeSql") {
@@ -619,20 +639,20 @@ export async function runFlow(
   return executeValidatedFlow(validated, sources, options);
 }
 
-/** Execute a flow to a full materialized frame (for download export). */
+/** Execute a flow to a full materialized frame (for download export). Never runs sink side effects. */
 export async function collectFlowFrame(
   flow: Parameters<typeof validateFlow>[0],
   sources: FlowSources,
 ): Promise<Frame> {
   const validated = validateFlow(flow, sources);
-  const { frames } = await buildFrames(validated, sources, validated.outputId);
+  const targetId = previewTargetId(validated);
+  if (targetId === undefined) {
+    throw new FlowError(400, "Flow is empty — nothing to export.");
+  }
+  const { frames } = await buildFrames(validated, sources, targetId, true);
   try {
-    return await frameForPreview(validated, frames, validated.outputId).collect();
+    return await frameForPreview(validated, frames, targetId).collect();
   } catch (err) {
-    throw new FlowError(
-      422,
-      `Output node "${validated.outputId}" failed during execution: ${detail(err)}`,
-      validated.outputId,
-    );
+    throw new FlowError(422, `Node "${targetId}" failed during execution: ${detail(err)}`, targetId);
   }
 }

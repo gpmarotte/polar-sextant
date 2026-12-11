@@ -188,22 +188,13 @@ function resultsHeightFromSizes(sizes: SplitterPaneSize[]): number | null {
   return Number.isFinite(height) && height > 0 ? height : null;
 }
 
-function seedOutputNode(): GraphNode {
-  return {
-    id: "output-1",
-    type: "flowNode",
-    position: { x: 420, y: 180 },
-    data: { kind: "output", flowData: {} },
-  };
-}
-
 interface RunErrorState {
   message: string;
   nodeId?: string;
 }
 
 export function App() {
-  const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([seedOutputNode()]);
+  const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
@@ -375,7 +366,7 @@ export function App() {
   );
 
   const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
-  const hasOutput = nodes.some((n) => n.data.kind === "output");
+  const hasNodes = nodes.length > 0;
 
   /** Output column names of a node (last run schema, else its source file), recursively. */
   const schemaOfNode = useCallback(
@@ -473,7 +464,6 @@ export function App() {
     if (!PALETTE_KINDS.includes(kind)) return;
     if (kind === "source" && uploads.length === 0) return;
     if ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0) return;
-    if (kind === "output" && nodes.some((n) => n.data.kind === "output")) return;
     const position = rfRef.current?.screenToFlowPosition({
       x: event.clientX,
       y: event.clientY,
@@ -488,7 +478,7 @@ export function App() {
   }
 
   function clearGraph() {
-    setNodes([seedOutputNode()]);
+    setNodes([]);
     setEdges([]);
     setSelectedId(null);
     setLastRun(null);
@@ -689,9 +679,6 @@ export function App() {
             : {}),
       },
     }));
-    if (!loadedNodes.some((n) => n.data.kind === "output")) {
-      loadedNodes.push(seedOutputNode());
-    }
     setNodes(loadedNodes);
     setEdges(
       input.flow.edges.map((e) => ({
@@ -1037,7 +1024,7 @@ export function App() {
             <Button variant="default" onClick={() => setSettingsOpen(true)}>
               Settings
             </Button>
-            <Button onClick={() => void execute()} loading={running} disabled={!hasOutput}>
+            <Button onClick={() => void execute()} loading={running} disabled={!hasNodes}>
               Run flow
             </Button>
           </Group>
@@ -1104,8 +1091,7 @@ export function App() {
                       {category.kinds.map((kind) => {
                         const disabled =
                           (kind === "source" && uploads.length === 0) ||
-                          ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0) ||
-                          (kind === "output" && hasOutput);
+                          ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0);
                         const Icon = KIND_ICONS[kind];
                         return (
                           <Button
@@ -1256,8 +1242,8 @@ export function App() {
                   }}
                 >
                   <Text c="dimmed" ta="center">
-                    Upload a file to create a source node wired to the output, then
-                    insert transforms between them.
+                    Drag a node from the palette to get started — upload a
+                    file to create a wired source node.
                   </Text>
                 </div>
               )}
@@ -1308,7 +1294,7 @@ export function App() {
                       size="xs"
                       variant="light"
                       loading={exporting}
-                      disabled={!hasOutput}
+                      disabled={!hasNodes}
                       onClick={() => void downloadResult()}
                     >
                       Download result

@@ -126,6 +126,25 @@ describe("insert node execution", () => {
     ]);
   });
 
+  it("without an output node, a full run still executes the insert", async () => {
+    const flow = flowOf(
+      [db(), ins()],
+      [{ source: "db", target: "ins" }],
+    );
+    const result = await runFlow(flow, stubSources());
+    expect(result.previewedNodeId).toBe("ins");
+    expect(insertCalls).toHaveLength(1);
+    expect(result.inserts).toEqual({ ins: { table: "public.orders", rows: 2 } });
+    expect(result.preview.rows).toHaveLength(2);
+  });
+
+  it("explicitly previewing the output node writes nothing", async () => {
+    const result = await runFlow(sinkFlow(), stubSources(), { nodeId: "out" });
+    expect(insertCalls).toHaveLength(0);
+    expect(result.inserts).toBeUndefined();
+    expect(result.preview.rows).toHaveLength(2);
+  });
+
   it("download export collects the frame but writes nothing", async () => {
     const df = await collectFlowFrame(sinkFlow(), stubSources());
     expect(df.height).toBe(2);

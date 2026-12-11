@@ -124,6 +124,26 @@ describe("validateFlow", () => {
       expect.objectContaining({ status: 400, nodeId: "f1" }),
     );
   });
+
+  it("accepts a flow with no output node", () => {
+    const flow = flowOf([src("s", "orders")], []);
+    expect(() => validateFlow(flow, sources)).not.toThrow();
+    expect(validateFlow(flow, sources).outputId).toBeUndefined();
+  });
+
+  it("accepts multiple output nodes (first declared is the run target)", () => {
+    const flow = flowOf(
+      [src("s", "orders"), out("out1"), out("out2")],
+      edges(["s", "out1"], ["s", "out2"]),
+    );
+    expect(validateFlow(flow, sources).outputId).toBe("out1");
+  });
+
+  it("allows disconnected nodes when the flow has no output", () => {
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const flow = flowOf([src("s", "orders"), f1], edges(["s", "f1"]));
+    expect(() => validateFlow(flow, sources)).not.toThrow();
+  });
 });
 
 describe("runFlow", () => {
@@ -165,6 +185,48 @@ describe("runFlow", () => {
     );
     expect(result.totalRows).toBe(1);
     expect(result.truncated).toBe(false);
+  });
+
+  it("without an output node, a full run previews the last data node", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "f",
+          type: "filter",
+          data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+        },
+      ],
+      edges(["s", "f"]),
+    );
+    const result = await runFlow(flow, sources);
+    expect(result.previewedNodeId).toBe("f");
+    expect(result.preview.rows.length).toBeGreaterThan(0);
+    expect(result.preview.rows.every((r) => r["category"] === "fruit")).toBe(true);
+  });
+
+  it("with multiple outputs, a full run previews the first declared output", async () => {
+    const fruit: FlowNode = {
+      id: "fruit",
+      type: "filter",
+      data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+    };
+    const veg: FlowNode = {
+      id: "veg",
+      type: "filter",
+      data: { conditions: [{ column: "category", op: "eq", value: "veg" }] },
+    };
+    const flow = flowOf(
+      [src("s", "orders"), fruit, veg, out("out1"), out("out2")],
+      edges(["s", "fruit"], ["s", "veg"], ["fruit", "out1"], ["veg", "out2"]),
+    );
+    const result = await runFlow(flow, sources);
+    expect(result.previewedNodeId).toBe("out1");
+    expect(result.preview.rows.every((r) => r["category"] === "fruit")).toBe(true);
+  });
+
+  it("rejects running an empty flow", async () => {
+    await expect(runFlow(flowOf([], []), sources)).rejects.toThrowError(/empty/);
   });
 
   it("previews an intermediate node on demand", async () => {

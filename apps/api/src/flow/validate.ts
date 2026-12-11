@@ -17,7 +17,8 @@ export interface ValidatedFlow {
   edges: ResolvedEdge[];
   /** Node ids in topological execution order. */
   topoOrder: string[];
-  outputId: string;
+  /** First declared output node, when the flow has any (outputs are optional). */
+  outputId?: string;
 }
 
 function duplicates(values: string[]): string | undefined {
@@ -32,8 +33,9 @@ function duplicates(values: string[]): string | undefined {
 /**
  * Structural graph validation beyond the zod schema: unique ids, edge
  * endpoints, port existence + type compatibility + per-port arity (from
- * `PORTS`), exactly one output, acyclicity, every node connected upstream
- * of the output, and known source files.
+ * `PORTS`), acyclicity, every node connected upstream of an output (when
+ * the flow has outputs), and known source files. Output nodes are
+ * optional — any number is allowed; run/export target the first declared.
  *
  * `sources` resolves `source` node vault references (upload registry and
  * connection vault in prod).
@@ -55,13 +57,7 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
   }
 
   const outputs = flow.nodes.filter((n): n is OutputNode => n.type === "output");
-  if (outputs.length !== 1) {
-    throw new FlowError(
-      400,
-      `Flow must contain exactly one output node, found ${outputs.length}.`,
-    );
-  }
-  const outputId = outputs[0].id;
+  const outputId = outputs[0]?.id;
 
   const incoming = new Map<string, FlowEdge[]>(
     flow.nodes.map((n) => [n.id, [] as FlowEdge[]]),
@@ -289,25 +285,29 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
     );
   }
 
-  // Every node must feed the output (walk incoming edges back from output).
-  const upstream = new Set<string>([outputId]);
-  const stack = [outputId];
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    for (const edge of incoming.get(id)!) {
-      if (!upstream.has(edge.source)) {
-        upstream.add(edge.source);
-        stack.push(edge.source);
+  // When the flow has outputs, every node must feed one of them (walk
+  // incoming edges back from all outputs). With no output node there is
+  // nothing to be orphaned from — disconnected nodes are allowed.
+  if (outputs.length > 0) {
+    const upstream = new Set<string>(outputs.map((o) => o.id));
+    const stack = outputs.map((o) => o.id);
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      for (const edge of incoming.get(id)!) {
+        if (!upstream.has(edge.source)) {
+          upstream.add(edge.source);
+          stack.push(edge.source);
+        }
       }
     }
-  }
-  const orphan = flow.nodes.find((n) => !upstream.has(n.id));
-  if (orphan) {
-    throw new FlowError(
-      400,
-      `Node "${orphan.id}" (${orphan.type}) is not connected to the output.`,
-      orphan.id,
-    );
+    const orphan = flow.nodes.find((n) => !upstream.has(n.id));
+    if (orphan) {
+      throw new FlowError(
+        400,
+        `Node "${orphan.id}" (${orphan.type}) is not connected to an output.`,
+        orphan.id,
+      );
+    }
   }
 
   return { flow, nodeById, incoming, edges: resolvedEdges, topoOrder, outputId };

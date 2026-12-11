@@ -1210,8 +1210,9 @@ export function NodeInspector({
       {kind === "limit" && <LimitForm initial={flowData as DataOf<"limit">} onApply={apply} />}
       {kind === "output" && (
         <Text size="sm" c="dimmed">
-          Terminal node — running the flow previews its input here. Exactly one
-          output node must exist.
+          Optional terminal node — when present, full runs and exports
+          preview through the first output node. Without one, they preview
+          the last data node instead.
         </Text>
       )}
 

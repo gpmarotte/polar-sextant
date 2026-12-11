@@ -93,6 +93,21 @@ describe("executeSql node execution", () => {
     expect(result.preview.rows).toHaveLength(2);
   });
 
+  it("executeSql-only flow (no output, no data) still executes on a full run", async () => {
+    const flow = flowOf([exec()], []);
+    const result = await runFlow(flow, stubSources());
+    expect(order).toEqual(["execute:UPDATE orders SET category = category"]);
+    expect(result.previewedNodeId).toBe("exec");
+    expect(result.preview.rows).toEqual([]);
+    expect(result.executes).toEqual({ exec: { rowsAffected: 3 } });
+  });
+
+  it("explicitly previewing the output node executes nothing", async () => {
+    const result = await runFlow(execFlow(), stubSources(), { nodeId: "out" });
+    expect(order).toHaveLength(0);
+    expect(result.executes).toBeUndefined();
+  });
+
   it("surfaces an execution without a reported count as an empty record", async () => {
     executeResult = {};
     const result = await runFlow(execFlow(), stubSources());
@@ -129,6 +144,11 @@ describe("executeSql node execution", () => {
   it("download export never executes the command", async () => {
     const df = await collectFlowFrame(execFlow(), stubSources());
     expect(df.height).toBe(2);
+    expect(order).toHaveLength(0);
+  });
+
+  it("exporting an empty flow rejects instead of collecting", async () => {
+    await expect(collectFlowFrame(flowOf([], []), stubSources())).rejects.toThrowError(/empty/);
     expect(order).toHaveLength(0);
   });
 
