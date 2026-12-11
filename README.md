@@ -74,6 +74,20 @@ minimum app width.
   (copy column, literal, binary `+ − × ÷` over column/literal operands,
   cast to Int64/UInt64/Float64/String/Bool/Date) — executed by the engine,
   shown in node summaries/inspector, and rendered by both code generators.
+- `insert` sink: a terminal node (`{connectionId, table, columns?}`)
+  that appends its input frame to a DB table (schema-qualified name;
+  optional source→target column mapping, identity by default). The
+  inspector's table lookup (`GET /api/connections/:id/tables`) lists the
+  connection's tables when it connects, and the table name saves on
+  lookup-pick/field blur. It has
+  no table output — wire its `voidOut` into the output node's `voidIn`
+  (and the data itself into `output.main`). Writes happen **only on a
+  full run**, silently, in one transaction per insert node (chunked
+  parameterized INSERTs, quoted identifiers); per-node Preview and
+  result download never write. Inserted row counts come back in the
+  run response (`inserts`) and show on the node card/inspector.
+  Generated TS mirrors the transactional insert; generated Python uses
+  `write_database(..., if_table_exists="append")`.
 - Flow import/export: header buttons download/upload a
   `polar-sextant-flow` JSON file (IR + name + positions + source file
   names, so imports on another session remap source fileIds by name).
@@ -98,3 +112,19 @@ npm run smoke:api
 
 Uploads fail if only the web server is running (the API on port 3001 does
 the Polars parsing); the UI shows an “API server offline” banner in that case.
+
+## Mantine MCP server
+
+The repo ships the official [`@mantine/mcp-server`](https://www.npmjs.com/package/@mantine/mcp-server)
+for MCP-capable editors/agents, configured in `opencode.json` (OpenCode,
+under `mcp.servers.mantine`) and `.mcp.json` (`mcpServers.mantine`, for
+other clients). Both pin the same alpha as the app's `@mantine/*`
+packages (`10.0.0-alpha.0`) and point the docs data at
+`https://alpha.mantine.dev/mcp` via `MANTINE_MCP_DATA_URL`, so answers
+match the installed alpha API — check with `opencode mcp list`.
+
+Tools: `search_docs`, `get_item_doc`, `get_item_props`, `list_items`,
+`get_api` (component/hook docs, props, and signatures — including the
+`@mantine/data-grid` guides). Bump the pinned version in both config
+files together with the other `@mantine/*` packages; once v10 is stable,
+drop the `MANTINE_MCP_DATA_URL` env var (defaults to `mantine.dev/mcp`).

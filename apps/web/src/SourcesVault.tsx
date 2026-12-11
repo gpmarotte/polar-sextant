@@ -6,6 +6,7 @@ import {
   Modal,
   NumberInput,
   PasswordInput,
+  Select,
   Stack,
   Switch,
   Text,
@@ -27,9 +28,11 @@ import type { TablerIcon } from "@tabler/icons-react";
 import type {
   DbConnectionInfo,
   DbConnectionInput,
+  DbKind,
   FileFormat,
   FileInfo,
 } from "@polar-sextant/flow";
+import { connectionDetail, connectionKindLabel } from "./flowGraph";
 
 const ACCEPT = [
   "text/csv",
@@ -74,26 +77,49 @@ function ConnectionForm({
   onCancel: () => void;
   onTest: (input: DbConnectionInput) => Promise<void>;
 }) {
+  const [kind, setKind] = useState<DbKind>(editing?.kind ?? "postgres");
   const [name, setName] = useState(editing?.name ?? "");
-  const [host, setHost] = useState(editing?.host ?? "localhost");
-  const [port, setPort] = useState<number>(editing?.port ?? 5432);
+  const [host, setHost] = useState(editing?.kind === "postgres" ? editing.host : "localhost");
+  const [port, setPort] = useState<number>(editing?.kind === "postgres" ? editing.port : 5432);
+  const [server, setServer] = useState(
+    editing?.kind === "sqlserver" ? editing.server : "localhost",
+  );
   const [database, setDatabase] = useState(editing?.database ?? "");
   const [user, setUser] = useState(editing?.user ?? "");
   const [password, setPassword] = useState("");
-  const [ssl, setSsl] = useState(editing?.ssl ?? false);
+  const [ssl, setSsl] = useState(editing?.kind === "postgres" ? editing.ssl : false);
+  const [encrypt, setEncrypt] = useState(
+    editing?.kind === "sqlserver" ? editing.encrypt : true,
+  );
+  const [trustServerCertificate, setTrustServerCertificate] = useState(
+    editing?.kind === "sqlserver" ? editing.trustServerCertificate : false,
+  );
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const draft = (): DbConnectionInput => ({
-    name: name.trim(),
-    host: host.trim(),
-    port,
-    database: database.trim(),
-    user: user.trim(),
-    password,
-    ssl,
-  });
+  const draft = (): DbConnectionInput =>
+    kind === "sqlserver"
+      ? {
+          kind: "sqlserver",
+          name: name.trim(),
+          server: server.trim(),
+          database: database.trim(),
+          user: user.trim(),
+          password,
+          encrypt,
+          trustServerCertificate,
+        }
+      : {
+          kind: "postgres",
+          name: name.trim(),
+          host: host.trim(),
+          port,
+          database: database.trim(),
+          user: user.trim(),
+          password,
+          ssl,
+        };
 
   async function handleTest() {
     setTesting(true);
@@ -122,17 +148,36 @@ function ConnectionForm({
 
   return (
     <Stack gap="xs">
+      <Select
+        label="Type"
+        data={[
+          { value: "postgres", label: "PostgreSQL" },
+          { value: "sqlserver", label: "SQL Server" },
+        ]}
+        value={kind}
+        onChange={(v) => setKind((v === "sqlserver" ? "sqlserver" : "postgres") as DbKind)}
+        disabled={editing !== null}
+      />
       <TextInput label="Name" value={name} onChange={(e) => setName(e.currentTarget.value)} />
-      <Group grow>
-        <TextInput label="Host" value={host} onChange={(e) => setHost(e.currentTarget.value)} />
-        <NumberInput
-          label="Port"
-          min={1}
-          max={65535}
-          value={port}
-          onChange={(v) => setPort(typeof v === "number" ? v : Number(v) || 5432)}
+      {kind === "sqlserver" ? (
+        <TextInput
+          label="Server"
+          description="host, host\\instance, or host:port"
+          value={server}
+          onChange={(e) => setServer(e.currentTarget.value)}
         />
-      </Group>
+      ) : (
+        <Group grow>
+          <TextInput label="Host" value={host} onChange={(e) => setHost(e.currentTarget.value)} />
+          <NumberInput
+            label="Port"
+            min={1}
+            max={65535}
+            value={port}
+            onChange={(v) => setPort(typeof v === "number" ? v : Number(v) || 5432)}
+          />
+        </Group>
+      )}
       <TextInput
         label="Database"
         value={database}
@@ -144,7 +189,22 @@ function ConnectionForm({
         value={password}
         onChange={(e) => setPassword(e.currentTarget.value)}
       />
-      <Switch label="SSL" checked={ssl} onChange={(e) => setSsl(e.currentTarget.checked)} />
+      {kind === "sqlserver" ? (
+        <>
+          <Switch
+            label="Encrypt connection"
+            checked={encrypt}
+            onChange={(e) => setEncrypt(e.currentTarget.checked)}
+          />
+          <Switch
+            label="Trust server certificate"
+            checked={trustServerCertificate}
+            onChange={(e) => setTrustServerCertificate(e.currentTarget.checked)}
+          />
+        </>
+      ) : (
+        <Switch label="SSL" checked={ssl} onChange={(e) => setSsl(e.currentTarget.checked)} />
+      )}
       {message && (
         <Text size="xs" c={message.ok ? "green" : "red"}>
           {message.text}
@@ -296,8 +356,8 @@ export function SourcesVault({
             <Stack gap={0} flex={1} miw={0}>
               <Text size="sm" lineClamp={1}>{c.name}</Text>
               <Text size="xs" c="dimmed" lineClamp={1}>
-                {c.user}@{c.host}:{c.port}/{c.database}
-                {c.ssl ? " · SSL" : ""}
+                {connectionKindLabel(c.kind)} · {connectionDetail(c)}
+                {c.kind === "postgres" && c.ssl ? " · SSL" : ""}
               </Text>
             </Stack>
           </Group>
@@ -354,7 +414,7 @@ export function SourcesVault({
       <Modal
         opened={formOpen}
         onClose={closeForm}
-        title={editing ? `Edit "${editing.name}"` : "New Postgres connection"}
+        title={editing ? `Edit "${editing.name}"` : "New database connection"}
         size="md"
       >
         <ConnectionForm

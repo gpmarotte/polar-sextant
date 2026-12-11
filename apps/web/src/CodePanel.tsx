@@ -27,7 +27,7 @@ export function CodePanel({
       uploads.map((u) => [u.fileId, { fileName: u.fileName, format: u.format }]),
     );
     for (const c of connections) {
-      map.set(c.id, { fileName: c.name, connectionName: c.name });
+      map.set(c.id, { fileName: c.name, connectionName: c.name, connectionKind: c.kind });
     }
     return map;
   }, [uploads, connections]);

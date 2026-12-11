@@ -2,11 +2,24 @@ import type { Node } from "@xyflow/react";
 import type {
   ColumnSchema,
   DbConnectionInfo,
+  DbKind,
   FilterCondition,
   FlowNode,
   FlowNodeKind,
   FileInfo,
 } from "@polar-sextant/flow";
+
+/** Human label for a database dialect. */
+export function connectionKindLabel(kind: DbKind): string {
+  return kind === "sqlserver" ? "SQL Server" : "Postgres";
+}
+
+/** One-line `user@host/db` detail for a connection (kind-appropriate). */
+export function connectionDetail(conn: DbConnectionInfo): string {
+  return conn.kind === "sqlserver"
+    ? `${conn.user}@${conn.server}/${conn.database}`
+    : `${conn.user}@${conn.host}:${conn.port}/${conn.database}`;
+}
 
 /** Data carried by every canvas node; `flowData` is the exact IR payload. */
 export interface GraphNodeData {
@@ -23,12 +36,15 @@ export interface GraphNodeData {
   signalOut?: boolean;
   /** Display name for source nodes (the uploaded file's name). */
   fileLabel?: string;
+  /** Rows written by an `insert` node on the last full run, when known. */
+  lastInserted?: number;
 }
 
 export type GraphNode = Node<GraphNodeData, "flowNode">;
 
 export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> = {
   source: { label: "Source file", color: "blue" },
+  dbQuery: { label: "Source query", color: "cyan" },
   filter: { label: "Filter", color: "orange" },
   select: { label: "Select", color: "teal" },
   withColumn: { label: "With column", color: "pink" },
@@ -42,6 +58,7 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   xor: { label: "Xor", color: "grape" },
   not: { label: "Not", color: "red" },
   limit: { label: "Limit", color: "gray" },
+  insert: { label: "Insert", color: "red" },
   output: { label: "Output", color: "green" },
 };
 
@@ -67,17 +84,17 @@ export function defaultFlowData(
     firstFile?.schema.find((c) => /Int|UInt|Float|Decimal/i.test(c.dtype))?.name ?? firstCol;
   switch (kind) {
     case "source": {
-      if (firstFile) {
-        return { fileId: firstFile.fileId } satisfies DataOf<"source">;
-      }
+      return { fileId: firstFile?.fileId ?? "" } satisfies DataOf<"source">;
+    }
+    case "dbQuery": {
       const connection = connections[0];
       if (connection) {
         return {
           connectionId: connection.id,
           query: "SELECT * FROM my_table",
-        } satisfies DataOf<"source">;
+        } satisfies DataOf<"dbQuery">;
       }
-      return { fileId: "" } satisfies DataOf<"source">;
+      return { connectionId: "", query: "SELECT * FROM my_table" } satisfies DataOf<"dbQuery">;
     }
     case "filter":
       return {
@@ -121,6 +138,13 @@ export function defaultFlowData(
       return {} satisfies DataOf<typeof kind & ("and" | "or" | "xor" | "not")>;
     case "limit":
       return { n: 100 } satisfies DataOf<"limit">;
+    case "insert": {
+      const connection = connections[0];
+      return {
+        connectionId: connection?.id ?? "",
+        table: "my_table",
+      } satisfies DataOf<"insert">;
+    }
     case "output":
       return {} satisfies DataOf<"output">;
   }
@@ -175,15 +199,15 @@ export function summarizeFlowData(
 ): string {
   switch (kind) {
     case "source": {
-      const sourceData = data as DataOf<"source">;
-      if ("connectionId" in sourceData) {
-        const name =
-          connectionsById?.get(sourceData.connectionId)?.name ??
-          sourceData.connectionId.slice(0, 8) + "…";
-        return `Postgres · ${name} · ${sourceData.query}`;
-      }
-      const fileId = sourceData.fileId;
+      const fileId = (data as DataOf<"source">).fileId;
       return uploadsById.get(fileId)?.fileName ?? (fileId ? fileId.slice(0, 8) + "…" : "(no file)");
+    }
+    case "dbQuery": {
+      const queryData = data as DataOf<"dbQuery">;
+      const conn = connectionsById?.get(queryData.connectionId);
+      const name = conn?.name ?? queryData.connectionId.slice(0, 8) + "…";
+      const kind = conn ? connectionKindLabel(conn.kind) : "DB";
+      return `${kind} · ${name} · ${queryData.query}`;
     }
     case "filter": {
       const conditions = (data as DataOf<"filter">).conditions ?? [];
@@ -234,6 +258,17 @@ export function summarizeFlowData(
       return "inverts its input";
     case "limit":
       return `${(data as DataOf<"limit">).n ?? 0} rows`;
+    case "insert": {
+      const insertData = data as DataOf<"insert">;
+      const conn = connectionsById?.get(insertData.connectionId);
+      const name = conn?.name ?? (insertData.connectionId ? insertData.connectionId.slice(0, 8) + "…" : "(no connection)");
+      const kind = conn ? connectionKindLabel(conn.kind) : "DB";
+      const mapping =
+        insertData.columns && insertData.columns.length > 0
+          ? ` (${insertData.columns.map((c) => (c.source === c.target ? c.source : `${c.source} → ${c.target}`)).join(", ")})`
+          : "";
+      return `${kind} · ${name} · ${insertData.table ?? ""}${mapping}`;
+    }
     case "output":
       return "Output";
   }

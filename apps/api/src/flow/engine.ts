@@ -14,12 +14,12 @@ import { PORTS, isLogicKind } from "@polar-sextant/flow";
 import type { LogicNodeKind } from "@polar-sextant/flow";
 import {
   clampPreviewLimit,
-  frameFromPgRows,
+  frameFromRows,
   frameSchema,
   previewFromRecords,
   readFrame,
 } from "../frames.js";
-import type { Frame, PgFieldInfo } from "../frames.js";
+import type { DbFieldInfo, Frame } from "../frames.js";
 import { FlowError } from "./errors.js";
 import { validateFlow } from "./validate.js";
 import type { ValidatedFlow } from "./validate.js";
@@ -35,12 +35,31 @@ export interface ResolvedFile {
  */
 export interface FlowSources {
   resolveFile(fileId: string, nodeId: string): ResolvedFile;
-  fetchPostgres(
+  fetchRows(
     connectionId: string,
     query: string,
-  ): Promise<{ rows: Record<string, unknown>[]; fields: PgFieldInfo[] }>;
+  ): Promise<{ rows: Record<string, unknown>[]; fields: DbFieldInfo[] }>;
+  /** Append rows (keyed by target column) to a table on a vault connection. */
+  insertRows(
+    connectionId: string,
+    table: string,
+    targets: string[],
+    rows: Record<string, unknown>[],
+  ): Promise<{ inserted: number }>;
   fileExists(fileId: string): boolean;
   connectionExists(connectionId: string): boolean;
+}
+
+/** A built `insert` node's deferred write (executed only on a full run). */
+interface PendingInsert {
+  nodeId: string;
+  connectionId: string;
+  table: string;
+  columns?: Array<{ source: string; target: string }>;
+  /** `${nodeId}#${portId}` key of the input frame in the built frames map. */
+  frameKey: string;
+  /** Resolved after the build loop (post inactive-signal suppression). */
+  frame?: LazyFrame;
 }
 
 export interface ExecuteOptions {
@@ -161,6 +180,8 @@ interface BuiltFrames {
   nodeSchemas: Record<string, ColumnSchema[]>;
   /** Boolean dependency signal emitted by each built node, keyed by node id. */
   signals: Record<string, boolean>;
+  /** Deferred insert writes, in topological order (never executed during build). */
+  pendingInserts: PendingInsert[];
 }
 
 /** Fold a logic node's incoming dependency signals. */
@@ -201,6 +222,10 @@ function predicateOf(conditions: FilterCondition[]): Expr {
  * rows downstream: its frames are replaced with `limit(0)` versions
  * (schemas intact). Per-node previews always see the frame the node
  * would produce, inactive or not.
+ *
+ * `insert` nodes produce no frame: builds only validate their input and
+ * queue a pending write, which `executeValidatedFlow` runs after a
+ * successful preview collect — full runs only, never previews/exports.
  */
 async function buildFrames(
   validated: ValidatedFlow,
@@ -248,6 +273,7 @@ async function buildFrames(
   const frames = new Map<string, LazyFrame>();
   const nodeSchemas: Record<string, ColumnSchema[]> = {};
   const signals: Record<string, boolean> = {};
+  const pendingInserts: PendingInsert[] = [];
   const voidSignalIn = (nodeId: string): boolean[] =>
     incoming
       .get(nodeId)!
@@ -274,17 +300,17 @@ async function buildFrames(
       const produced: Array<[string, LazyFrame]> = [];
       switch (node.type) {
         case "source": {
-          if ("fileId" in node.data) {
-            const resolved = sources.resolveFile(node.data.fileId, node.id);
-            const df = await readFrame(resolved.path, resolved.format);
-            produced.push(["out", df.lazy()]);
-          } else {
-            const { rows, fields } = await sources.fetchPostgres(
-              node.data.connectionId,
-              node.data.query,
-            );
-            produced.push(["out", frameFromPgRows(rows, fields).lazy()]);
-          }
+          const resolved = sources.resolveFile(node.data.fileId, node.id);
+          const df = await readFrame(resolved.path, resolved.format);
+          produced.push(["out", df.lazy()]);
+          break;
+        }
+        case "dbQuery": {
+          const { rows, fields } = await sources.fetchRows(
+            node.data.connectionId,
+            node.data.query,
+          );
+          produced.push(["out", frameFromRows(rows, fields).lazy()]);
           break;
         }
         case "filter":
@@ -348,6 +374,23 @@ async function buildFrames(
         case "limit":
           produced.push(["out", mainInput().limit(node.data.n)]);
           break;
+        case "insert": {
+          // Terminal sink: produce no frame. Validate the input schema and
+          // defer the write — buildFrames also serves per-node previews and
+          // exports, which must never write. The frame is resolved from the
+          // frames map after the loop so inactive-signal `limit(0)`
+          // suppression of the upstream frame is honored.
+          const inputSchemaDf = await mainInput().limit(0).collect();
+          nodeSchemas[node.id] = frameSchema(inputSchemaDf);
+          pendingInserts.push({
+            nodeId: node.id,
+            connectionId: node.data.connectionId,
+            table: node.data.table,
+            columns: node.data.columns,
+            frameKey: `${mainEdge!.source}#${mainEdge!.sourceHandle ?? "out"}`,
+          });
+          break;
+        }
         case "output":
           break;
       }
@@ -381,7 +424,11 @@ async function buildFrames(
     }
   }
 
-  return { frames, nodeSchemas, signals };
+  for (const pending of pendingInserts) {
+    pending.frame = frames.get(pending.frameKey);
+  }
+
+  return { frames, nodeSchemas, signals, pendingInserts };
 }
 
 /** The frame to preview/collect for a node: its `out` (or `matching`) port, resolving output pass-through. */
@@ -393,6 +440,14 @@ function frameForPreview(
   const node = validated.nodeById.get(nodeId)!;
   if (isLogicKind(node.type)) return pl.DataFrame({}).lazy();
   if (node.type === "output") {
+    const mainEdge = validated.edges.find(
+      (e) => e.target === nodeId && e.targetHandle === "main",
+    )!;
+    return frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!;
+  }
+  if (node.type === "insert") {
+    // Previewing an insert shows the frame that *would* be written; the
+    // per-node preview path never executes the write itself.
     const mainEdge = validated.edges.find(
       (e) => e.target === nodeId && e.targetHandle === "main",
     )!;
@@ -414,7 +469,7 @@ export async function executeValidatedFlow(
     throw new FlowError(400, `Unknown node "${previewedNodeId}".`, previewedNodeId);
   }
 
-  const { frames, nodeSchemas, signals } = await buildFrames(
+  const { frames, nodeSchemas, signals, pendingInserts } = await buildFrames(
     validated,
     sources,
     previewedNodeId,
@@ -431,6 +486,52 @@ export async function executeValidatedFlow(
       `Node "${previewedNodeId}" failed during execution: ${detail(err)}`,
       previewedNodeId,
     );
+  }
+
+  // Deferred insert writes: execute only on a full run (target = output),
+  // after the preview collect has validated the data path, and only for
+  // inserts whose dependency signal is active. Per-node previews and the
+  // download-export path (collectFlowFrame) never reach this code.
+  const inserts: NonNullable<RunResponse["inserts"]> = {};
+  if (previewedNodeId === validated.outputId) {
+    for (const pending of pendingInserts) {
+      if (signals[pending.nodeId] !== true || !pending.frame) continue;
+      try {
+        const df = await pending.frame.collect();
+        if (df.height === 0) continue;
+        const schema = frameSchema(df);
+        const columns =
+          pending.columns ?? schema.map((c) => ({ source: c.name, target: c.name }));
+        const available = new Set(schema.map((c) => c.name));
+        for (const col of columns) {
+          if (!available.has(col.source)) {
+            throw new FlowError(
+              422,
+              `Insert node "${pending.nodeId}" column "${col.source}" is not in its input frame.`,
+              pending.nodeId,
+            );
+          }
+        }
+        const records = df.toRecords() as Record<string, unknown>[];
+        const projected = records.map((row) =>
+          Object.fromEntries(columns.map((c) => [c.target, row[c.source]])),
+        );
+        const { inserted } = await sources.insertRows(
+          pending.connectionId,
+          pending.table,
+          columns.map((c) => c.target),
+          projected,
+        );
+        inserts[pending.nodeId] = { table: pending.table, rows: inserted };
+      } catch (err) {
+        if (err instanceof FlowError) throw err;
+        throw new FlowError(
+          422,
+          `Insert node "${pending.nodeId}" failed: ${detail(err)}`,
+          pending.nodeId,
+        );
+      }
+    }
   }
 
   let totalRows: number | undefined;
@@ -453,6 +554,7 @@ export async function executeValidatedFlow(
     schema,
     nodeSchemas,
     signals,
+    ...(Object.keys(inserts).length > 0 ? { inserts } : {}),
     truncated: totalRows !== undefined ? totalRows > limit : collected.height >= limit,
     ...(totalRows !== undefined ? { totalRows } : {}),
     timingMs: Math.round(performance.now() - started),

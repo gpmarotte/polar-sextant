@@ -1,6 +1,7 @@
 import type {
   DbConnectionInfo,
   DbConnectionInput,
+  DbTablesResponse,
   ExportFormat,
   FileInfo,
   Flow,
@@ -193,6 +194,18 @@ export async function testStoredConnectionRequest(id: string): Promise<void> {
     const { error } = await parseErrorBody(res);
     throw new Error(error);
   }
+}
+
+/** List tables on a saved connection (`GET /api/connections/:id/tables`) for the insert lookup. */
+export async function fetchConnectionTables(id: string): Promise<string[]> {
+  const res = await fetch(`/api/connections/${id}/tables`).catch(() => null);
+  if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+  const body = (await res.json().catch(() => null)) as DbTablesResponse | null;
+  return Array.isArray(body?.tables) ? body.tables : [];
 }
 
 /** Export the full flow result (`POST /api/flows/export`) as a downloadable blob. */

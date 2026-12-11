@@ -3,18 +3,20 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool, Client, types } from "pg";
+import sql from "mssql";
 import type { DbConnectionInfo, DbConnectionInput } from "@polar-sextant/flow";
 import { HttpError } from "./errors.js";
-import type { PgFieldInfo } from "./frames.js";
+import type { DbDtype, DbFieldInfo } from "./frames.js";
 
 // int8 (OID 20) arrives as a string by default; parse to BigInt so Polars
 // sees exact Int64/UInt64 values instead of text.
 types.setTypeParser(20, (value: string) => BigInt(value));
 
-/** Full stored record (includes the password — never sent to clients). */
-export interface DbConnectionRecord {
+/** Full stored Postgres record (includes the password — never sent to clients). */
+export interface PostgresRecord {
   id: string;
   name: string;
+  kind: "postgres";
   host: string;
   port: number;
   database: string;
@@ -23,8 +25,23 @@ export interface DbConnectionRecord {
   ssl: boolean;
 }
 
+/** Full stored SQL Server record (includes the password — never sent to clients). */
+export interface SqlServerRecord {
+  id: string;
+  name: string;
+  kind: "sqlserver";
+  server: string;
+  database: string;
+  user: string;
+  password: string;
+  encrypt: boolean;
+  trustServerCertificate: boolean;
+}
+
+export type DbConnectionRecord = PostgresRecord | SqlServerRecord;
+
 /**
- * Postgres connection vault: JSON files under `<data>/connections/<id>.json`
+ * Database connection vault: JSON files under `<data>/connections/<id>.json`
  * plus an in-memory registry rebuilt at startup (mirrors the upload
  * registry). The data dir is resolved per call so tests can stub
  * `POLAR_SEXTANT_DATA_DIR`. Passwords are stored on disk in plaintext —
@@ -39,7 +56,12 @@ function connectionsDir(): string {
 }
 
 const registry = new Map<string, DbConnectionRecord>();
-const pools = new Map<string, Pool>();
+
+type PoolEntry =
+  | { kind: "postgres"; pool: Pool }
+  | { kind: "sqlserver"; pool: sql.ConnectionPool };
+
+const pools = new Map<string, PoolEntry>();
 
 function assertValidId(id: string): void {
   if (!/^[A-Za-z0-9-]+$/.test(id)) {
@@ -48,6 +70,19 @@ function assertValidId(id: string): void {
 }
 
 export function toPublicConnection(record: DbConnectionRecord): DbConnectionInfo {
+  if (record.kind === "sqlserver") {
+    return {
+      id: record.id,
+      name: record.name,
+      kind: "sqlserver",
+      server: record.server,
+      database: record.database,
+      user: record.user,
+      encrypt: record.encrypt,
+      trustServerCertificate: record.trustServerCertificate,
+      hasPassword: record.password.length > 0,
+    };
+  }
   return {
     id: record.id,
     name: record.name,
@@ -77,11 +112,12 @@ export async function rebuildConnections(): Promise<number> {
   for (const entry of entries) {
     if (!entry.endsWith(".json")) continue;
     try {
-      const record = JSON.parse(
+      const raw = JSON.parse(
         await readFile(join(connectionsDir(), entry), "utf8"),
-      ) as DbConnectionRecord;
-      if (record && typeof record.id === "string") {
-        registry.set(record.id, record);
+      ) as Partial<DbConnectionRecord> & { id?: string };
+      if (raw && typeof raw.id === "string") {
+        // Records written before the multi-DB vault had no `kind`; those are Postgres.
+        registry.set(raw.id, { ...raw, kind: raw.kind ?? "postgres" } as DbConnectionRecord);
         restored++;
       }
     } catch {
@@ -113,16 +149,19 @@ async function writeRecord(record: DbConnectionRecord): Promise<void> {
 }
 
 function endPool(id: string): void {
-  const pool = pools.get(id);
-  if (pool) {
-    pools.delete(id);
-    void pool.end().catch(() => undefined);
+  const entry = pools.get(id);
+  if (!entry) return;
+  pools.delete(id);
+  if (entry.kind === "sqlserver") {
+    void entry.pool.close().catch(() => undefined);
+  } else {
+    void entry.pool.end().catch(() => undefined);
   }
 }
 
-function poolFor(record: DbConnectionRecord): Pool {
-  const existing = pools.get(record.id);
-  if (existing) return existing;
+function postgresPoolFor(record: PostgresRecord): Pool {
+  const entry = pools.get(record.id);
+  if (entry?.kind === "postgres") return entry.pool;
   const pool = new Pool({
     host: record.host,
     port: record.port,
@@ -134,19 +173,53 @@ function poolFor(record: DbConnectionRecord): Pool {
   });
   // Idle-client errors must not crash the server process.
   pool.on("error", () => undefined);
-  pools.set(record.id, pool);
+  pools.set(record.id, { kind: "postgres", pool });
+  return pool;
+}
+
+function sqlServerPoolFor(record: SqlServerRecord): sql.ConnectionPool {
+  const entry = pools.get(record.id);
+  if (entry?.kind === "sqlserver") return entry.pool;
+  const pool = new sql.ConnectionPool({
+    server: record.server,
+    database: record.database,
+    user: record.user,
+    password: record.password,
+    options: {
+      encrypt: record.encrypt,
+      trustServerCertificate: record.trustServerCertificate,
+    },
+    pool: { min: 0, max: 4 },
+  });
+  pool.on("error", () => undefined);
+  pools.set(record.id, { kind: "sqlserver", pool });
   return pool;
 }
 
 function toRecord(id: string, input: DbConnectionInput, fallbackPassword: string): DbConnectionRecord {
+  const password = input.password ? input.password : fallbackPassword;
+  if (input.kind === "sqlserver") {
+    return {
+      id,
+      name: input.name,
+      kind: "sqlserver",
+      server: input.server,
+      database: input.database,
+      user: input.user,
+      password,
+      encrypt: input.encrypt,
+      trustServerCertificate: input.trustServerCertificate,
+    };
+  }
   return {
     id,
     name: input.name,
+    kind: "postgres",
     host: input.host,
     port: input.port,
     database: input.database,
     user: input.user,
-    password: input.password ? input.password : fallbackPassword,
+    password,
     ssl: input.ssl,
   };
 }
@@ -180,18 +253,56 @@ export async function deleteConnection(id: string): Promise<void> {
   endPool(id);
 }
 
-function connectionConfig(input: DbConnectionInput, fallbackPassword: string) {
-  return {
+/** Probe a (possibly unsaved) configuration with `SELECT 1`. */
+export async function testConnection(input: DbConnectionInput): Promise<void> {
+  if (input.kind === "sqlserver") {
+    await probeSqlServer({
+      server: input.server,
+      database: input.database,
+      user: input.user,
+      password: input.password ?? "",
+      encrypt: input.encrypt,
+      trustServerCertificate: input.trustServerCertificate,
+    });
+    return;
+  }
+  await probePostgres({
     host: input.host,
     port: input.port,
     database: input.database,
     user: input.user,
-    password: input.password ? input.password : fallbackPassword,
+    password: input.password ?? "",
     ssl: input.ssl ? { rejectUnauthorized: false } : undefined,
-  };
+  });
 }
 
-async function probe(config: ConstructorParameters<typeof Client>[0]): Promise<void> {
+/** Probe a saved connection (uses the stored password). */
+export async function testStoredConnection(id: string): Promise<void> {
+  assertValidId(id);
+  const record = registry.get(id);
+  if (!record) throw new HttpError(404, `Unknown connection: ${id}`);
+  if (record.kind === "sqlserver") {
+    await probeSqlServer({
+      server: record.server,
+      database: record.database,
+      user: record.user,
+      password: record.password,
+      encrypt: record.encrypt,
+      trustServerCertificate: record.trustServerCertificate,
+    });
+    return;
+  }
+  await probePostgres({
+    host: record.host,
+    port: record.port,
+    database: record.database,
+    user: record.user,
+    password: record.password,
+    ssl: record.ssl ? { rejectUnauthorized: false } : undefined,
+  });
+}
+
+async function probePostgres(config: ConstructorParameters<typeof Client>[0]): Promise<void> {
   const client = new Client(config);
   try {
     await client.connect();
@@ -204,44 +315,378 @@ async function probe(config: ConstructorParameters<typeof Client>[0]): Promise<v
   }
 }
 
-/** Probe a (possibly unsaved) configuration with `SELECT 1`. */
-export async function testConnection(input: DbConnectionInput): Promise<void> {
-  await probe(connectionConfig(input, ""));
-}
-
-/** Probe a saved connection (uses the stored password). */
-export async function testStoredConnection(id: string): Promise<void> {
-  assertValidId(id);
-  const record = registry.get(id);
-  if (!record) throw new HttpError(404, `Unknown connection: ${id}`);
-  await probe({
-    host: record.host,
-    port: record.port,
-    database: record.database,
-    user: record.user,
-    password: record.password,
-    ssl: record.ssl ? { rejectUnauthorized: false } : undefined,
+async function probeSqlServer(config: {
+  server: string;
+  database: string;
+  user: string;
+  password: string;
+  encrypt: boolean;
+  trustServerCertificate: boolean;
+}): Promise<void> {
+  const pool = new sql.ConnectionPool({
+    server: config.server,
+    database: config.database,
+    user: config.user,
+    password: config.password,
+    connectionTimeout: 5000,
+    requestTimeout: 5000,
+    options: {
+      encrypt: config.encrypt,
+      trustServerCertificate: config.trustServerCertificate,
+    },
   });
+  try {
+    await pool.connect();
+    await pool.request().query("SELECT 1");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message.split("\n")[0].slice(0, 300) : String(err);
+    throw new HttpError(400, `Connection failed: ${detail}`);
+  } finally {
+    await pool.close().catch(() => undefined);
+  }
 }
 
-export interface PgQueryResult {
+export interface DbQueryResult {
   rows: Record<string, unknown>[];
-  fields: PgFieldInfo[];
+  fields: DbFieldInfo[];
 }
 
-/** Run a vault source node's query through the connection's pool. */
-export async function fetchPostgresRows(
+/** Run a vault source node's query through the connection's driver. */
+export async function fetchRows(
   connectionId: string,
   query: string,
-): Promise<PgQueryResult> {
+): Promise<DbQueryResult> {
   const record = registry.get(connectionId);
   if (!record) throw new Error(`Unknown connection "${connectionId}".`);
-  const result = await poolFor(record).query({ text: query });
+  return record.kind === "sqlserver"
+    ? fetchSqlServerRows(record, query)
+    : fetchPostgresRows(record, query);
+}
+
+// --- Postgres driver -------------------------------------------------------
+
+function pgDtype(oid: number): DbDtype {
+  switch (oid) {
+    case 16: // bool
+      return "bool";
+    case 20: // int8
+    case 21: // int2
+    case 23: // int4
+      return "int64";
+    case 700: // float4
+    case 701: // float8
+      return "float64";
+    case 1114: // timestamp
+    case 1184: // timestamptz
+      return "datetime";
+    default:
+      return "string";
+  }
+}
+
+async function fetchPostgresRows(record: PostgresRecord, query: string): Promise<DbQueryResult> {
+  const result = await postgresPoolFor(record).query({ text: query });
   if (Array.isArray(result)) {
     throw new Error("Query must be a single statement.");
   }
-  return {
-    rows: result.rows as Record<string, unknown>[],
-    fields: result.fields.map((f) => ({ name: f.name, dataTypeID: f.dataTypeID })),
+  const fields: DbFieldInfo[] = result.fields.map((f) => ({
+    name: f.name,
+    dtype: pgDtype(f.dataTypeID),
+  }));
+  // date (OID 1082) arrives as a Date at midnight; normalize to "YYYY-MM-DD".
+  const dateFields = new Set(
+    result.fields.filter((f) => f.dataTypeID === 1082).map((f) => f.name),
+  );
+  const rows =
+    dateFields.size > 0
+      ? result.rows.map((row) => {
+          const copy = { ...row } as Record<string, unknown>;
+          for (const name of dateFields) {
+            const value = copy[name];
+            if (value instanceof Date) copy[name] = value.toISOString().slice(0, 10);
+          }
+          return copy;
+        })
+      : (result.rows as Record<string, unknown>[]);
+  return { rows, fields };
+}
+
+// --- SQL Server driver -----------------------------------------------------
+
+const MSSQL_INT = new Set(["Int", "SmallInt", "TinyInt", "BigInt"]);
+const MSSQL_FLOAT = new Set(["Float", "Real"]);
+const MSSQL_DATETIME = new Set(["DateTime", "DateTime2", "SmallDateTime"]);
+const MSSQL_MONEY = new Set(["Money", "SmallMoney", "Decimal", "Numeric"]);
+
+function mssqlTypeName(type: (() => unknown) | { type?: unknown }): string {
+  const fn = typeof type === "function" ? type : type?.type;
+  return typeof fn === "function" ? fn.name || "" : "";
+}
+
+function mssqlDtype(type: (() => unknown) | { type?: unknown }): DbDtype {
+  const name = mssqlTypeName(type);
+  if (name === "Bit") return "bool";
+  if (MSSQL_INT.has(name)) return "int64";
+  if (MSSQL_FLOAT.has(name)) return "float64";
+  if (MSSQL_DATETIME.has(name)) return "datetime";
+  return "string";
+}
+
+async function fetchSqlServerRows(record: SqlServerRecord, query: string): Promise<DbQueryResult> {
+  const pool = sqlServerPoolFor(record);
+  const result = await pool.request().query(query);
+  if (Array.isArray(result.recordsets) && result.recordsets.length > 1) {
+    throw new Error("Query must be a single statement.");
+  }
+  const recordset = result.recordset as unknown[] & {
+    columns?: Record<string, { type: (() => unknown) | { type?: unknown } }>;
   };
+  const columns = recordset.columns ?? {};
+  const names = Object.keys(columns);
+  const fields: DbFieldInfo[] = names.map((name) => ({
+    name,
+    dtype: mssqlDtype(columns[name].type),
+  }));
+  const moneyFields = new Set(
+    names.filter((name) => MSSQL_MONEY.has(mssqlTypeName(columns[name].type))),
+  );
+  const bigintFields = new Set(
+    names.filter((name) => mssqlTypeName(columns[name].type) === "BigInt"),
+  );
+  const dateFields = new Set(
+    names.filter((name) => mssqlTypeName(columns[name].type) === "Date"),
+  );
+  const rows = (recordset as unknown[]).map((row) => {
+    const r = row as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...r };
+    for (const name of names) {
+      const value = copy[name];
+      if (value === null || value === undefined) continue;
+      if (bigintFields.has(name) && typeof value === "string") {
+        copy[name] = BigInt(value);
+      } else if (moneyFields.has(name) && typeof value === "number") {
+        copy[name] = String(value);
+      } else if (dateFields.has(name) && value instanceof Date) {
+        copy[name] = value.toISOString().slice(0, 10);
+      } else if (typeof value === "string") {
+        // leave strings as-is
+      } else if (value instanceof Date && mssqlDtype(columns[name].type) === "string") {
+        // time / datetimeoffset: keep a stable ISO string
+        copy[name] = value.toISOString();
+      }
+    }
+    return copy;
+  });
+  return { rows, fields };
+}
+
+// --- Insert (terminal sink writes) -------------------------------------------
+
+/** Split + validate a `name` / `schema.name` table reference. */
+function tableParts(table: string): string[] {
+  const parts = table.split(".");
+  if (
+    parts.length < 1 ||
+    parts.length > 2 ||
+    parts.some((p) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(p))
+  ) {
+    throw new Error(`Invalid table name "${table}" (expected name or schema.name).`);
+  }
+  return parts;
+}
+
+export function quotePgIdent(part: string): string {
+  return `"${part.replaceAll('"', '""')}"`;
+}
+
+export function quoteMssqlIdent(part: string): string {
+  return `[${part.replaceAll("]", "]]")}]`;
+}
+
+/**
+ * Build one chunk's parameterized INSERT text. Identifiers are quoted per
+ * dialect; values are always bound parameters (`$1…` for Postgres, `@p0…`
+ * for SQL Server), numbered from the first placeholder of this statement.
+ */
+export function buildInsertText(
+  kind: "postgres" | "sqlserver",
+  table: string,
+  targets: string[],
+  rowCount: number,
+): string {
+  if (targets.length === 0) throw new Error("Insert needs at least one target column.");
+  if (rowCount < 1) throw new Error("Insert chunk needs at least one row.");
+  const quote = kind === "sqlserver" ? quoteMssqlIdent : quotePgIdent;
+  const qualified = tableParts(table).map(quote).join(".");
+  const columns = targets.map(quote).join(", ");
+  const tuples: string[] = [];
+  for (let r = 0; r < rowCount; r++) {
+    const placeholders: string[] = [];
+    for (let c = 0; c < targets.length; c++) {
+      placeholders.push(kind === "sqlserver" ? `@p${r * targets.length + c}` : `$${r * targets.length + c + 1}`);
+    }
+    tuples.push(`(${placeholders.join(", ")})`);
+  }
+  return `INSERT INTO ${qualified} (${columns}) VALUES ${tuples.join(", ")}`;
+}
+
+/**
+ * Canonicalize a frame value for binding as a DB parameter: Dates become
+ * ISO strings, bigints within the safe range become numbers (beyond it,
+ * strings — the target column casts), binary becomes a Buffer, and any
+ * other object becomes JSON text (mirrors the read-side type policy).
+ */
+export function normalizeInsertValue(value: unknown): unknown {
+  if (value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "bigint") {
+    return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(value)
+      : value.toString();
+  }
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (value !== null && typeof value === "object") return JSON.stringify(value);
+  return value;
+}
+
+function mssqlTypeOf(value: unknown): unknown {
+  if (value === null || typeof value === "string") return sql.NVarChar;
+  if (typeof value === "boolean") return sql.Bit;
+  if (typeof value === "number") return Number.isInteger(value) ? sql.BigInt : sql.Float;
+  if (Buffer.isBuffer(value)) return sql.VarBinary(sql.MAX);
+  return sql.NVarChar;
+}
+
+const PG_MAX_PARAMS = 65535;
+const MSSQL_MAX_PARAMS = 2000; // comfortably under tedious' 2100 parameter limit
+
+/**
+ * Append `rows` (keyed by target column) to `table` on a vault connection,
+ * in a single transaction with chunked parameterized INSERTs. Rows are
+ * projected/normalized by the caller + here; a failure rolls the whole
+ * batch back. An empty batch is a no-op.
+ */
+export async function insertRows(
+  connectionId: string,
+  table: string,
+  targets: string[],
+  rows: Record<string, unknown>[],
+): Promise<{ inserted: number }> {
+  const record = registry.get(connectionId);
+  if (!record) throw new Error(`Unknown connection "${connectionId}".`);
+  if (targets.length === 0) throw new Error("Insert needs at least one target column.");
+  tableParts(table); // validate before touching a driver (also on empty batches)
+  if (rows.length === 0) return { inserted: 0 };
+  const values = rows.map((row) => targets.map((t) => normalizeInsertValue(row[t])));
+  return record.kind === "sqlserver"
+    ? insertSqlServerRows(record, table, targets, values)
+    : insertPostgresRows(record, table, targets, values);
+}
+
+async function insertPostgresRows(
+  record: PostgresRecord,
+  table: string,
+  targets: string[],
+  values: unknown[][],
+): Promise<{ inserted: number }> {
+  const pool = postgresPoolFor(record);
+  const client = await pool.connect();
+  const chunkSize = Math.min(1000, Math.max(1, Math.floor(PG_MAX_PARAMS / targets.length)));
+  try {
+    await client.query("BEGIN");
+    for (let i = 0; i < values.length; i += chunkSize) {
+      const chunk = values.slice(i, i + chunkSize);
+      await client.query({
+        text: buildInsertText("postgres", table, targets, chunk.length),
+        values: chunk.flat(),
+      });
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { inserted: values.length };
+}
+
+async function insertSqlServerRows(
+  record: SqlServerRecord,
+  table: string,
+  targets: string[],
+  values: unknown[][],
+): Promise<{ inserted: number }> {
+  const pool = sqlServerPoolFor(record);
+  await pool.connect();
+  const chunkSize = Math.min(500, Math.max(1, Math.floor(MSSQL_MAX_PARAMS / targets.length)));
+  const tx = new sql.Transaction(pool);
+  await tx.begin();
+  try {
+    for (let i = 0; i < values.length; i += chunkSize) {
+      const chunk = values.slice(i, i + chunkSize);
+      const request = new sql.Request(tx);
+      chunk.forEach((row, r) => {
+        row.forEach((value, c) => {
+          request.input(`p${r * targets.length + c}`, mssqlTypeOf(value) as never, value);
+        });
+      });
+      await request.query(buildInsertText("sqlserver", table, targets, chunk.length));
+    }
+    await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => undefined);
+    throw err;
+  }
+  return { inserted: values.length };
+}
+
+// --- Table listing (insert-node lookup) --------------------------------------
+
+/**
+ * Format catalog rows as `schema.table` refs, keeping only names the insert
+ * IR accepts (`InsertTableSchema`) so every listed entry is selectable.
+ */
+export function toTableRefs(rows: Array<{ schema: string; table: string }>): string[] {
+  const valid = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/;
+  return rows.map((r) => `${r.schema}.${r.table}`).filter((name) => valid.test(name));
+}
+
+/** List user tables (schema-qualified) on a vault connection, for the insert lookup. */
+export async function listTables(connectionId: string): Promise<string[]> {
+  assertValidId(connectionId);
+  const record = registry.get(connectionId);
+  if (!record) throw new HttpError(404, `Unknown connection: ${connectionId}`);
+  try {
+    return await (record.kind === "sqlserver"
+      ? listSqlServerTables(record)
+      : listPostgresTables(record));
+  } catch (err) {
+    const detail =
+      err instanceof Error ? err.message.split("\n")[0].slice(0, 300) : String(err);
+    throw new HttpError(502, `Failed to list tables: ${detail}`);
+  }
+}
+
+async function listPostgresTables(record: PostgresRecord): Promise<string[]> {
+  const result = await postgresPoolFor(record).query(
+    `SELECT schemaname AS schema, tablename AS table
+     FROM pg_tables
+     WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+     ORDER BY 1, 2`,
+  );
+  return toTableRefs(result.rows as Array<{ schema: string; table: string }>);
+}
+
+async function listSqlServerTables(record: SqlServerRecord): Promise<string[]> {
+  const pool = sqlServerPoolFor(record);
+  const result = await pool
+    .request()
+    .query(
+      `SELECT TABLE_SCHEMA AS schema, TABLE_NAME AS table
+       FROM INFORMATION_SCHEMA.TABLES
+       WHERE TABLE_TYPE = 'BASE TABLE'
+       ORDER BY 1, 2`,
+    );
+  return toTableRefs(result.recordset as Array<{ schema: string; table: string }>);
 }

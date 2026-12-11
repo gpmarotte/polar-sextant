@@ -1,0 +1,17 @@
+{
+  "mcp": {
+    "servers": {
+      "mantine": {
+        "type": "local",
+        "command": [
+          "npx",
+          "-y",
+          "@mantine/mcp-server@10.0.0-alpha.0"
+        ],
+        "environment": {
+          "MANTINE_MCP_DATA_URL": "https://alpha.mantine.dev/mcp"
+        }
+      }
+    }
+  }
+}

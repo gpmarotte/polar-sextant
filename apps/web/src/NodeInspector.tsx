@@ -1,8 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ActionIcon,
+  Alert,
+  Autocomplete,
   Button,
   Group,
+  Loader,
   MultiSelect,
   NumberInput,
   Select,
@@ -25,8 +28,11 @@ import type {
   FileInfo,
   Operand,
 } from "@polar-sextant/flow";
+import { IconRefresh } from "@tabler/icons-react";
+import { InsertTableSchema } from "@polar-sextant/flow";
+import { fetchConnectionTables } from "./api";
 import type { GraphNode } from "./flowGraph";
-import { KIND_META } from "./flowGraph";
+import { KIND_META, connectionDetail, connectionKindLabel } from "./flowGraph";
 
 export interface NodeInspectorProps {
   node: GraphNode;
@@ -775,75 +781,272 @@ function LimitForm({
   );
 }
 
-function SourceForm({
+function SourceFileForm({
   initial,
   uploads,
-  connections,
   onApply,
 }: {
   initial: DataOf<"source">;
   uploads: FileInfo[];
-  connections: DbConnectionInfo[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const initialKey =
-    "connectionId" in initial ? `pg:${initial.connectionId}` : `file:${initial.fileId}`;
-  const [entryKey, setEntryKey] = useState(initialKey);
-  const [query, setQuery] = useState(
-    "connectionId" in initial ? initial.query : "SELECT * FROM my_table",
-  );
-  if (uploads.length === 0 && connections.length === 0) {
+  const [entryKey, setEntryKey] = useState(`file:${initial.fileId}`);
+  if (uploads.length === 0) {
     return (
       <Text size="sm">
-        Upload a file or add a database connection in the Sources vault (left
-        panel) first.
+        Upload a data file in the Sources vault (left panel) first.
       </Text>
     );
   }
-  const known =
-    uploads.some((u) => `file:${u.fileId}` === entryKey) ||
-    connections.some((c) => `pg:${c.id}` === entryKey);
-  const isPg = entryKey.startsWith("pg:");
+  const known = uploads.some((u) => `file:${u.fileId}` === entryKey);
   return (
     <Stack gap="sm">
       <Select
-        label="Vault entry"
-        placeholder="Pick a file or connection"
-        data={[
-          {
-            group: "Files",
-            items: uploads.map((u) => ({
-              value: `file:${u.fileId}`,
-              label: `${u.fileName} (${u.shape.rows}×${u.shape.columns})`,
-            })),
-          },
-          {
-            group: "Postgres",
-            items: connections.map((c) => ({
-              value: `pg:${c.id}`,
-              label: `${c.name} (${c.user}@${c.host}:${c.port}/${c.database})`,
-            })),
-          },
-        ]}
+        label="File"
+        placeholder="Pick an uploaded file"
+        data={uploads.map((u) => ({
+          value: `file:${u.fileId}`,
+          label: `${u.fileName} (${u.shape.rows}×${u.shape.columns})`,
+        }))}
         value={known ? entryKey : null}
         onChange={(v) => setEntryKey(v ?? "")}
       />
-      {isPg && (
-        <Textarea
-          label="SQL query"
-          autosize
-          minRows={3}
-          value={query}
-          onChange={(e) => setQuery(e.currentTarget.value)}
-        />
-      )}
-      <ApplyButton
-        onClick={() =>
-          isPg
-            ? onApply({ connectionId: entryKey.slice(3), query: query.trim() })
-            : onApply({ fileId: entryKey.slice(5) })
-        }
+      <ApplyButton onClick={() => onApply({ fileId: entryKey.slice(5) })} />
+    </Stack>
+  );
+}
+
+function DbQueryForm({
+  initial,
+  connections,
+  onApply,
+}: {
+  initial: DataOf<"dbQuery">;
+  connections: DbConnectionInfo[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
+  const [query, setQuery] = useState(initial.query);
+  if (connections.length === 0) {
+    return (
+      <Text size="sm">
+        Add a database connection in the Sources vault (left panel) first.
+      </Text>
+    );
+  }
+  const known = connections.some((c) => `db:${c.id}` === entryKey);
+  return (
+    <Stack gap="sm">
+      <Select
+        label="Connection"
+        placeholder="Pick a connection"
+        data={connections.map((c) => ({
+          value: `db:${c.id}`,
+          label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
+        }))}
+        value={known ? entryKey : null}
+        onChange={(v) => setEntryKey(v ?? "")}
       />
+      <Textarea
+        label="SQL query"
+        autosize
+        minRows={3}
+        value={query}
+        onChange={(e) => setQuery(e.currentTarget.value)}
+      />
+      <ApplyButton
+        onClick={() => onApply({ connectionId: entryKey.slice(3), query: query.trim() })}
+      />
+    </Stack>
+  );
+}
+
+function DbInsertForm({
+  initial,
+  connections,
+  columnNames,
+  lastInserted,
+  onApply,
+}: {
+  initial: DataOf<"insert">;
+  connections: DbConnectionInfo[];
+  columnNames: string[];
+  lastInserted?: number;
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
+  const [table, setTable] = useState(initial.table);
+  const [rows, setRows] = useState<Array<{ source: string; target: string }>>(() =>
+    initial.columns
+      ? initial.columns.map((c) => ({ ...c }))
+      : columnNames.map((c) => ({ source: c, target: c })),
+  );
+  const selectedConnectionId = entryKey.startsWith("db:") ? entryKey.slice(3) : "";
+  const [tables, setTables] = useState<string[] | null>(null);
+  const [tablesLoading, setTablesLoading] = useState(false);
+  const [tablesError, setTablesError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  useEffect(() => {
+    if (!selectedConnectionId || !connections.some((c) => c.id === selectedConnectionId)) {
+      setTables(null);
+      setTablesError(null);
+      return;
+    }
+    let cancelled = false;
+    setTablesLoading(true);
+    setTablesError(null);
+    fetchConnectionTables(selectedConnectionId)
+      .then((t) => {
+        if (!cancelled) setTables(t);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setTables(null);
+          setTablesError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTablesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedConnectionId, retryNonce, connections]);
+  if (connections.length === 0) {
+    return (
+      <Text size="sm">
+        Add a database connection in the Sources vault (left panel) first.
+      </Text>
+    );
+  }
+  const known = connections.some((c) => `db:${c.id}` === entryKey);
+  const commit = (connectionId: string, tableValue: string) => {
+    const cleaned = rows
+      .map((r) => ({ source: r.source.trim(), target: r.target.trim() }))
+      .filter((r) => r.source.length > 0 && r.target.length > 0);
+    const isIdentity =
+      cleaned.length > 0 &&
+      columnNames.length > 0 &&
+      cleaned.length === columnNames.length &&
+      cleaned.every((r, i) => r.source === columnNames[i] && r.target === r.source);
+    onApply({
+      connectionId,
+      table: tableValue,
+      ...(cleaned.length > 0 && !isIdentity ? { columns: cleaned } : {}),
+    });
+  };
+  const apply = () => commit(entryKey.slice(3), table.trim());
+  // Table edits persist immediately (lookup pick / leaving the field), so the
+  // name is never stranded in a draft the way a forgotten Apply would leave it.
+  const commitTable = (tableValue: string) => {
+    const trimmed = tableValue.trim();
+    if (!InsertTableSchema.safeParse(trimmed).success) return;
+    if (trimmed === initial.table && entryKey.slice(3) === initial.connectionId) return;
+    commit(entryKey.slice(3), trimmed);
+  };
+  return (
+    <Stack gap="sm">
+      <Alert color="yellow" variant="light">
+        Terminal sink: <b>running the flow</b> appends these rows to the table
+        in one transaction. Previewing this node shows the rows that would be
+        inserted and writes nothing. Picking a table (or leaving the table
+        field) saves it immediately.
+        {typeof lastInserted === "number" && (
+          <>
+            {" "}
+            Last full run inserted <b>{lastInserted}</b> row(s).
+          </>
+        )}
+      </Alert>
+      <Select
+        label="Connection"
+        placeholder="Pick a connection"
+        data={connections.map((c) => ({
+          value: `db:${c.id}`,
+          label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
+        }))}
+        value={known ? entryKey : null}
+        onChange={(v) => setEntryKey(v ?? "")}
+      />
+      <Autocomplete
+        label="Table (name or schema.name)"
+        description={
+          tables && tables.length > 0
+            ? "Type to search this connection's tables, or type a name directly."
+            : undefined
+        }
+        placeholder={
+          tablesLoading
+            ? "Loading tables…"
+            : tables && tables.length > 0
+              ? "Type or pick a table"
+              : "my_table or public.my_table"
+        }
+        data={tables ?? []}
+        value={table}
+        onChange={setTable}
+        onOptionSubmit={(v) => {
+          setTable(v);
+          commitTable(v);
+        }}
+        onBlur={() => commitTable(table)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.currentTarget.blur();
+        }}
+        error={tablesError ?? undefined}
+        limit={100}
+        rightSection={
+          tablesLoading ? (
+            <Loader size="xs" />
+          ) : known && selectedConnectionId ? (
+            <ActionIcon
+              variant="transparent"
+              aria-label="Refresh table list"
+              title="Refresh table list"
+              onClick={() => setRetryNonce((n) => n + 1)}
+            >
+              <IconRefresh size={16} />
+            </ActionIcon>
+          ) : undefined
+        }
+        rightSectionPointerEvents={tablesLoading ? "none" : "auto"}
+      />
+      {rows.length > 0 ? (
+        <Stack gap={4}>
+          <Text size="xs" c="dimmed">
+            Column mapping (input → target); remove a row to skip that column.
+            Identity mapping over all input columns is saved implicit.
+          </Text>
+          {rows.map((row, i) => (
+            <Group key={i} gap="xs" wrap="nowrap">
+              <Text size="sm" style={{ width: 110, flexShrink: 0 }}>
+                {row.source}
+              </Text>
+              <Text size="sm">→</Text>
+              <TextInput
+                aria-label={`Target column for ${row.source}`}
+                value={row.target}
+                onChange={(e) =>
+                  setRows((prev) =>
+                    prev.map((r, j) => (j === i ? { ...r, target: e.currentTarget.value } : r)),
+                  )
+                }
+                style={{ flex: 1 }}
+              />
+              <RemoveButton
+                label={`Remove mapping for ${row.source}`}
+                onClick={() => setRows((prev) => prev.filter((_, j) => j !== i))}
+              />
+            </Group>
+          ))}
+        </Stack>
+      ) : (
+        <Text size="xs" c="dimmed">
+          No input columns known yet — all input columns will be inserted
+          as-is. Connect an upstream node, then reopen to map/rename columns.
+        </Text>
+      )}
+      <ApplyButton onClick={apply} />
     </Stack>
   );
 }
@@ -872,10 +1075,21 @@ export function NodeInspector({
       </Group>
 
       {kind === "source" && (
-        <SourceForm
-          initial={flowData as DataOf<"source">}
-          uploads={uploads}
+        <SourceFileForm initial={flowData as DataOf<"source">} uploads={uploads} onApply={apply} />
+      )}
+      {kind === "dbQuery" && (
+        <DbQueryForm
+          initial={flowData as DataOf<"dbQuery">}
           connections={connections}
+          onApply={apply}
+        />
+      )}
+      {kind === "insert" && (
+        <DbInsertForm
+          initial={flowData as DataOf<"insert">}
+          connections={connections}
+          columnNames={columnNames}
+          lastInserted={node.data.lastInserted}
           onApply={apply}
         />
       )}

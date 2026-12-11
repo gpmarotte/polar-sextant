@@ -7,8 +7,10 @@ import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow"
 import {
   createConnection,
   deleteConnection,
-  fetchPostgresRows,
+  fetchRows,
   getConnection,
+  insertRows,
+  listTables,
   listConnections,
   testConnection,
   testStoredConnection,
@@ -18,11 +20,11 @@ import { runFlow } from "../src/flow/engine.js";
 import type { FlowSources } from "../src/flow/engine.js";
 import { FlowError } from "../src/flow/errors.js";
 import { validateFlow } from "../src/flow/validate.js";
-import { frameFromPgRows, frameSchema } from "../src/frames.js";
+import { frameFromRows, frameSchema } from "../src/frames.js";
 
 const dbSource = (id: string, connectionId = "pg1"): FlowNode => ({
   id,
-  type: "source",
+  type: "dbQuery",
   data: { connectionId, query: "SELECT order_id, category, price FROM orders" },
 });
 const out = (): FlowNode => ({ id: "out", type: "output", data: {} });
@@ -32,23 +34,24 @@ const stubSources = (overrides: Partial<FlowSources> = {}): FlowSources => ({
   resolveFile: (fileId) => {
     throw new FlowError(400, `Unknown source file "${fileId}".`);
   },
-  fetchPostgres: async () => ({
+  fetchRows: async () => ({
     rows: [
       { order_id: 1, category: "fruit", price: 1.5 },
       { order_id: 2, category: "veg", price: 2.0 },
     ],
     fields: [
-      { name: "order_id", dataTypeID: 23 },
-      { name: "category", dataTypeID: 1043 },
-      { name: "price", dataTypeID: 701 },
+      { name: "order_id", dtype: "int64" },
+      { name: "category", dtype: "string" },
+      { name: "price", dtype: "float64" },
     ],
   }),
+  insertRows: async (_connectionId, _table, _targets, rows) => ({ inserted: rows.length }),
   fileExists: () => false,
   connectionExists: (id) => id === "pg1",
   ...overrides,
 });
 
-describe("postgres source validation", () => {
+describe("dbQuery source validation", () => {
   it("rejects an unknown connectionId", () => {
     const flow = flowOf([dbSource("db", "nope"), out()], [{ source: "db", target: "out" }]);
     expect(() => validateFlow(flow, stubSources())).toThrowError(
@@ -62,7 +65,7 @@ describe("postgres source validation", () => {
   });
 });
 
-describe("postgres source execution (stubbed fetcher)", () => {
+describe("dbQuery source execution (stubbed fetcher)", () => {
   it("materializes query rows into a frame", async () => {
     const filter: FlowNode = {
       id: "f",
@@ -84,7 +87,7 @@ describe("postgres source execution (stubbed fetcher)", () => {
   it("surfaces fetcher failures as node errors", async () => {
     const flow = flowOf([dbSource("db"), out()], [{ source: "db", target: "out" }]);
     const sources = stubSources({
-      fetchPostgres: async () => {
+      fetchRows: async () => {
         throw new Error("connection refused");
       },
     });
@@ -92,14 +95,14 @@ describe("postgres source execution (stubbed fetcher)", () => {
   });
 });
 
-describe("frameFromPgRows", () => {
+describe("frameFromRows", () => {
   it("builds a correctly-typed empty frame from fields", () => {
-    const frame = frameFromPgRows([], [
-      { name: "id", dataTypeID: 20 },
-      { name: "active", dataTypeID: 16 },
-      { name: "price", dataTypeID: 1700 },
-      { name: "day", dataTypeID: 1082 },
-      { name: "label", dataTypeID: 25 },
+    const frame = frameFromRows([], [
+      { name: "id", dtype: "int64" },
+      { name: "active", dtype: "bool" },
+      { name: "price", dtype: "string" },
+      { name: "day", dtype: "string" },
+      { name: "label", dtype: "string" },
     ]);
     expect(frame.height).toBe(0);
     expect(frameSchema(frame)).toEqual([
@@ -112,7 +115,7 @@ describe("frameFromPgRows", () => {
   });
 
   it("preserves int8 precision via BigInt", () => {
-    const frame = frameFromPgRows([{ big: 9007199254740993n }], [{ name: "big", dataTypeID: 20 }]);
+    const frame = frameFromRows([{ big: 9007199254740993n }], [{ name: "big", dtype: "int64" }]);
     const records = frame.toRecords() as Record<string, unknown>[];
     expect(String(records[0]?.["big"])).toBe("9007199254740993");
   });
@@ -134,6 +137,7 @@ describe("connection vault store", () => {
   });
 
   const input = {
+    kind: "postgres" as const,
     name: "Local analytics",
     host: "127.0.0.1",
     port: 5432,
@@ -199,6 +203,35 @@ describe("codegen for postgres sources", () => {
   });
 });
 
+describe("codegen for SQL Server sources", () => {
+  const flow: Flow = {
+    version: 1,
+    nodes: [dbSource("db1", "mssql1"), out()],
+    edges: [{ source: "db1", target: "out" }],
+  };
+  const sources = new Map([
+    [
+      "mssql1",
+      { fileName: "Analytics", connectionName: "Analytics", connectionKind: "sqlserver" as const },
+    ],
+  ]);
+
+  it("emits a mssql pool snippet (TS)", () => {
+    const ts = generateTypeScriptCode(flow, sources);
+    expect(ts).toContain('import sql from "mssql";');
+    expect(ts).toContain("mssqlPool.request().query");
+    expect(ts).toContain("POLAR_SEXTANT_MSSQL_SERVER");
+    expect(ts).toContain("await mssqlPool.close();");
+    expect(ts).not.toContain("pgClient");
+  });
+
+  it("emits read_database_uri with the mssql scheme (Python)", () => {
+    const py = generatePythonCode(flow, sources);
+    expect(py).toContain("pl.read_database_uri");
+    expect(py).toContain("mssql://user:password@server:port/database");
+  });
+});
+
 const pgUrl = process.env.POLAR_SEXTANT_TEST_PG_URL;
 
 describe.skipIf(!pgUrl)("postgres integration (live)", () => {
@@ -218,6 +251,7 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         "INSERT INTO psx_orders VALUES (1, 'fruit', 1.50), (2, 'veg', 2.00), (3, 'fruit', 3.25)",
       );
       const created = await createConnection({
+        kind: "postgres" as const,
         name: "Integration PG",
         host: url.hostname,
         port: Number(url.port || 5432),
@@ -231,7 +265,8 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         resolveFile: () => {
           throw new FlowError(400, "no files in this test");
         },
-        fetchPostgres: (id, query) => fetchPostgresRows(id, query),
+        fetchRows: (id, query) => fetchRows(id, query),
+        insertRows: (id, table, targets, rows) => insertRows(id, table, targets, rows),
         fileExists: () => false,
         connectionExists: (id) => id === connectionId,
       };
@@ -239,7 +274,7 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         [
           {
             id: "db",
-            type: "source",
+            type: "dbQuery",
             data: {
               connectionId: created.id,
               query: "SELECT order_id, category, price FROM psx_orders ORDER BY order_id",
@@ -256,6 +291,7 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         { order_id: 3, category: "fruit", price: "3.25" },
       ]);
       await testStoredConnection(created.id);
+      expect(await listTables(created.id)).toContain("public.psx_orders");
     } finally {
       if (connectionId) await deleteConnection(connectionId).catch(() => undefined);
       await pool.query("DROP TABLE IF EXISTS psx_orders").catch(() => undefined);

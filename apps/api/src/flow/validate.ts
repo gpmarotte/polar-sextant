@@ -78,7 +78,7 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
     if (!targetNode) {
       throw new FlowError(400, `Edge references unknown target node "${edge.target}".`, edge.target);
     }
-    if (targetNode.type === "source") {
+    if (targetNode.type === "source" || targetNode.type === "dbQuery") {
       throw new FlowError(400, `Source node "${targetNode.id}" must not have incoming edges.`, targetNode.id);
     }
 
@@ -134,21 +134,24 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
   }
 
   for (const node of flow.nodes) {
-    if (node.type === "source" && "fileId" in node.data && !sources.fileExists(node.data.fileId)) {
+    if (node.type === "source" && !sources.fileExists(node.data.fileId)) {
       throw new FlowError(
         400,
         `Source node "${node.id}" references unknown file "${node.data.fileId}" (upload it again).`,
         node.id,
       );
     }
-    if (
-      node.type === "source" &&
-      "connectionId" in node.data &&
-      !sources.connectionExists(node.data.connectionId)
-    ) {
+    if (node.type === "dbQuery" && !sources.connectionExists(node.data.connectionId)) {
       throw new FlowError(
         400,
-        `Source node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
+        `Source query node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
+        node.id,
+      );
+    }
+    if (node.type === "insert" && !sources.connectionExists(node.data.connectionId)) {
+      throw new FlowError(
+        400,
+        `Insert node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
         node.id,
       );
     }
@@ -201,6 +204,17 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
       const dup = duplicates(outNames) ?? duplicates(node.data.columns.map((c) => c.name));
       if (dup) {
         throw new FlowError(400, `Select node "${node.id}" repeats column "${dup}".`, node.id);
+      }
+    }
+
+    if (node.type === "insert" && node.data.columns) {
+      const dup = duplicates(node.data.columns.map((c) => c.target));
+      if (dup) {
+        throw new FlowError(
+          400,
+          `Insert node "${node.id}" repeats target column "${dup}".`,
+          node.id,
+        );
       }
     }
 

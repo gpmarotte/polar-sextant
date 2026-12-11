@@ -13,9 +13,11 @@ import {
   connectionExists,
   createConnection,
   deleteConnection,
-  fetchPostgresRows,
+  fetchRows,
   initConnectionsDir,
+  insertRows,
   listConnections,
+  listTables,
   rebuildConnections,
   testConnection,
   testStoredConnection,
@@ -100,7 +102,9 @@ export async function buildApp(): Promise<FastifyInstance> {
       }
       return { path: stored.path, format: stored.format };
     },
-    fetchPostgres: (connectionId, query) => fetchPostgresRows(connectionId, query),
+    fetchRows: (connectionId, query) => fetchRows(connectionId, query),
+    insertRows: (connectionId, table, targets, rows) =>
+      insertRows(connectionId, table, targets, rows),
     fileExists: (fileId) => getStoredFile(fileId) !== undefined,
     connectionExists: (id) => connectionExists(id),
   };
@@ -141,6 +145,10 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.post<{ Params: { id: string } }>("/api/connections/:id/test", async (request) => {
     await testStoredConnection(request.params.id);
     return { ok: true };
+  });
+
+  app.get<{ Params: { id: string } }>("/api/connections/:id/tables", async (request) => {
+    return { tables: await listTables(request.params.id) };
   });
 
   app.post("/api/connections", async (request, reply) => {

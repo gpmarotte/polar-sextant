@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Accordion,
   Alert,
@@ -10,11 +10,13 @@ import {
   Modal,
   ScrollArea,
   Select,
+  Splitter,
   Stack,
   Tabs,
   Text,
   TextInput,
   Title,
+  useAppShellResize,
 } from "@mantine/core";
 import {
   Background,
@@ -25,6 +27,7 @@ import {
   useNodesState,
 } from "@xyflow/react";
 import type { Connection, Edge, ReactFlowInstance } from "@xyflow/react";
+import type { SplitterPaneSize, UseSplitterReturnValue } from "@mantine/hooks";
 import type {
   ColumnSchema,
   DbConnectionInfo,
@@ -40,6 +43,8 @@ import {
   IconArrowsSplit,
   IconColumnInsertRight,
   IconColumns3,
+  IconDatabase,
+  IconDatabaseImport,
   IconFileUpload,
   IconFilter,
   IconFlag,
@@ -79,11 +84,16 @@ import { FlowNodeCard } from "./FlowNodeCard";
 import { NodeInspector } from "./NodeInspector";
 import { ResultPreview } from "./ResultPreview";
 import type { GraphNode } from "./flowGraph";
-import { KIND_META, defaultFlowData, makeNodeId } from "./flowGraph";
+import {
+  KIND_META,
+  connectionKindLabel,
+  defaultFlowData,
+  makeNodeId,
+} from "./flowGraph";
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
-  { id: "io", label: "Input & output", kinds: ["source", "output"] },
+  { id: "io", label: "Input & output", kinds: ["source", "dbQuery", "insert", "output"] },
   {
     id: "transform",
     label: "Transform",
@@ -95,11 +105,22 @@ const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[]
 
 const PALETTE_KINDS: FlowNodeKind[] = PALETTE_CATEGORIES.flatMap((c) => c.kinds);
 
+/** `SQL Server · name` / `Postgres · name` label for a source node's connection. */
+function connectionLabel(
+  id: string | undefined,
+  byId: ReadonlyMap<string, DbConnectionInfo>,
+): string {
+  const conn = id ? byId.get(id) : undefined;
+  return conn ? `${connectionKindLabel(conn.kind)} · ${conn.name}` : "DB · missing connection";
+}
+
 const nodeTypes = { flowNode: FlowNodeCard };
 
 /** Representative Tabler icon per node kind, shown in the left palette. */
 const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   source: IconFileUpload,
+  dbQuery: IconDatabase,
+  insert: IconDatabaseImport,
   filter: IconFilter,
   select: IconColumns3,
   withColumn: IconColumnInsertRight,
@@ -115,6 +136,55 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   limit: IconListNumbers,
   output: IconFlag,
 };
+
+/** localStorage key for the bottom results panel height (px). */
+const RESULTS_HEIGHT_STORAGE_KEY = "polar-sextant:results-panel-height";
+const RESULTS_PANEL_DEFAULT_HEIGHT = 260;
+const RESULTS_PANEL_MIN_HEIGHT = 140;
+/** Sanity bound for a stored height from an older session/window size. */
+const RESULTS_PANEL_MAX_HEIGHT = 1200;
+
+/** localStorage key for the right inspector panel width (px). */
+const INSPECTOR_WIDTH_STORAGE_KEY = "polar-sextant:inspector-width";
+const INSPECTOR_DEFAULT_WIDTH = 300;
+const INSPECTOR_MIN_WIDTH = 220;
+const INSPECTOR_MAX_WIDTH = 640;
+
+function readStoredPixelSize(key: string, min: number, max: number, fallback: number): number {
+  try {
+    const stored = Number(localStorage.getItem(key));
+    if (Number.isFinite(stored) && stored >= min && stored <= max) {
+      return Math.round(stored);
+    }
+  } catch {
+    // localStorage unavailable — fall through to the default size.
+  }
+  return fallback;
+}
+
+function readStoredResultsHeight(): number {
+  return readStoredPixelSize(
+    RESULTS_HEIGHT_STORAGE_KEY,
+    RESULTS_PANEL_MIN_HEIGHT,
+    RESULTS_PANEL_MAX_HEIGHT,
+    RESULTS_PANEL_DEFAULT_HEIGHT,
+  );
+}
+
+function readStoredInspectorWidth(): number {
+  return readStoredPixelSize(
+    INSPECTOR_WIDTH_STORAGE_KEY,
+    INSPECTOR_MIN_WIDTH,
+    INSPECTOR_MAX_WIDTH,
+    INSPECTOR_DEFAULT_WIDTH,
+  );
+}
+
+/** Bottom-pane height (index 1) from splitter sizes, or null when collapsed. */
+function resultsHeightFromSizes(sizes: SplitterPaneSize[]): number | null {
+  const height = Number.parseFloat(String(sizes[1] ?? ""));
+  return Number.isFinite(height) && height > 0 ? height : null;
+}
 
 function seedOutputNode(): GraphNode {
   return {
@@ -148,6 +218,72 @@ export function App() {
   const [resultsTab, setResultsTab] = useState<string>("preview");
   const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
+
+  // Bottom results panel splitter: canvas pane is flexible, results pane is
+  // a fixed pixel height. `showResults` mirrors the results pane's collapsed
+  // state in both directions — the header button collapses/expands it (via
+  // the imperative API below), and dragging it shut hides it.
+  const splitterRef = useRef<UseSplitterReturnValue | null>(null);
+  const [initialResultsHeight] = useState(readStoredResultsHeight);
+  const resultsHeightRef = useRef(initialResultsHeight);
+  const resultsHeightPersistTimerRef = useRef<number | null>(null);
+
+  const persistResultsHeight = useCallback((height: number) => {
+    try {
+      localStorage.setItem(RESULTS_HEIGHT_STORAGE_KEY, String(Math.round(height)));
+    } catch {
+      // Panel still resizes for this session without persistence.
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (showResults) splitterRef.current?.expand(1);
+    else splitterRef.current?.collapse(1);
+  }, [showResults]);
+
+  useEffect(() => {
+    return () => {
+      if (resultsHeightPersistTimerRef.current !== null) {
+        window.clearTimeout(resultsHeightPersistTimerRef.current);
+        persistResultsHeight(resultsHeightRef.current);
+      }
+    };
+  }, [persistResultsHeight]);
+
+  // Right inspector panel: AppShell's native aside resizing (drag the
+  // handle on the aside's left edge; arrow keys ±10px, Shift ±50px,
+  // double-click resets to the configured 300px). The width persists via
+  // `initialSizes` + `onResizeEnd`; a reset clears the size override without
+  // firing `onResizeEnd`, so the effect below drops the stored width then.
+  const [initialInspectorWidth] = useState(readStoredInspectorWidth);
+  const persistInspectorWidth = useCallback((width: number) => {
+    try {
+      localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    } catch {
+      // Panel still resizes for this session without persistence.
+    }
+  }, []);
+  const resize = useAppShellResize({
+    aside: {
+      min: INSPECTOR_MIN_WIDTH,
+      max: INSPECTOR_MAX_WIDTH,
+      label: "Resize inspector panel",
+    },
+    initialSizes: { aside: initialInspectorWidth },
+    onResizeEnd: (sizes) => {
+      if (sizes.aside !== undefined) persistInspectorWidth(sizes.aside);
+    },
+  });
+
+  useEffect(() => {
+    if (resize.aside.size === undefined) {
+      try {
+        localStorage.removeItem(INSPECTOR_WIDTH_STORAGE_KEY);
+      } catch {
+        // Nothing to clear when storage is unavailable.
+      }
+    }
+  }, [resize.aside.size]);
 
   const [flowName, setFlowName] = useState("Untitled flow");
   const [savedId, setSavedId] = useState<string | null>(null);
@@ -289,9 +425,12 @@ export function App() {
     const label =
       opts?.fileLabel ??
       (kind === "source"
-        ? (uploads.at(-1)?.fileName ??
-          (connections[0] ? `Postgres · ${connections[0].name}` : undefined))
-        : undefined);
+        ? uploads.at(-1)?.fileName
+        : kind === "dbQuery"
+          ? (connections[0]
+              ? `${connectionKindLabel(connections[0].kind)} · ${connections[0].name}`
+              : undefined)
+          : undefined);
     const node: GraphNode = {
       id,
       type: "flowNode",
@@ -331,6 +470,7 @@ export function App() {
       event.dataTransfer.getData("text/plain")) as FlowNodeKind;
     if (!PALETTE_KINDS.includes(kind)) return;
     if (kind === "source" && uploads.length === 0) return;
+    if ((kind === "dbQuery" || kind === "insert") && connections.length === 0) return;
     if (kind === "output" && nodes.some((n) => n.data.kind === "output")) return;
     const position = rfRef.current?.screenToFlowPosition({
       x: event.clientX,
@@ -362,13 +502,21 @@ export function App() {
           n.data.kind === "source"
             ? fd.fileId
               ? uploadsById.get(fd.fileId)?.fileName
-              : fd.connectionId
-                ? `Postgres · ${connectionsById.get(fd.connectionId)?.name ?? "missing connection"}`
+              : n.data.fileLabel
+            : n.data.kind === "dbQuery"
+              ? fd.connectionId
+                ? connectionLabel(fd.connectionId, connectionsById)
                 : n.data.fileLabel
-            : n.data.fileLabel;
+              : n.data.fileLabel;
         return {
           ...n,
-          data: { ...n.data, flowData, hasError: false, ...(fileLabel ? { fileLabel } : {}) },
+          data: {
+            ...n.data,
+            flowData,
+            hasError: false,
+            lastInserted: undefined,
+            ...(fileLabel ? { fileLabel } : {}),
+          },
         };
       }),
     );
@@ -531,13 +679,10 @@ export function App() {
         kind: n.type,
         flowData: n.data as Record<string, unknown>,
         ...(n.type === "source"
-          ? {
-              fileLabel:
-                "connectionId" in n.data
-                  ? `Postgres · ${connectionsById.get(n.data.connectionId)?.name ?? "missing connection"}`
-                  : (uploadsById.get(n.data.fileId)?.fileName ?? "missing upload"),
-            }
-          : {}),
+          ? { fileLabel: uploadsById.get(n.data.fileId)?.fileName ?? "missing upload" }
+          : n.type === "dbQuery"
+            ? { fileLabel: connectionLabel(n.data.connectionId, connectionsById) }
+            : {}),
       },
     }));
     if (!loadedNodes.some((n) => n.data.kind === "output")) {
@@ -590,7 +735,7 @@ export function App() {
       })
       .filter((s): s is { fileId: string; fileName: string } => s !== null);
     const connectionRefs = nodes
-      .filter((n) => n.data.kind === "source")
+      .filter((n) => n.data.kind === "dbQuery" || n.data.kind === "insert")
       .map((n) => {
         const connectionId = (n.data.flowData as { connectionId?: string }).connectionId;
         const name = connectionId ? connectionsById.get(connectionId)?.name : undefined;
@@ -659,7 +804,7 @@ export function App() {
       flow = {
         ...flow,
         nodes: flow.nodes.map((n) => {
-          if (n.type !== "source" || !("fileId" in n.data)) return n;
+          if (n.type !== "source") return n;
           const currentFileId = n.data.fileId;
           const meta = sourcesMeta!.find((s) => s.fileId === currentFileId);
           const mapped = meta ? byFileName.get(meta.fileName) : undefined;
@@ -675,13 +820,21 @@ export function App() {
       flow = {
         ...flow,
         nodes: flow.nodes.map((n) => {
-          if (n.type !== "source" || !("connectionId" in n.data)) return n;
+          if (n.type !== "dbQuery" && n.type !== "insert") return n;
           const currentConnectionId = n.data.connectionId;
           const meta = connectionsMeta!.find((m) => m.connectionId === currentConnectionId);
           const mapped = meta ? byConnectionName.get(meta.name) : undefined;
-          return mapped && mapped !== currentConnectionId
+          if (!mapped || mapped === currentConnectionId) return n;
+          return n.type === "dbQuery"
             ? { ...n, data: { connectionId: mapped, query: n.data.query } }
-            : n;
+            : {
+                ...n,
+                data: {
+                  connectionId: mapped,
+                  table: n.data.table,
+                  ...(n.data.columns ? { columns: n.data.columns } : {}),
+                },
+              };
         }),
       };
     }
@@ -747,6 +900,7 @@ export function App() {
               hasError: false,
               signalOut: signals[n.id],
               signalIn: sources.length ? sources.every((s) => signals[s] === true) : undefined,
+              lastInserted: result.inserts?.[n.id]?.rows,
             },
           };
         }),
@@ -783,6 +937,7 @@ export function App() {
             hasError: n.id === runErr.nodeId,
             signalIn: undefined,
             signalOut: undefined,
+            lastInserted: undefined,
           },
         })),
       );
@@ -806,6 +961,7 @@ export function App() {
       navbar={{ width: 232, breakpoint: "sm" }}
       aside={{ width: 300, breakpoint: "sm" }}
       padding={0}
+      resize={resize}
     >
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
@@ -934,6 +1090,7 @@ export function App() {
                       {category.kinds.map((kind) => {
                         const disabled =
                           (kind === "source" && uploads.length === 0) ||
+                          ((kind === "dbQuery" || kind === "insert") && connections.length === 0) ||
                           (kind === "output" && hasOutput);
                         const Icon = KIND_ICONS[kind];
                         return (
@@ -1004,58 +1161,106 @@ export function App() {
       </AppShell.Aside>
 
       <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 44px)" }}>
-        <div
-          ref={canvasWrapRef}
-          style={{ flex: 1, minHeight: 0, position: "relative" }}
-          onDragOver={onCanvasDragOver}
-          onDrop={onCanvasDrop}
-        >
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            isValidConnection={isValidConnection}
-            onSelectionChange={({ nodes: selected }) =>
-              setSelectedId(selected[0]?.id ?? null)
+        <Splitter
+          orientation="vertical"
+          splitterRef={splitterRef}
+          style={{ flex: 1, minHeight: 0 }}
+          step="10px"
+          shiftStep="50px"
+          handleColor="gray.3"
+          onSizeChange={(sizes) => {
+            const height = resultsHeightFromSizes(sizes);
+            if (height === null) return;
+            resultsHeightRef.current = height;
+            if (resultsHeightPersistTimerRef.current !== null) {
+              window.clearTimeout(resultsHeightPersistTimerRef.current);
             }
-            nodeTypes={nodeTypes}
-            onInit={(instance) => {
-              rfRef.current = instance;
-            }}
-            defaultViewport={{ x: 16, y: 16, zoom: 0.85 }}
-            minZoom={0.25}
-            maxZoom={2}
-            proOptions={{ hideAttribution: true }}
+            resultsHeightPersistTimerRef.current = window.setTimeout(() => {
+              resultsHeightPersistTimerRef.current = null;
+              persistResultsHeight(resultsHeightRef.current);
+            }, 250);
+          }}
+          onResizeEnd={(_handleIndex, sizes) => {
+            const height = resultsHeightFromSizes(sizes);
+            if (height !== null) resultsHeightRef.current = height;
+            if (resultsHeightPersistTimerRef.current !== null) {
+              window.clearTimeout(resultsHeightPersistTimerRef.current);
+              resultsHeightPersistTimerRef.current = null;
+            }
+            persistResultsHeight(resultsHeightRef.current);
+          }}
+          onCollapseChange={(panelIndex, collapsed) => {
+            if (panelIndex === 1) setShowResults(!collapsed);
+          }}
+          getHandleProps={() => ({
+            "aria-label": "Resize results panel",
+            withHandle: showResults,
+            disabled: !showResults,
+          })}
+        >
+          <Splitter.Pane
+            defaultSize={100}
+            min={10}
+            style={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}
           >
-            <Background />
-            <Controls />
-          </ReactFlow>
-          {nodes.length <= 1 && (
             <div
-              style={{
-                position: "absolute",
-                left: "50%",
-                top: 24,
-                transform: "translateX(-50%)",
-                pointerEvents: "none",
-              }}
+              ref={canvasWrapRef}
+              style={{ flex: 1, minHeight: 0, position: "relative" }}
+              onDragOver={onCanvasDragOver}
+              onDrop={onCanvasDrop}
             >
-              <Text c="dimmed" ta="center">
-                Upload a file to create a source node wired to the output, then
-                insert transforms between them.
-              </Text>
+              <ReactFlow
+                nodes={nodes}
+                edges={edges}
+                onNodesChange={onNodesChange}
+                onEdgesChange={onEdgesChange}
+                onConnect={onConnect}
+                isValidConnection={isValidConnection}
+                onSelectionChange={({ nodes: selected }) =>
+                  setSelectedId(selected[0]?.id ?? null)
+                }
+                nodeTypes={nodeTypes}
+                onInit={(instance) => {
+                  rfRef.current = instance;
+                }}
+                defaultViewport={{ x: 16, y: 16, zoom: 0.85 }}
+                minZoom={0.25}
+                maxZoom={2}
+                proOptions={{ hideAttribution: true }}
+              >
+                <Background />
+                <Controls />
+              </ReactFlow>
+              {nodes.length <= 1 && (
+                <div
+                  style={{
+                    position: "absolute",
+                    left: "50%",
+                    top: 24,
+                    transform: "translateX(-50%)",
+                    pointerEvents: "none",
+                  }}
+                >
+                  <Text c="dimmed" ta="center">
+                    Upload a file to create a source node wired to the output, then
+                    insert transforms between them.
+                  </Text>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </Splitter.Pane>
 
-        {showResults && (
-          <div style={{ height: 260, borderTop: "1px solid var(--mantine-color-gray-3)" }}>
+          <Splitter.Pane
+            defaultSize={`${initialResultsHeight}px`}
+            min={`${RESULTS_PANEL_MIN_HEIGHT}px`}
+            collapseThreshold="60px"
+            collapsible
+            style={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}
+          >
             <Tabs
               value={resultsTab}
               onChange={(v) => setResultsTab(v ?? "preview")}
-              style={{ height: "100%", display: "flex", flexDirection: "column" }}
+              style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
             >
               <Tabs.List px="md">
                 <Tabs.Tab value="preview">Preview</Tabs.Tab>
@@ -1156,8 +1361,8 @@ export function App() {
                 </ScrollArea>
               </Tabs.Panel>
             </Tabs>
-          </div>
-        )}
+          </Splitter.Pane>
+        </Splitter>
       </AppShell.Main>
 
       <SettingsModal opened={settingsOpen} onClose={() => setSettingsOpen(false)} />

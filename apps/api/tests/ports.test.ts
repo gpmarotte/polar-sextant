@@ -41,8 +41,11 @@ beforeAll(async () => {
       if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
       return found;
     },
-    fetchPostgres: async () => {
-      throw new Error("Postgres is not available in this test harness.");
+    fetchRows: async () => {
+      throw new Error("Database is not available in this test harness.");
+    },
+    insertRows: async () => {
+      throw new Error("Database is not available in this test harness.");
     },
     fileExists: (fileId) => files.has(fileId),
     connectionExists: () => false,

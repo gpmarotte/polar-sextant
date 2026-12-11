@@ -13,10 +13,12 @@
   "dependencies": {
     "@fastify/multipart": "^10.1.9",
     "fastify": "^5.6.2",
+    "mssql": "^12.8.4",
     "nodejs-polars": "0.26.2",
     "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@types/mssql": "^12.3.2",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.23.1",
     "tsx": "^4.19.0",

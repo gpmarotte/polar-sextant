@@ -181,3 +181,65 @@ describe("withColumn codegen", () => {
     );
   });
 });
+
+describe("insert codegen", () => {
+  const insertSources = new Map([
+    ["orders-id", { fileName: "orders.csv", format: "csv" as const }],
+    ["pg1", { fileName: "PG", connectionName: "PG", connectionKind: "postgres" as const }],
+    ["ms1", { fileName: "MS", connectionName: "MS", connectionKind: "sqlserver" as const }],
+  ]);
+  const sinkFlow = (connectionId: string, table: string, mapped = true): Flow => ({
+    version: 1,
+    nodes: [
+      { id: "s", type: "source", data: { fileId: "orders-id" } },
+      {
+        id: "ins",
+        type: "insert",
+        data: {
+          connectionId,
+          table,
+          ...(mapped ? { columns: [{ source: "order_id", target: "id" }] } : {}),
+        },
+      },
+      { id: "out", type: "output", data: {} },
+    ],
+    edges: [
+      { source: "s", target: "ins" },
+      { source: "s", target: "out" },
+      { source: "ins", target: "out", sourceHandle: "voidOut", targetHandle: "voidIn" },
+    ],
+  });
+
+  it("emits a gated transactional Postgres insert in TypeScript (no frame var)", () => {
+    const ts = generateTypeScriptCode(sinkFlow("pg1", "public.orders"), insertSources);
+    expect(ts).not.toContain("const ins =");
+    expect(ts).toContain("const ins_active = true;");
+    expect(ts).toContain('const ins_mapping = [["order_id","id"]];');
+    expect(ts).toContain('await pgClient.query("BEGIN");');
+    expect(ts).toContain('INSERT INTO \\"public\\".\\"orders\\"');
+    expect(ts).toContain("polarSextantNormalizeValue");
+    expect(ts).toContain('await pgClient.query("COMMIT");');
+  });
+
+  it("emits a transactional SQL Server insert in TypeScript", () => {
+    const ts = generateTypeScriptCode(sinkFlow("ms1", "dbo.orders"), insertSources);
+    expect(ts).toContain("new sql.Transaction(mssqlPool)");
+    expect(ts).toContain("INSERT INTO [dbo].[orders]");
+    expect(ts).toContain("polarSextantMssqlType");
+    expect(ts).toContain("polarSextantQuoteMssqlIdent");
+  });
+
+  it("emits identity mapping when columns are omitted", () => {
+    const ts = generateTypeScriptCode(sinkFlow("pg1", "orders", false), insertSources);
+    expect(ts).toContain("const ins_mapping = null;");
+  });
+
+  it("emits write_database append in Python with mapping select", () => {
+    const py = generatePythonCode(sinkFlow("pg1", "public.orders"), insertSources);
+    expect(py).toContain('ins_df = s.select([pl.col("order_id").alias("id")])');
+    expect(py).toContain("if ins_active and not ins_df.is_empty():");
+    expect(py).toContain('table_name="public.orders"');
+    expect(py).toContain('if_table_exists="append"');
+    expect(py).toContain('os.environ["POLAR_SEXTANT_DATABASE_URL"]');
+  });
+});

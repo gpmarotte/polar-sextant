@@ -4,8 +4,9 @@
  * the web app. The API validates every run request against these schemas,
  * so the graph editor and the executor always agree on the contract.
  *
- * MVP node catalog: source / filter / select / withColumn / sort /
- * groupBy / join / union / split / and / or / xor / not / limit / output.
+ * MVP node catalog: source (file) / dbQuery (database query) / filter /
+ * select / withColumn / sort / groupBy / join / union / split / and / or /
+ * xor / not / limit / insert (terminal DB sink) / output.
  * The logic kinds are pure control nodes over boolean `void` dependency
  * signals. `withColumn` expressions
  * are a small closed set (column, literal, binary arithmetic, cast) — no
@@ -48,6 +49,7 @@ export interface UploadedFile {
 /** Node kinds in the MVP flow catalog. */
 export const FLOW_NODE_KINDS = [
   "source",
+  "dbQuery",
   "filter",
   "select",
   "withColumn",
@@ -61,6 +63,7 @@ export const FLOW_NODE_KINDS = [
   "xor",
   "not",
   "limit",
+  "insert",
   "output",
 ] as const;
 
@@ -88,6 +91,7 @@ const voidOut: PortDef = { id: "voidOut", type: "void" };
  */
 export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[] }> = {
   source: { inputs: [], outputs: [voidOut, tableOut("out")] },
+  dbQuery: { inputs: [], outputs: [voidOut, tableOut("out")] },
   filter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   select: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   withColumn: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
@@ -110,6 +114,10 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   xor: { inputs: [voidIn], outputs: [voidOut] },
   not: { inputs: [voidIn], outputs: [voidOut] },
   limit: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  // Terminal sink: consumes a table and writes it to a database table.
+  // No table output; downstream nodes can only depend on it via `voidOut`
+  // (e.g. wiring `voidOut` into the output node's `voidIn`).
+  insert: { inputs: [voidIn, tableIn("main")], outputs: [voidOut] },
   output: { inputs: [voidIn, tableIn("main")], outputs: [] },
 };
 
@@ -226,18 +234,44 @@ export type JoinHow = z.infer<typeof JoinHowSchema>;
 const nodeBase = { id };
 
 /**
- * A `source` node references the vault: either an uploaded file (`fileId`)
- * or a Postgres connection plus SQL query (`connectionId` + `query`).
+ * A `source` node references an uploaded file (`fileId`). A `dbQuery` node
+ * references a database connection plus SQL query (`connectionId` + `query`).
  * Credentials for connections live server-side only (see DbConnectionInfo).
  */
-export const SourceDataSchema = z.union([
-  z.object({ fileId: id }),
-  z.object({ connectionId: id, query: z.string().trim().min(1) }),
-]);
+export const SourceDataSchema = z.object({ fileId: id });
 export type SourceData = z.infer<typeof SourceDataSchema>;
+
+export const DbQueryDataSchema = z.object({ connectionId: id, query: z.string().trim().min(1) });
+export type DbQueryData = z.infer<typeof DbQueryDataSchema>;
+
+/**
+ * An `insert` node (terminal sink) appends its input frame to a database
+ * table on the referenced connection. `table` is `name` or `schema.name`
+ * (identifiers only — quoted per dialect server-side, never raw SQL).
+ * `columns` optionally maps input columns to target columns (subset +
+ * rename); omitted means identity mapping over all input columns.
+ */
+export const InsertTableSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/,
+    "Table must be a plain name or schema.name",
+  );
+
+export const InsertColumnSchema = z.object({ source: id, target: id });
+export type InsertColumn = z.infer<typeof InsertColumnSchema>;
+
+export const InsertDataSchema = z.object({
+  connectionId: id,
+  table: InsertTableSchema,
+  columns: z.array(InsertColumnSchema).min(1).optional(),
+});
+export type InsertData = z.infer<typeof InsertDataSchema>;
 
 export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({ ...nodeBase, type: z.literal("source"), data: SourceDataSchema }),
+  z.object({ ...nodeBase, type: z.literal("dbQuery"), data: DbQueryDataSchema }),
   z.object({
     ...nodeBase,
     type: z.literal("filter"),
@@ -306,10 +340,12 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
     type: z.literal("limit"),
     data: z.object({ n: z.number().int().positive().max(10_000_000) }),
   }),
+  z.object({ ...nodeBase, type: z.literal("insert"), data: InsertDataSchema }),
   z.object({ ...nodeBase, type: z.literal("output"), data: z.object({}).default({}) }),
 ]);
 export type FlowNode = z.infer<typeof FlowNodeSchema>;
 export type SourceNode = Extract<FlowNode, { type: "source" }>;
+export type DbQueryNode = Extract<FlowNode, { type: "dbQuery" }>;
 export type FilterNode = Extract<FlowNode, { type: "filter" }>;
 export type SelectNode = Extract<FlowNode, { type: "select" }>;
 export type WithColumnNode = Extract<FlowNode, { type: "withColumn" }>;
@@ -323,6 +359,7 @@ export type OrNode = Extract<FlowNode, { type: "or" }>;
 export type XorNode = Extract<FlowNode, { type: "xor" }>;
 export type NotNode = Extract<FlowNode, { type: "not" }>;
 export type LimitNode = Extract<FlowNode, { type: "limit" }>;
+export type InsertNode = Extract<FlowNode, { type: "insert" }>;
 export type OutputNode = Extract<FlowNode, { type: "output" }>;
 
 export const FlowEdgeSchema = z.object({
@@ -357,7 +394,7 @@ export const FlowFileSchema = z.object({
   sources: z
     .array(z.object({ fileId: z.string(), fileName: z.string() }))
     .optional(),
-  /** Postgres connections referenced by source nodes, for id remapping by name on import. */
+  /** Database connections referenced by dbQuery/insert nodes, for id remapping by name on import. */
   connections: z
     .array(z.object({ connectionId: z.string(), name: z.string() }))
     .optional(),
@@ -385,7 +422,9 @@ export type { CodegenSourceInfo, CodegenSources } from "./codegen.js";
  * Public view of a vault database connection. The password never leaves
  * the server; clients only see that one is stored (`hasPassword`).
  */
-export interface DbConnectionInfo {
+export type DbKind = "postgres" | "sqlserver";
+
+export interface PostgresConnectionInfo {
   id: string;
   name: string;
   kind: "postgres";
@@ -397,16 +436,52 @@ export interface DbConnectionInfo {
   hasPassword: boolean;
 }
 
-export const DbConnectionInputSchema = z.object({
-  name: z.string().trim().min(1).max(100),
-  host: z.string().trim().min(1),
-  port: z.number().int().min(1).max(65535).default(5432),
-  database: z.string().trim().min(1),
-  user: z.string().trim().min(1),
-  /** Optional on update: omit or empty to keep the stored password. */
-  password: z.string().optional(),
-  ssl: z.boolean().default(false),
-});
+export interface SqlServerConnectionInfo {
+  id: string;
+  name: string;
+  kind: "sqlserver";
+  /** Server address: `host`, `host\instance`, or `host:port` — passed straight to the driver. */
+  server: string;
+  database: string;
+  user: string;
+  encrypt: boolean;
+  trustServerCertificate: boolean;
+  hasPassword: boolean;
+}
+
+export type DbConnectionInfo = PostgresConnectionInfo | SqlServerConnectionInfo;
+
+/** Response of `GET /api/connections/:id/tables` (schema-qualified names). */
+export interface DbTablesResponse {
+  tables: string[];
+}
+
+const ConnectionNameSchema = z.string().trim().min(1).max(100);
+/** Optional on update: omit or empty to keep the stored password. */
+const ConnectionPasswordSchema = z.string().optional();
+
+export const DbConnectionInputSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("postgres"),
+    name: ConnectionNameSchema,
+    host: z.string().trim().min(1),
+    port: z.number().int().min(1).max(65535).default(5432),
+    database: z.string().trim().min(1),
+    user: z.string().trim().min(1),
+    password: ConnectionPasswordSchema,
+    ssl: z.boolean().default(false),
+  }),
+  z.object({
+    kind: z.literal("sqlserver"),
+    name: ConnectionNameSchema,
+    server: z.string().trim().min(1),
+    database: z.string().trim().min(1),
+    user: z.string().trim().min(1),
+    password: ConnectionPasswordSchema,
+    encrypt: z.boolean().default(true),
+    trustServerCertificate: z.boolean().default(false),
+  }),
+]);
 export type DbConnectionInput = z.infer<typeof DbConnectionInputSchema>;
 
 /** Lightweight metadata for a stored upload (no preview rows). */
@@ -465,6 +540,12 @@ export interface RunResponse {
    * `false` instead of aborting the run.
    */
   signals: Record<string, boolean>;
+  /**
+   * Rows actually written by `insert` nodes during this run, keyed by node
+   * id. Only populated on a full run (target = output) — per-node previews
+   * and exports never write. Absent when no insert executed.
+   */
+  inserts?: Record<string, { table: string; rows: number }>;
   /** True when the full frame has more rows than the preview. */
   truncated: boolean;
   totalRows?: number;

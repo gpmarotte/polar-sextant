@@ -8,6 +8,7 @@
  */
 import { isLogicKind } from "./index.js";
 import type {
+  DbKind,
   DerivedColumn,
   FileFormat,
   FilterCondition,
@@ -19,8 +20,10 @@ import type {
 export interface CodegenSourceInfo {
   fileName: string;
   format?: FileFormat;
-  /** For Postgres connections (keyed by connectionId): display name. */
+  /** For database connections (keyed by connectionId): display name. */
   connectionName?: string;
+  /** Database dialect for a connection source (defaults to postgres when absent). */
+  connectionKind?: DbKind;
 }
 
 export type CodegenSources =
@@ -99,6 +102,20 @@ function voidDependencies(flow: Flow, nodeId: string): string[] {
 /** Boolean dependency-signal variable for a node (`<var>_active`). */
 function activeVar(names: Map<string, string>, nodeId: string): string {
   return `${names.get(nodeId) ?? "df"}_active`;
+}
+
+function quotePgIdent(part: string): string {
+  return `"${part.replaceAll('"', '""')}"`;
+}
+
+function quoteMssqlIdent(part: string): string {
+  return `[${part.replaceAll("]", "]]")}]`;
+}
+
+/** Dialect-quoted `schema.table` / `table` for generated INSERT statements. */
+function qualifiedTableName(kind: "postgres" | "sqlserver", table: string): string {
+  const quote = kind === "sqlserver" ? quoteMssqlIdent : quotePgIdent;
+  return table.split(".").map(quote).join(".");
 }
 
 function tsLogicExpr(kind: LogicNodeKind, deps: string[]): string {
@@ -273,6 +290,9 @@ export function generateTypeScriptCode(
   ];
   let needsReadFile = false;
   let needsPg = false;
+  let needsMssql = false;
+  let needsInsertHelpers = false;
+  let needsMssqlTypeHelper = false;
   const body: string[] = [];
 
   for (const nodeId of topoOrder(flow)) {
@@ -291,18 +311,9 @@ export function generateTypeScriptCode(
       : null;
     body.push(`// ${node.id} (${node.type})`);
     for (const dep of voidDependencies(flow, nodeId)) body.push(`// depends on: ${dep}`);
+    let insertBlock: string[] = [];
     switch (node.type) {
       case "source": {
-        if ("connectionId" in node.data) {
-          needsPg = true;
-          const info = sourceInfo.get(node.data.connectionId);
-          const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
-          body.push(`// postgres connection "${label}" (POLAR_SEXTANT_DATABASE_URL)`);
-          body.push(
-            `const ${v} = pl.readRecords((await pgClient.query(${JSON.stringify(node.data.query)})).rows).lazy();`,
-          );
-          break;
-        }
         const info = sourceInfo.get(node.data.fileId);
         const label = info?.fileName ?? `${node.data.fileId}.csv`;
         const format = info ? info.format : formatFromLabel(label, "csv");
@@ -318,6 +329,24 @@ export function generateTypeScriptCode(
           body.push(`const ${v} = pl.readJSON(${path}, { format: "json" }).lazy();`);
         } else {
           body.push(`const ${v} = pl.readCSV(${path}).lazy();`);
+        }
+        break;
+      }
+      case "dbQuery": {
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        if (info?.connectionKind === "sqlserver") {
+          needsMssql = true;
+          body.push(`// sqlserver connection "${label}" (POLAR_SEXTANT_MSSQL_* env vars)`);
+          body.push(
+            `const ${v} = pl.readRecords((await mssqlPool.request().query(${JSON.stringify(node.data.query)})).recordset).lazy();`,
+          );
+        } else {
+          needsPg = true;
+          body.push(`// postgres connection "${label}" (POLAR_SEXTANT_DATABASE_URL)`);
+          body.push(
+            `const ${v} = pl.readRecords((await pgClient.query(${JSON.stringify(node.data.query)})).rows).lazy();`,
+          );
         }
         break;
       }
@@ -398,6 +427,71 @@ export function generateTypeScriptCode(
       case "limit":
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.limit(${node.data.n});`);
         break;
+      case "insert": {
+        // Terminal sink: no frame variable. The write block is emitted after
+        // this node's `<v>_active` line (below) so it can gate on it; unlike
+        // in-app previews/exports, running this script performs the insert.
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        if (sqlserver) {
+          needsMssql = true;
+          needsMssqlTypeHelper = true;
+        } else {
+          needsPg = true;
+        }
+        needsInsertHelpers = true;
+        const quoteFn = sqlserver ? "polarSextantQuoteMssqlIdent" : "polarSextantQuotePgIdent";
+        const tableSql = qualifiedTableName(sqlserver ? "sqlserver" : "postgres", node.data.table);
+        const mapping = node.data.columns
+          ? JSON.stringify(node.data.columns.map((c) => [c.source, c.target]))
+          : "null";
+        const inputVar = input ?? "pl.DataFrame({}).lazy()";
+        insertBlock.push(
+          `// insert into ${node.data.table} on "${label}" (${sqlserver ? "sqlserver" : "postgres"})`,
+          `const ${v}_rows = ${v}_active ? (await ${inputVar}.collect()).toRecords() : [];`,
+          `if (${v}_rows.length > 0) {`,
+          `  const ${v}_mapping = ${mapping};`,
+          `  const ${v}_sources = ${v}_mapping ? ${v}_mapping.map((c) => c[0]) : Object.keys(${v}_rows[0]);`,
+          `  const ${v}_targets = ${v}_mapping ? ${v}_mapping.map((c) => c[1]) : ${v}_sources;`,
+          `  const ${v}_columnsSql = ${v}_targets.map((t) => ${quoteFn}(t)).join(", ");`,
+          `  const ${v}_chunkSize = Math.max(1, Math.floor(${sqlserver ? 2000 : 65535} / ${v}_targets.length));`,
+        );
+        if (sqlserver) {
+          insertBlock.push(
+            `  const ${v}_tx = new sql.Transaction(mssqlPool);`,
+            `  await ${v}_tx.begin();`,
+            `  try {`,
+            `    for (let ${v}_i = 0; ${v}_i < ${v}_rows.length; ${v}_i += ${v}_chunkSize) {`,
+            `      const ${v}_chunk = ${v}_rows.slice(${v}_i, ${v}_i + ${v}_chunkSize);`,
+            `      const ${v}_request = new sql.Request(${v}_tx);`,
+            `      const ${v}_tuples = ${v}_chunk.map((row, ${v}_ri) =>`,
+            `        "(" + ${v}_sources.map((s, ${v}_ci) => { ${v}_request.input("p" + (${v}_ri * ${v}_targets.length + ${v}_ci), polarSextantMssqlType(row[s] ?? null), polarSextantNormalizeValue(row[s] ?? null)); return "@p" + (${v}_ri * ${v}_targets.length + ${v}_ci); }).join(", ") + ")"`,
+            `      );`,
+            `      await ${v}_request.query(${JSON.stringify(`INSERT INTO ${tableSql} (`)} + ${v}_columnsSql + ") VALUES " + ${v}_tuples.join(", "));`,
+            `    }`,
+            `    await ${v}_tx.commit();`,
+            `  } catch (${v}_err) { await ${v}_tx.rollback(); throw ${v}_err; }`,
+          );
+        } else {
+          insertBlock.push(
+            `  await pgClient.query("BEGIN");`,
+            `  try {`,
+            `    for (let ${v}_i = 0; ${v}_i < ${v}_rows.length; ${v}_i += ${v}_chunkSize) {`,
+            `      const ${v}_chunk = ${v}_rows.slice(${v}_i, ${v}_i + ${v}_chunkSize);`,
+            `      const ${v}_params = [];`,
+            `      const ${v}_tuples = ${v}_chunk.map((row, ${v}_ri) =>`,
+            `        "(" + ${v}_sources.map((s, ${v}_ci) => { ${v}_params.push(polarSextantNormalizeValue(row[s] ?? null)); return "$" + (${v}_ri * ${v}_targets.length + ${v}_ci + 1); }).join(", ") + ")"`,
+            `      );`,
+            `      await pgClient.query(${JSON.stringify(`INSERT INTO ${tableSql} (`)} + ${v}_columnsSql + ") VALUES " + ${v}_tuples.join(", "), ${v}_params);`,
+            `    }`,
+            `    await pgClient.query("COMMIT");`,
+            `  } catch (${v}_err) { await pgClient.query("ROLLBACK"); throw ${v}_err; }`,
+          );
+        }
+        insertBlock.push(`}`);
+        break;
+      }
       case "output":
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"};`);
         break;
@@ -406,6 +500,7 @@ export function generateTypeScriptCode(
       const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
       body.push(`const ${v}_active = ${deps.length ? deps.join(" && ") : "true"};`);
     }
+    body.push(...insertBlock);
   }
 
   if (needsPg) {
@@ -413,6 +508,43 @@ export function generateTypeScriptCode(
       "const pgClient = new Client({ connectionString: process.env.POLAR_SEXTANT_DATABASE_URL });",
       "await pgClient.connect();",
     );
+  }
+  if (needsMssql) {
+    body.unshift(
+      "const mssqlPool = new sql.ConnectionPool({",
+      '  server: process.env.POLAR_SEXTANT_MSSQL_SERVER ?? "localhost",',
+      '  database: process.env.POLAR_SEXTANT_MSSQL_DATABASE ?? "master",',
+      '  user: process.env.POLAR_SEXTANT_MSSQL_USER ?? "sa",',
+      '  password: process.env.POLAR_SEXTANT_MSSQL_PASSWORD ?? "",',
+      "  options: { encrypt: false, trustServerCertificate: true },",
+      "});",
+      "await mssqlPool.connect();",
+    );
+  }
+  if (needsInsertHelpers) {
+    const helpers = [
+      "function polarSextantNormalizeValue(value) {",
+      "  if (value === undefined) return null;",
+      "  if (value instanceof Date) return value.toISOString();",
+      '  if (typeof value === "bigint") return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();',
+      '  if (value !== null && typeof value === "object" && !(value instanceof Uint8Array)) return JSON.stringify(value);',
+      "  return value;",
+      "}",
+      'function polarSextantQuotePgIdent(value) { return `"${String(value).replaceAll(\'"\', \'""\')}"`; }',
+      'function polarSextantQuoteMssqlIdent(value) { return `[${String(value).replaceAll("]", "]]")}]`; }',
+    ];
+    if (needsMssqlTypeHelper) {
+      helpers.push(
+        "function polarSextantMssqlType(value) {",
+        '  if (value === null || typeof value === "string") return sql.NVarChar;',
+        '  if (typeof value === "boolean") return sql.Bit;',
+        '  if (typeof value === "number") return Number.isInteger(value) ? sql.BigInt : sql.Float;',
+        "  if (value instanceof Uint8Array) return sql.VarBinary(sql.MAX);",
+        "  return sql.NVarChar;",
+        "}",
+      );
+    }
+    body.unshift(...helpers);
   }
   const outputNode = flow.nodes.find((n) => n.type === "output");
   const order = topoOrder(flow);
@@ -423,6 +555,7 @@ export function generateTypeScriptCode(
       "",
       `const result = await ${names.get(resultNodeId) ?? "pl.DataFrame({}).lazy()"}.collect();`,
       ...(needsPg ? ["await pgClient.end();"] : []),
+      ...(needsMssql ? ["await mssqlPool.close();"] : []),
       "console.log(result.toString());",
     );
   } else {
@@ -431,6 +564,7 @@ export function generateTypeScriptCode(
   }
   if (needsReadFile) lines.splice(2, 0, 'import { readFile } from "node:fs/promises";');
   if (needsPg) lines.splice(2, 0, 'import { Client } from "pg";');
+  if (needsMssql) lines.splice(2, 0, 'import sql from "mssql";');
   return lines.join("\n") + "\n";
 }
 
@@ -462,18 +596,9 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       : null;
     lines.push(`# ${node.id} (${node.type})`);
     for (const dep of voidDependencies(flow, nodeId)) lines.push(`# depends on: ${dep}`);
+    let insertBlock: string[] = [];
     switch (node.type) {
       case "source": {
-        if ("connectionId" in node.data) {
-          needsOs = true;
-          const info = sourceInfo.get(node.data.connectionId);
-          const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
-          lines.push(`# postgres connection "${label}" — requires: pip install connectorx`);
-          lines.push(
-            `${v} = pl.read_database_uri(query=${JSON.stringify(node.data.query)}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
-          );
-          break;
-        }
         const info = sourceInfo.get(node.data.fileId);
         const label = info?.fileName ?? `${node.data.fileId}.csv`;
         const format = info ? info.format : formatFromLabel(label, "csv");
@@ -487,6 +612,23 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
                 ? "read_ndjson"
                 : "read_csv";
         lines.push(`${v} = pl.${reader}(${path})`);
+        break;
+      }
+      case "dbQuery": {
+        needsOs = true;
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        const scheme = sqlserver
+          ? "mssql://user:password@server:port/database"
+          : "postgresql://user:password@server:port/database";
+        lines.push(
+          `# ${sqlserver ? "sqlserver" : "postgres"} connection "${label}" — requires: pip install connectorx`,
+        );
+        lines.push(`# URI scheme: ${scheme}`);
+        lines.push(
+          `${v} = pl.read_database_uri(query=${JSON.stringify(node.data.query)}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
+        );
         break;
       }
       case "filter": {
@@ -553,6 +695,27 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       case "limit":
         lines.push(`${v} = ${input ?? "pl.DataFrame()"}.head(${node.data.n})`);
         break;
+      case "insert": {
+        // Terminal sink: no frame variable. The write block is emitted after
+        // this node's `<v>_active` line so it can gate on it; running this
+        // script performs the insert (in-app previews/exports never do).
+        needsOs = true;
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        const inputVar = input ?? "pl.DataFrame()";
+        const dfExpr = node.data.columns
+          ? `${inputVar}.select([${node.data.columns.map((c) => `pl.col(${JSON.stringify(c.source)}).alias(${JSON.stringify(c.target)})`).join(", ")}])`
+          : inputVar;
+        insertBlock.push(
+          `# insert into ${node.data.table} on "${label}" (${sqlserver ? "sqlserver" : "postgres"}) — requires: pip install sqlalchemy pandas + the DB driver for your POLAR_SEXTANT_DATABASE_URL`,
+          `${v}_df = ${dfExpr}`,
+          `if ${v}_active and not ${v}_df.is_empty():`,
+          `    ${v}_n = ${v}_df.write_database(table_name=${JSON.stringify(node.data.table)}, connection=os.environ["POLAR_SEXTANT_DATABASE_URL"], if_table_exists="append")`,
+          `    print(f"inserted {${v}_n} rows into ${node.data.table}")`,
+        );
+        break;
+      }
       case "output":
         lines.push(`${v} = ${input ?? "pl.DataFrame()"}`);
         break;
@@ -561,6 +724,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
       lines.push(`${v}_active = ${deps.length ? deps.join(" and ") : "True"}`);
     }
+    lines.push(...insertBlock);
   }
 
   const outputNode = flow.nodes.find((n) => n.type === "output");
