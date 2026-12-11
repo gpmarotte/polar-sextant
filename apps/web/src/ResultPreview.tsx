@@ -36,6 +36,7 @@ export function ResultPreview({
     columns,
     getRowId: (_row: Row, index: number) => String(index),
     pageSize: 10,
+    size: "xs",
     withGlobalFilter: true,
     withColumnVisibility: true,
   });

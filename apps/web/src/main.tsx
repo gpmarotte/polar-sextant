@@ -27,10 +27,10 @@ import { App } from "./App";
 const theme = createTheme({
   fontSizes: {
     xs: "10px",
-    sm: "12px",
-    md: "13px",
-    lg: "15px",
-    xl: "18px",
+    sm: "11px",
+    md: "12px",
+    lg: "14px",
+    xl: "16px",
   },
   spacing: {
     xs: "6px",
@@ -50,14 +50,14 @@ const theme = createTheme({
     },
   },
   components: {
-    Button: Button.extend({ defaultProps: { size: "sm", radius: "sm" } }),
-    TextInput: TextInput.extend({ defaultProps: { size: "sm" } }),
-    Select: Select.extend({ defaultProps: { size: "sm" } }),
-    NumberInput: NumberInput.extend({ defaultProps: { size: "sm" } }),
-    MultiSelect: MultiSelect.extend({ defaultProps: { size: "sm" } }),
+    Button: Button.extend({ defaultProps: { size: "xs", radius: "sm" } }),
+    TextInput: TextInput.extend({ defaultProps: { size: "xs" } }),
+    Select: Select.extend({ defaultProps: { size: "xs" } }),
+    NumberInput: NumberInput.extend({ defaultProps: { size: "xs" } }),
+    MultiSelect: MultiSelect.extend({ defaultProps: { size: "xs" } }),
     SegmentedControl: SegmentedControl.extend({ defaultProps: { size: "xs" } }),
     Badge: Badge.extend({ defaultProps: { size: "xs" } }),
-    ActionIcon: ActionIcon.extend({ defaultProps: { size: "sm" } }),
+    ActionIcon: ActionIcon.extend({ defaultProps: { size: "xs" } }),
     Modal: Modal.extend({ defaultProps: { size: "sm" } }),
   },
 });
