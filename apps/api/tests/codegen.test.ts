@@ -1,0 +1,183 @@
+import { describe, expect, it } from "vitest";
+import type { Flow } from "@polar-sextant/flow";
+import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
+
+const sources = new Map([
+  ["orders-id", { fileName: "orders.csv", format: "csv" as const }],
+  ["customers-id", { fileName: "customers.parquet", format: "parquet" as const }],
+]);
+
+/** Deliberately unordered nodes: codegen must topologically sort. */
+const flow: Flow = {
+  version: 1,
+  nodes: [
+    { id: "out", type: "output", data: {} },
+    {
+      id: "g",
+      type: "groupBy",
+      data: {
+        keys: ["category"],
+        aggregations: [
+          { column: "price", fn: "sum", alias: "total" },
+          { fn: "count", alias: "n" },
+        ],
+      },
+    },
+    { id: "j", type: "join", data: { on: ["customer_id"], how: "right" } },
+    {
+      id: "f",
+      type: "filter",
+      data: {
+        conditions: [
+          { column: "category", op: "eq", value: "fruit" },
+          { column: "quantity", op: "gt", value: 1 },
+        ],
+      },
+    },
+    { id: "s1", type: "source", data: { fileId: "orders-id" } },
+    { id: "s2", type: "source", data: { fileId: "customers-id" } },
+    { id: "lim", type: "limit", data: { n: 5 } },
+  ],
+  edges: [
+    { source: "s1", target: "f" },
+    { source: "f", target: "j" },
+    { source: "s2", target: "j", targetHandle: "right" },
+    { source: "j", target: "g" },
+    { source: "g", target: "lim" },
+    { source: "lim", target: "out" },
+  ],
+};
+
+describe("generateTypeScriptCode", () => {
+  const ts = generateTypeScriptCode(flow, sources);
+
+  it("emits sources with labels and formats", () => {
+    expect(ts).toContain('pl.readCSV("./orders.csv").lazy()');
+    expect(ts).toContain('pl.readParquet("./customers.parquet").lazy()');
+  });
+
+  it("emits filter/select expressions with .and chaining", () => {
+    expect(ts).toContain('pl.col("category").eq(pl.lit("fruit"))');
+    expect(ts).toContain(".and(");
+    expect(ts).toContain('pl.col("quantity").gt(pl.lit(1))');
+  });
+
+  it("emits groupBy aggregations including pl.len() count", () => {
+    expect(ts).toContain('.groupBy(["category"])');
+    expect(ts).toContain('pl.col("price").sum().alias("total")');
+    expect(ts).toContain('pl.len().alias("n")');
+  });
+
+  it("swaps frames for right joins like the engine", () => {
+    expect(ts).toContain("// right join: frames swapped");
+    expect(ts).toContain('s2.join(f, { on: ["customer_id"], how: "left" })');
+  });
+
+  it("defines variables in topological order and collects once", () => {
+    const srcIdx = ts.indexOf("const s1");
+    const filterIdx = ts.indexOf("const f =");
+    const joinIdx = ts.indexOf("const j =");
+    expect(srcIdx).toBeGreaterThan(-1);
+    expect(srcIdx).toBeLessThan(filterIdx);
+    expect(filterIdx).toBeLessThan(joinIdx);
+    expect(ts).toContain("const lim = g.limit(5);");
+    expect(ts).toContain("const out = lim;");
+    expect(ts).toContain("const result = await out.collect();");
+    expect(ts).toContain("console.log(result.toString());");
+  });
+
+  it("falls back to fileId.csv for unknown sources", () => {
+    const orphan: Flow = {
+      version: 1,
+      nodes: [
+        { id: "s", type: "source", data: { fileId: "abc-123" } },
+        { id: "out", type: "output", data: {} },
+      ],
+      edges: [{ source: "s", target: "out" }],
+    };
+    expect(generateTypeScriptCode(orphan)).toContain('pl.readCSV("./abc-123.csv")');
+  });
+
+  it("handles an empty flow", () => {
+    const empty: Flow = { version: 1, nodes: [], edges: [] };
+    const code = generateTypeScriptCode(empty);
+    expect(code).toContain('import pl from "nodejs-polars";');
+    expect(code).toContain("(empty flow");
+  });
+});
+
+describe("generatePythonCode", () => {
+  const py = generatePythonCode(flow, sources);
+
+  it("emits sources with snake_case readers", () => {
+    expect(py).toContain('pl.read_csv("./orders.csv")');
+    expect(py).toContain('pl.read_parquet("./customers.parquet")');
+  });
+
+  it("emits parenthesized & filters", () => {
+    expect(py).toContain('(pl.col("category") == "fruit")');
+    expect(py).toContain('& (pl.col("quantity") > 1)');
+  });
+
+  it("emits native right join and groupBy aggregations", () => {
+    expect(py).toContain('how="right"');
+    expect(py).toContain('.group_by(["category"])');
+    expect(py).toContain('pl.col("price").sum().alias("total")');
+    expect(py).toContain('pl.len().alias("n")');
+  });
+
+  it("ends with result assignment and print", () => {
+    expect(py).toContain("g.head(5)");
+    expect(py).toContain("result = out");
+    expect(py).toContain("print(result)");
+  });
+});
+
+describe("withColumn codegen", () => {
+  const wcFlow: Flow = {
+    version: 1,
+    nodes: [
+      { id: "s", type: "source", data: { fileId: "orders-id" } },
+      {
+        id: "wc",
+        type: "withColumn",
+        data: {
+          columns: [
+            {
+              alias: "line_total",
+              expr: {
+                kind: "binary",
+                op: "mul",
+                left: { kind: "column", column: "price" },
+                right: { kind: "column", column: "quantity" },
+              },
+            },
+            {
+              alias: "price_int",
+              expr: { kind: "cast", column: "price", dtype: "Int64" },
+            },
+          ],
+        },
+      },
+      { id: "out", type: "output", data: {} },
+    ],
+    edges: [
+      { source: "s", target: "wc" },
+      { source: "wc", target: "out" },
+    ],
+  };
+
+  it("emits withColumns in TypeScript", () => {
+    const ts = generateTypeScriptCode(wcFlow, sources);
+    expect(ts).toContain(
+      's.withColumns(pl.col("price").mul(pl.col("quantity")).alias("line_total"), pl.col("price").cast(pl.Int64).alias("price_int"))',
+    );
+  });
+
+  it("emits with_columns in Python", () => {
+    const py = generatePythonCode(wcFlow, sources);
+    expect(py).toContain(
+      's.with_columns((pl.col("price") * pl.col("quantity")).alias("line_total"), pl.col("price").cast(pl.Int64).alias("price_int"))',
+    );
+  });
+});

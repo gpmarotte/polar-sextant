@@ -1,0 +1,432 @@
+/**
+ * Code generation: turn a flow IR into runnable nodejs-polars (TypeScript)
+ * and Python Polars scripts. Pure string generation from the same IR the
+ * server executes, so the exported code mirrors engine semantics:
+ * - TypeScript output is a lazy plan with a single `collect()` at the end
+ *   (right joins swap frames, exactly like the server engine).
+ * - Python output is idiomatic eager Polars.
+ */
+import type { DerivedColumn, FileFormat, FilterCondition, Flow, Operand } from "./index.js";
+
+export interface CodegenSourceInfo {
+  fileName: string;
+  format: FileFormat;
+}
+
+export type CodegenSources =
+  | ReadonlyMap<string, CodegenSourceInfo>
+  | Record<string, CodegenSourceInfo>;
+
+function sourceMap(sources: CodegenSources | undefined): Map<string, CodegenSourceInfo> {
+  if (!sources) return new Map();
+  return sources instanceof Map ? new Map(sources) : new Map(Object.entries(sources));
+}
+
+function formatFromLabel(label: string, fallback: FileFormat): FileFormat {
+  if (label.endsWith(".parquet")) return "parquet";
+  if (label.endsWith(".ndjson") || label.endsWith(".jsonl")) return "ndjson";
+  if (label.endsWith(".json")) return "json";
+  if (label.endsWith(".csv")) return "csv";
+  return fallback;
+}
+
+function topoOrder(flow: Flow): string[] {
+  const indegree = new Map(flow.nodes.map((n) => [n.id, 0]));
+  const outgoing = new Map<string, string[]>(flow.nodes.map((n) => [n.id, []]));
+  for (const edge of flow.edges) {
+    if (!indegree.has(edge.source) || !indegree.has(edge.target)) continue;
+    indegree.set(edge.target, indegree.get(edge.target)! + 1);
+    outgoing.get(edge.source)!.push(edge.target);
+  }
+  const order = new Map(flow.nodes.map((n, i) => [n.id, i]));
+  const ready = flow.nodes.filter((n) => indegree.get(n.id) === 0).map((n) => n.id);
+  const result: string[] = [];
+  while (ready.length > 0) {
+    ready.sort((a, b) => order.get(a)! - order.get(b)!);
+    const id = ready.shift()!;
+    result.push(id);
+    for (const target of outgoing.get(id)!) {
+      const next = indegree.get(target)! - 1;
+      indegree.set(target, next);
+      if (next === 0) ready.push(target);
+    }
+  }
+  // Cyclic/invalid leftovers: emit in declared order (best effort).
+  for (const node of flow.nodes) {
+    if (!result.includes(node.id)) result.push(node.id);
+  }
+  return result;
+}
+
+function varNames(flow: Flow): Map<string, string> {
+  const used = new Set<string>();
+  const names = new Map<string, string>();
+  for (const node of flow.nodes) {
+    let base = node.id.replace(/[^A-Za-z0-9_]/g, "_");
+    if (/^[0-9]/.test(base)) base = `n_${base}`;
+    if (!base) base = "node";
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate)) candidate = `${base}_${suffix++}`;
+    used.add(candidate);
+    names.set(node.id, candidate);
+  }
+  return names;
+}
+
+function inputsOf(flow: Flow, nodeId: string): { main?: string; right?: string } {
+  let main: string | undefined;
+  let right: string | undefined;
+  for (const edge of flow.edges) {
+    if (edge.target !== nodeId) continue;
+    if (edge.targetHandle === "right" && right === undefined) right = edge.source;
+    else if (main === undefined) main = edge.source;
+  }
+  return { main, right };
+}
+
+function tsLiteral(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(tsLiteral).join(", ")}]`;
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value === null) return "null";
+  return JSON.stringify(value) ?? "undefined";
+}
+
+function pyLiteral(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(pyLiteral).join(", ")}]`;
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "True" : "False";
+  if (typeof value === "number") return String(value);
+  if (value === null || value === undefined) return "None";
+  return JSON.stringify(value) ?? "None";
+}
+
+function tsCondition(condition: FilterCondition): string {
+  const column = `pl.col(${JSON.stringify(condition.column)})`;
+  switch (condition.op) {
+    case "eq":
+      return `${column}.eq(pl.lit(${tsLiteral(condition.value)}))`;
+    case "neq":
+      return `${column}.neq(pl.lit(${tsLiteral(condition.value)}))`;
+    case "gt":
+      return `${column}.gt(pl.lit(${tsLiteral(condition.value)}))`;
+    case "gte":
+      return `${column}.gtEq(pl.lit(${tsLiteral(condition.value)}))`;
+    case "lt":
+      return `${column}.lt(pl.lit(${tsLiteral(condition.value)}))`;
+    case "lte":
+      return `${column}.ltEq(pl.lit(${tsLiteral(condition.value)}))`;
+    case "in":
+      return `${column}.isIn(${tsLiteral(condition.value)})`;
+    case "isNull":
+      return `${column}.isNull()`;
+    case "notNull":
+      return `${column}.isNotNull()`;
+    default:
+      return `${column}.eq(pl.lit(${tsLiteral(condition.value)}))`;
+  }
+}
+
+function pyCondition(condition: { column: string; op: string; value?: unknown }): string {
+  const column = `pl.col(${JSON.stringify(condition.column)})`;
+  switch (condition.op) {
+    case "eq":
+      return `(${column} == ${pyLiteral(condition.value)})`;
+    case "neq":
+      return `(${column} != ${pyLiteral(condition.value)})`;
+    case "gt":
+      return `(${column} > ${pyLiteral(condition.value)})`;
+    case "gte":
+      return `(${column} >= ${pyLiteral(condition.value)})`;
+    case "lt":
+      return `(${column} < ${pyLiteral(condition.value)})`;
+    case "lte":
+      return `(${column} <= ${pyLiteral(condition.value)})`;
+    case "in":
+      return `${column}.is_in(${pyLiteral(condition.value)})`;
+    case "isNull":
+      return `${column}.is_null()`;
+    case "notNull":
+      return `${column}.is_not_null()`;
+    default:
+      return `(${column} == ${pyLiteral(condition.value)})`;
+  }
+}
+
+const TS_BINARY_METHODS = { add: "add", sub: "sub", mul: "mul", div: "div" } as const;
+const PY_BINARY_SYMBOLS = { add: "+", sub: "-", mul: "*", div: "/" } as const;
+
+function tsOperand(operand: Operand): string {
+  return operand.kind === "column"
+    ? `pl.col(${JSON.stringify(operand.column)})`
+    : `pl.lit(${tsLiteral(operand.value)})`;
+}
+
+function tsDerived(derived: DerivedColumn): string {
+  const expr = derived.expr;
+  let rendered: string;
+  switch (expr.kind) {
+    case "column":
+      rendered = `pl.col(${JSON.stringify(expr.column)})`;
+      break;
+    case "literal":
+      rendered = `pl.lit(${tsLiteral(expr.value)})`;
+      break;
+    case "cast":
+      rendered = `pl.col(${JSON.stringify(expr.column)}).cast(pl.${expr.dtype})`;
+      break;
+    case "binary":
+      rendered = `${tsOperand(expr.left)}.${TS_BINARY_METHODS[expr.op]}(${tsOperand(expr.right)})`;
+      break;
+  }
+  return `${rendered}.alias(${JSON.stringify(derived.alias)})`;
+}
+
+function pyOperand(operand: Operand): string {
+  return operand.kind === "column"
+    ? `pl.col(${JSON.stringify(operand.column)})`
+    : pyLiteral(operand.value);
+}
+
+function pyDerived(derived: DerivedColumn): string {
+  const expr = derived.expr;
+  let rendered: string;
+  switch (expr.kind) {
+    case "column":
+      rendered = `pl.col(${JSON.stringify(expr.column)})`;
+      break;
+    case "literal":
+      rendered = pyLiteral(expr.value);
+      break;
+    case "cast":
+      rendered = `pl.col(${JSON.stringify(expr.column)}).cast(pl.${expr.dtype === "Bool" ? "Boolean" : expr.dtype})`;
+      break;
+    case "binary":
+      rendered = `(${pyOperand(expr.left)} ${PY_BINARY_SYMBOLS[expr.op]} ${pyOperand(expr.right)})`;
+      break;
+  }
+  return `${rendered}.alias(${JSON.stringify(derived.alias)})`;
+}
+
+function aggSuffixes(
+  agg: { column?: string; fn: string; alias: string },
+  render: (column: string, fn: string) => string,
+): string {
+  return render(agg.column ?? "", agg.fn) + `.alias(${JSON.stringify(agg.alias)})`;
+}
+
+/** Generate a TypeScript script using nodejs-polars (lazy, single collect). */
+export function generateTypeScriptCode(
+  flow: Flow,
+  sources?: CodegenSources,
+): string {
+  const sourceInfo = sourceMap(sources);
+  const names = varNames(flow);
+  const byId = new Map(flow.nodes.map((n) => [n.id, n]));
+  const lines: string[] = [
+    "// Generated by Polar Sextant from the flow graph.",
+    "// Lazy plan: execution happens at the collect() on the last line.",
+    'import pl from "nodejs-polars";',
+  ];
+  let needsReadFile = false;
+  const body: string[] = [];
+
+  for (const nodeId of topoOrder(flow)) {
+    const node = byId.get(nodeId);
+    if (!node) continue;
+    const v = names.get(nodeId)!;
+    const { main, right } = inputsOf(flow, nodeId);
+    const input = main ? names.get(main)! : null;
+    body.push(`// ${node.id} (${node.type})`);
+    switch (node.type) {
+      case "source": {
+        const info = sourceInfo.get(node.data.fileId);
+        const label = info?.fileName ?? `${node.data.fileId}.csv`;
+        const format = info ? info.format : formatFromLabel(label, "csv");
+        const path = JSON.stringify(`./${label}`);
+        if (format === "ndjson") {
+          needsReadFile = true;
+          body.push(
+            `const ${v} = pl.readRecords((await readFile(${path}, "utf8")).trim().split("\\n").filter(Boolean).map((line) => JSON.parse(line))).lazy();`,
+          );
+        } else if (format === "parquet") {
+          body.push(`const ${v} = pl.readParquet(${path}).lazy();`);
+        } else if (format === "json") {
+          body.push(`const ${v} = pl.readJSON(${path}, { format: "json" }).lazy();`);
+        } else {
+          body.push(`const ${v} = pl.readCSV(${path}).lazy();`);
+        }
+        break;
+      }
+      case "filter": {
+        const exprs = node.data.conditions.map(tsCondition);
+        const predicate = exprs.reduce((acc, e) => `${acc}.and(${e})`);
+        body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.filter(${predicate});`);
+        break;
+      }
+      case "select":
+        body.push(
+          `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.select(${node.data.columns
+            .map((c) => (c.alias ? `pl.col(${JSON.stringify(c.name)}).alias(${JSON.stringify(c.alias)})` : `pl.col(${JSON.stringify(c.name)})`))
+            .join(", ")});`,
+        );
+        break;
+      case "withColumn":
+        body.push(
+          `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.withColumns(${node.data.columns.map(tsDerived).join(", ")});`,
+        );
+        break;
+      case "sort":
+        body.push(
+          `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.sort({ by: [${node.data.by.map((k) => JSON.stringify(k.column)).join(", ")}], descending: [${node.data.by.map((k) => String(k.descending)).join(", ")}] });`,
+        );
+        break;
+      case "groupBy":
+        body.push(
+          `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.groupBy([${node.data.keys.map((k) => JSON.stringify(k)).join(", ")}]).agg(${node.data.aggregations
+            .map((a) =>
+              aggSuffixes(a, (column, fn) =>
+                fn === "count"
+                  ? column
+                    ? `pl.col(${JSON.stringify(column)}).count()`
+                    : "pl.len()"
+                  : `pl.col(${JSON.stringify(column)}).${fn}()`,
+              ),
+            )
+            .join(", ")});`,
+        );
+        break;
+      case "join": {
+        const rightVar = right ? names.get(right)! : "pl.DataFrame({}).lazy()";
+        const mainVar = input ?? "pl.DataFrame({}).lazy()";
+        if (node.data.how === "right") {
+          body.push("// right join: frames swapped (mirrors the server engine)");
+          body.push(
+            `const ${v} = ${rightVar}.join(${mainVar}, { on: [${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how: "left" });`,
+          );
+        } else {
+          body.push(
+            `const ${v} = ${mainVar}.join(${rightVar}, { on: [${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how: ${JSON.stringify(node.data.how)} });`,
+          );
+        }
+        break;
+      }
+      case "limit":
+        body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.limit(${node.data.n});`);
+        break;
+      case "output":
+        body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"};`);
+        break;
+    }
+  }
+
+  const outputNode = flow.nodes.find((n) => n.type === "output");
+  const order = topoOrder(flow);
+  const resultNodeId = outputNode?.id ?? order[order.length - 1];
+  if (resultNodeId) {
+    lines.push(...body, "", `const result = await ${names.get(resultNodeId) ?? "pl.DataFrame({}).lazy()"}.collect();`, "console.log(result.toString());");
+  } else {
+    body.push("// (empty flow — connect a source node to generate code)");
+    lines.push(...body);
+  }
+  if (needsReadFile) lines.splice(2, 0, 'import { readFile } from "node:fs/promises";');
+  return lines.join("\n") + "\n";
+}
+
+/** Generate a Python script using PyPolars (eager). */
+export function generatePythonCode(flow: Flow, sources?: CodegenSources): string {
+  const sourceInfo = sourceMap(sources);
+  const names = varNames(flow);
+  const byId = new Map(flow.nodes.map((n) => [n.id, n]));
+  const lines: string[] = [
+    "# Generated by Polar Sextant from the flow graph.",
+    "import polars as pl",
+    "",
+  ];
+
+  for (const nodeId of topoOrder(flow)) {
+    const node = byId.get(nodeId);
+    if (!node) continue;
+    const v = names.get(nodeId)!;
+    const { main, right } = inputsOf(flow, nodeId);
+    const input = main ? names.get(main)! : null;
+    lines.push(`# ${node.id} (${node.type})`);
+    switch (node.type) {
+      case "source": {
+        const info = sourceInfo.get(node.data.fileId);
+        const label = info?.fileName ?? `${node.data.fileId}.csv`;
+        const format = info ? info.format : formatFromLabel(label, "csv");
+        const path = JSON.stringify(`./${label}`);
+        const reader =
+          format === "parquet"
+            ? "read_parquet"
+            : format === "json"
+              ? "read_json"
+              : format === "ndjson"
+                ? "read_ndjson"
+                : "read_csv";
+        lines.push(`${v} = pl.${reader}(${path})`);
+        break;
+      }
+      case "filter": {
+        const exprs = node.data.conditions.map(pyCondition);
+        lines.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${exprs.join(" & ")})`);
+        break;
+      }
+      case "select":
+        lines.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.select(${node.data.columns
+            .map((c) => (c.alias ? `pl.col(${JSON.stringify(c.name)}).alias(${JSON.stringify(c.alias)})` : `pl.col(${JSON.stringify(c.name)})`))
+            .join(", ")})`,
+        );
+        break;
+      case "withColumn":
+        lines.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.with_columns(${node.data.columns.map(pyDerived).join(", ")})`,
+        );
+        break;
+      case "sort":
+        lines.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.sort(by=[${node.data.by.map((k) => JSON.stringify(k.column)).join(", ")}], descending=[${node.data.by.map((k) => (k.descending ? "True" : "False")).join(", ")}])`,
+        );
+        break;
+      case "groupBy":
+        lines.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.group_by([${node.data.keys.map((k) => JSON.stringify(k)).join(", ")}]).agg(${node.data.aggregations
+            .map((a) =>
+              aggSuffixes(a, (column, fn) =>
+                fn === "count"
+                  ? column
+                    ? `pl.col(${JSON.stringify(column)}).count()`
+                    : "pl.len()"
+                  : `pl.col(${JSON.stringify(column)}).${fn}()`,
+              ),
+            )
+            .join(", ")})`,
+        );
+        break;
+      case "join":
+        lines.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.join(${right ? names.get(right)! : "pl.DataFrame()"}, on=[${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how=${JSON.stringify(node.data.how)})`,
+        );
+        break;
+      case "limit":
+        lines.push(`${v} = ${input ?? "pl.DataFrame()"}.head(${node.data.n})`);
+        break;
+      case "output":
+        lines.push(`${v} = ${input ?? "pl.DataFrame()"}`);
+        break;
+    }
+  }
+
+  const outputNode = flow.nodes.find((n) => n.type === "output");
+  const order = topoOrder(flow);
+  const resultNodeId = outputNode?.id ?? order[order.length - 1];
+  if (resultNodeId) {
+    lines.push("", `result = ${names.get(resultNodeId) ?? "pl.DataFrame()"}`, "print(result)");
+  } else {
+    lines.push("# (empty flow — connect a source node to generate code)");
+  }
+  return lines.join("\n") + "\n";
+}

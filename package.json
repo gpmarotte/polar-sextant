@@ -1,0 +1,27 @@
+{
+  "name": "polar-sextant",
+  "version": "1.0.0",
+  "description": "A Web-UI for Pola.rs data flows",
+  "license": "ISC",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,green \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:web": "npm run dev --workspace=@polar-sextant/web",
+    "dev:api": "npm run dev --workspace=@polar-sextant/api",
+    "build:web": "npm run build --workspace=@polar-sextant/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "smoke:api": "npm run smoke --workspace=@polar-sextant/api",
+    "test": "npm run test --workspace=@polar-sextant/api"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}

@@ -1,0 +1,179 @@
+import type { Node } from "@xyflow/react";
+import type {
+  ColumnSchema,
+  FilterCondition,
+  FlowNode,
+  FlowNodeKind,
+  FileInfo,
+} from "@polar-sextant/flow";
+
+/** Data carried by every canvas node; `flowData` is the exact IR payload. */
+export interface GraphNodeData {
+  [key: string]: unknown;
+  kind: FlowNodeKind;
+  flowData: Record<string, unknown>;
+  /** Output schema from the last run, when known. */
+  schema?: ColumnSchema[];
+  /** True when the last run failed at this node. */
+  hasError?: boolean;
+  /** Display name for source nodes (the uploaded file's name). */
+  fileLabel?: string;
+}
+
+export type GraphNode = Node<GraphNodeData, "flowNode">;
+
+export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> = {
+  source: { label: "Source file", color: "blue" },
+  filter: { label: "Filter", color: "orange" },
+  select: { label: "Select", color: "teal" },
+  withColumn: { label: "With column", color: "pink" },
+  sort: { label: "Sort", color: "violet" },
+  groupBy: { label: "Group by", color: "grape" },
+  join: { label: "Join", color: "cyan" },
+  limit: { label: "Limit", color: "gray" },
+  output: { label: "Output", color: "green" },
+};
+
+/** Deterministic ids (`filter-1`, `filter-2`, …) — handy for tests/debugging. */
+export function makeNodeId(kind: FlowNodeKind, existing: ReadonlySet<string>): string {
+  let n = 1;
+  while (existing.has(`${kind}-${n}`)) n++;
+  return `${kind}-${n}`;
+}
+
+type DataOf<K extends FlowNodeKind> = Extract<FlowNode, { type: K }>["data"];
+
+export function defaultFlowData(
+  kind: FlowNodeKind,
+  uploads: FileInfo[],
+): Record<string, unknown> {
+  const firstFile = uploads[0];
+  const firstCol = firstFile?.schema[0]?.name ?? "value";
+  const firstNumericCol =
+    firstFile?.schema.find((c) => /Int|UInt|Float|Decimal/i.test(c.dtype))?.name ?? firstCol;
+  switch (kind) {
+    case "source":
+      return { fileId: firstFile?.fileId ?? "" } satisfies DataOf<"source">;
+    case "filter":
+      return {
+        conditions: [{ column: firstCol, op: "eq", value: "" }],
+      } satisfies DataOf<"filter">;
+    case "select":
+      return { columns: [{ name: firstCol }] } satisfies DataOf<"select">;
+    case "withColumn":
+      return {
+        columns: [
+          {
+            alias: "derived",
+            expr: {
+              kind: "binary",
+              op: "add",
+              left: { kind: "column", column: firstNumericCol },
+              right: { kind: "literal", value: 1 },
+            },
+          },
+        ],
+      } satisfies DataOf<"withColumn">;
+    case "sort":
+      return { by: [{ column: firstCol, descending: false }] } satisfies DataOf<"sort">;
+    case "groupBy":
+      return {
+        keys: [firstCol],
+        aggregations: [{ fn: "count", alias: "n" }],
+      } satisfies DataOf<"groupBy">;
+    case "join":
+      return { on: [firstCol], how: "left" } satisfies DataOf<"join">;
+    case "limit":
+      return { n: 100 } satisfies DataOf<"limit">;
+    case "output":
+      return {} satisfies DataOf<"output">;
+  }
+}
+
+const OP_SYMBOLS: Record<FilterCondition["op"], string> = {
+  eq: "=",
+  neq: "≠",
+  gt: ">",
+  gte: "≥",
+  lt: "<",
+  lte: "≤",
+  in: "in",
+  isNull: "is null",
+  notNull: "is not null",
+};
+
+type ExprOf = DataOf<"withColumn">["columns"][number]["expr"];
+type OperandOf = Extract<ExprOf, { kind: "binary" }>["left"];
+
+function operandText(operand: OperandOf): string {
+  return operand.kind === "column" ? operand.column : valueText(operand.value);
+}
+
+function exprText(expr: ExprOf): string {
+  switch (expr.kind) {
+    case "column":
+      return expr.column;
+    case "literal":
+      return valueText(expr.value);
+    case "cast":
+      return `${expr.column}::${expr.dtype}`;
+    case "binary": {
+      const symbols = { add: "+", sub: "-", mul: "*", div: "/" } as const;
+      return `${operandText(expr.left)} ${symbols[expr.op]} ${operandText(expr.right)}`;
+    }
+  }
+}
+
+function valueText(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (Array.isArray(value)) return value.map(valueText).join(", ");
+  return String(value);
+}
+
+/** One-line human-readable summary of a node's configuration for its card. */
+export function summarizeFlowData(
+  kind: FlowNodeKind,
+  data: Record<string, unknown>,
+  uploadsById: ReadonlyMap<string, FileInfo>,
+): string {
+  switch (kind) {
+    case "source": {
+      const fileId = String((data as DataOf<"source">).fileId ?? "");
+      return uploadsById.get(fileId)?.fileName ?? (fileId ? fileId.slice(0, 8) + "…" : "(no file)");
+    }
+    case "filter": {
+      const conditions = (data as DataOf<"filter">).conditions ?? [];
+      return conditions
+        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${valueText(c.value)}` : ""}`)
+        .join("  AND  ");
+    }
+    case "select": {
+      const columns = (data as DataOf<"select">).columns ?? [];
+      return columns.map((c) => (c.alias ? `${c.name} → ${c.alias}` : c.name)).join(", ");
+    }
+    case "withColumn": {
+      const columns = (data as DataOf<"withColumn">).columns ?? [];
+      return columns.map((c) => `${c.alias} = ${exprText(c.expr)}`).join(", ");
+    }
+    case "sort": {
+      const by = (data as DataOf<"sort">).by ?? [];
+      return by.map((k) => `${k.column} ${k.descending ? "↓" : "↑"}`).join(", ");
+    }
+    case "groupBy": {
+      const group = data as DataOf<"groupBy">;
+      const keys = group.keys?.length ? group.keys.join(", ") : "(all rows)";
+      const aggs = (group.aggregations ?? [])
+        .map((a) => `${a.fn}(${a.column ?? "*"}) as ${a.alias}`)
+        .join(", ");
+      return `${keys} | ${aggs}`;
+    }
+    case "join": {
+      const joinData = data as DataOf<"join">;
+      return `${joinData.how} on ${(joinData.on ?? []).join(", ")}`;
+    }
+    case "limit":
+      return `${(data as DataOf<"limit">).n ?? 0} rows`;
+    case "output":
+      return "Output";
+  }
+}

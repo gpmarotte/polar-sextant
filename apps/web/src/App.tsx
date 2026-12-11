@@ -1,0 +1,979 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Alert,
+  AppShell,
+  Badge,
+  Button,
+  Divider,
+  Group,
+  Modal,
+  ScrollArea,
+  Select,
+  Stack,
+  Tabs,
+  Text,
+  TextInput,
+  Title,
+} from "@mantine/core";
+import { Dropzone } from "@mantine/dropzone";
+import {
+  Background,
+  Controls,
+  ReactFlow,
+  addEdge,
+  useEdgesState,
+  useNodesState,
+} from "@xyflow/react";
+import type { Connection, Edge, ReactFlowInstance } from "@xyflow/react";
+import type {
+  ColumnSchema,
+  ExportFormat,
+  FileInfo,
+  Flow,
+  FlowNodeKind,
+  RunResponse,
+} from "@polar-sextant/flow";
+import { FlowFileSchema, FlowSchema } from "@polar-sextant/flow";
+import {
+  checkApiHealth,
+  deleteSavedFlow,
+  exportFlowRequest,
+  fetchFiles,
+  fetchSavedFlow,
+  listSavedFlows,
+  runFlowRequest,
+  saveFlowRequest,
+  uploadFile,
+} from "./api";
+import type { RunError } from "./api";
+import { CodePanel } from "./CodePanel";
+import { FlowNodeCard } from "./FlowNodeCard";
+import { NodeInspector } from "./NodeInspector";
+import { ResultPreview } from "./ResultPreview";
+import type { GraphNode } from "./flowGraph";
+import { KIND_META, defaultFlowData, makeNodeId } from "./flowGraph";
+
+const ACCEPT = [
+  "text/csv",
+  "application/json",
+  "text/x-ndjson",
+  "application/vnd.apache.parquet",
+  "application/octet-stream",
+];
+
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+
+const PALETTE_KINDS: FlowNodeKind[] = [
+  "source",
+  "filter",
+  "select",
+  "withColumn",
+  "sort",
+  "groupBy",
+  "join",
+  "limit",
+  "output",
+];
+
+const nodeTypes = { flowNode: FlowNodeCard };
+
+function seedOutputNode(): GraphNode {
+  return {
+    id: "output-1",
+    type: "flowNode",
+    position: { x: 420, y: 180 },
+    data: { kind: "output", flowData: {} },
+  };
+}
+
+interface RunErrorState {
+  message: string;
+  nodeId?: string;
+}
+
+export function App() {
+  const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([seedOutputNode()]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const [uploads, setUploads] = useState<FileInfo[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [apiOnline, setApiOnline] = useState<boolean | null>(null);
+
+  const [lastRun, setLastRun] = useState<RunResponse | null>(null);
+  const [runError, setRunError] = useState<RunErrorState | null>(null);
+  const [running, setRunning] = useState(false);
+  const [showResults, setShowResults] = useState(false);
+  const [resultsTab, setResultsTab] = useState<string>("preview");
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
+  const [exporting, setExporting] = useState(false);
+
+  const [flowName, setFlowName] = useState("Untitled flow");
+  const [savedId, setSavedId] = useState<string | null>(null);
+  const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [savedFlows, setSavedFlows] = useState<
+    Array<{ id: string; name: string; updatedAt: string }>
+  >([]);
+
+  // Latest graph snapshot for callbacks that React Flow invokes internally.
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const uploadsRef = useRef(uploads);
+  uploadsRef.current = uploads;
+  const importRef = useRef<HTMLInputElement>(null);
+  const edgesRef = useRef(edges);
+  edgesRef.current = edges;
+  const rfRef = useRef<ReactFlowInstance<GraphNode, Edge> | null>(null);
+
+  /** Bring a newly added node into view (fitView only runs on mount otherwise). */
+  const focusNode = useCallback((nodeId: string) => {
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        rfRef.current?.fitView({ nodes: [{ id: nodeId }], padding: 0.6, duration: 300 });
+      }),
+    );
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      const online = await checkApiHealth();
+      if (cancelled) return;
+      setApiOnline(online);
+      if (online && uploadsRef.current.length === 0) {
+        const files = await fetchFiles();
+        if (!cancelled && files.length > 0) setUploads(files);
+      }
+    };
+    void check();
+    const timer = setInterval(() => void check(), 10_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
+
+  const uploadsById = useMemo(
+    () => new Map(uploads.map((u) => [u.fileId, u])),
+    [uploads],
+  );
+
+  const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
+  const hasOutput = nodes.some((n) => n.data.kind === "output");
+
+  /** Output column names of a node (last run schema, else its source file), recursively. */
+  const schemaOfNode = useCallback(
+    (nodeId: string, seen = new Set<string>()): ColumnSchema[] => {
+      if (seen.has(nodeId)) return [];
+      seen.add(nodeId);
+      const fromRun = lastRun?.nodeSchemas[nodeId];
+      if (fromRun) return fromRun;
+      const node = nodesRef.current.find((n) => n.id === nodeId);
+      if (!node) return [];
+      if (node.data.kind === "source") {
+        const fileId = String((node.data.flowData as { fileId?: string }).fileId ?? "");
+        return uploadsById.get(fileId)?.schema ?? [];
+      }
+      const incomingEdges = edgesRef.current.filter((e) => e.target === nodeId);
+      const main = incomingEdges.find((e) => (e.targetHandle ?? "main") === "main");
+      const base = main ? schemaOfNode(main.source, seen) : [];
+      if (node.data.kind === "join") {
+        const right = incomingEdges.find((e) => e.targetHandle === "right");
+        const rightSchema = right ? schemaOfNode(right.source, seen) : [];
+        const merged = new Map(base.map((c) => [c.name, c]));
+        for (const column of rightSchema) {
+          if (!merged.has(column.name)) merged.set(column.name, column);
+        }
+        return [...merged.values()];
+      }
+      return base;
+    },
+    [lastRun, uploadsById],
+  );
+
+  const inputColumnsFor = useCallback(
+    (nodeId: string): string[] => {
+      const main = edgesRef.current.find(
+        (e) => e.target === nodeId && (e.targetHandle ?? "main") === "main",
+      );
+      return schemaOfNode(main?.source ?? nodeId).map((c) => c.name);
+    },
+    [schemaOfNode],
+  );
+
+  function addNode(kind: FlowNodeKind, fileLabel?: string) {
+    const existing = new Set(nodes.map((n) => n.id));
+    const id = makeNodeId(kind, existing);
+    const count = nodes.length;
+    const label =
+      fileLabel ?? (kind === "source" ? uploads[0]?.fileName : undefined);
+    const node: GraphNode = {
+      id,
+      type: "flowNode",
+      // Spaced grid so 220px-wide cards never spawn on top of each other.
+      position: { x: 60 + (count % 4) * 270, y: 60 + Math.floor(count / 4) * 170 },
+      selected: true,
+      data: {
+        kind,
+        flowData: defaultFlowData(kind, uploads),
+        ...(label ? { fileLabel: label } : {}),
+      },
+    };
+    setNodes((prev) => [...prev.map((n) => ({ ...n, selected: false })), node]);
+    setSelectedId(id);
+    focusNode(id);
+    return id;
+  }
+
+  function deleteNode(nodeId: string) {
+    setNodes((prev) => prev.filter((n) => n.id !== nodeId));
+    setEdges((prev) => prev.filter((e) => e.source !== nodeId && e.target !== nodeId));
+    if (selectedId === nodeId) setSelectedId(null);
+  }
+
+  function clearGraph() {
+    setNodes([seedOutputNode()]);
+    setEdges([]);
+    setSelectedId(null);
+    setLastRun(null);
+    setRunError(null);
+  }
+
+  function applyNodeData(nodeId: string, flowData: Record<string, unknown>) {
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (n.id !== nodeId) return n;
+        const fileLabel =
+          n.data.kind === "source"
+            ? uploadsById.get(String((flowData as { fileId?: string }).fileId ?? ""))?.fileName
+            : n.data.fileLabel;
+        return {
+          ...n,
+          data: { ...n.data, flowData, hasError: false, ...(fileLabel ? { fileLabel } : {}) },
+        };
+      }),
+    );
+  }
+
+  const isValidConnection = useCallback((connection: Connection | Edge) => {
+    const { source, target, targetHandle } = connection;
+    if (!source || !target || source === target) return false;
+    const sourceNode = nodesRef.current.find((n) => n.id === source);
+    const targetNode = nodesRef.current.find((n) => n.id === target);
+    if (!sourceNode || !targetNode) return false;
+    if (targetNode.data.kind === "source") return false;
+    if (sourceNode.data.kind === "output") return false;
+    const handle = targetHandle ?? "main";
+    if (handle === "right" && targetNode.data.kind !== "join") return false;
+    const occupied = edgesRef.current.some(
+      (e) => e.target === target && (e.targetHandle ?? "main") === handle,
+    );
+    return !occupied;
+  }, []);
+
+  const onConnect = useCallback(
+    (connection: Connection) => {
+      setEdges((eds) => addEdge(connection, eds));
+    },
+    [setEdges],
+  );
+
+  async function handleDrop(files: File[]) {
+    const file = files[0];
+    if (!file) return;
+    setUploading(true);
+    setUploadError(null);
+    try {
+      const result = await uploadFile(file);
+      setUploads((prev) => [...prev, result]);
+
+      const alreadySource = nodes.some(
+        (n) =>
+          n.data.kind === "source" &&
+          String((n.data.flowData as { fileId?: string }).fileId) === result.fileId,
+      );
+      if (!alreadySource) {
+        const existing = new Set(nodes.map((n) => n.id));
+        const id = makeNodeId("source", existing);
+        const sourceCount = nodes.filter((n) => n.data.kind === "source").length;
+        const sourceNode: GraphNode = {
+          id,
+          type: "flowNode",
+          position: { x: 40, y: 180 + sourceCount * 90 },
+          data: { kind: "source", flowData: { fileId: result.fileId }, fileLabel: result.fileName },
+        };
+        setNodes((prev) => [...prev.map((n) => ({ ...n, selected: false })), sourceNode]);
+        setSelectedId(id);
+        focusNode(id);
+
+        const output = nodes.find((n) => n.data.kind === "output");
+        if (output && !edges.some((e) => e.target === output.id)) {
+          setEdges((prev) => [
+            ...prev,
+            { id: `e-${id}-${output.id}`, source: id, target: output.id },
+          ]);
+        }
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Upload failed");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function buildFlow(): Flow {
+    return {
+      version: 1,
+      nodes: nodes.map((n) => ({
+        id: n.id,
+        type: n.data.kind,
+        data: n.data.flowData,
+      })) as Flow["nodes"],
+      edges: edges.map((e) => ({
+        source: e.source,
+        target: e.target,
+        ...(e.targetHandle ? { targetHandle: e.targetHandle as "main" | "right" } : {}),
+      })),
+    };
+  }
+
+  const serializedFlow = useMemo<Flow>(() => buildFlow(), [nodes, edges]);
+
+  const positions = useMemo(
+    () => Object.fromEntries(nodes.map((n) => [n.id, n.position])),
+    [nodes],
+  );
+  const currentSnapshot = useMemo(
+    () => JSON.stringify({ name: flowName, flow: serializedFlow, positions }),
+    [flowName, serializedFlow, positions],
+  );
+  const isDirty = savedId !== null && savedSnapshot !== null && savedSnapshot !== currentSnapshot;
+
+  function surfaceRunError(err: unknown) {
+    const runErr = err as RunError;
+    setRunError({
+      message: err instanceof Error ? err.message : "Request failed",
+      nodeId: runErr.nodeId,
+    });
+    setShowResults(true);
+    setResultsTab("errors");
+    if (runErr.nodeId) setSelectedId(runErr.nodeId);
+  }
+
+  async function saveCurrentFlow() {
+    setSaving(true);
+    const payload = {
+      name: flowName.trim() || "Untitled flow",
+      flow: serializedFlow,
+      positions,
+    };
+    try {
+      const saved = await saveFlowRequest(payload, savedId ?? undefined);
+      setSavedId(saved.id);
+      setFlowName(saved.name);
+      setSavedSnapshot(
+        JSON.stringify({ name: saved.name, flow: payload.flow, positions: payload.positions }),
+      );
+    } catch (err) {
+      surfaceRunError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function refreshLibrary() {
+    setSavedFlows(await listSavedFlows());
+  }
+
+  useEffect(() => {
+    if (libraryOpen) void refreshLibrary();
+  }, [libraryOpen]);
+
+  function applyLoadedFlow(input: {
+    name: string;
+    flow: Flow;
+    positions?: Record<string, { x: number; y: number }>;
+  }) {
+    const fallbackPosition = (index: number) => ({
+      x: 60 + (index % 4) * 270,
+      y: 60 + Math.floor(index / 4) * 170,
+    });
+    const loadedNodes: GraphNode[] = input.flow.nodes.map((n, i) => ({
+      id: n.id,
+      type: "flowNode",
+      position: input.positions?.[n.id] ?? fallbackPosition(i),
+      data: {
+        kind: n.type,
+        flowData: n.data as Record<string, unknown>,
+        ...(n.type === "source"
+          ? {
+              fileLabel:
+                uploadsById.get(String((n.data as { fileId?: string }).fileId ?? ""))
+                  ?.fileName ?? "missing upload",
+            }
+          : {}),
+      },
+    }));
+    if (!loadedNodes.some((n) => n.data.kind === "output")) {
+      loadedNodes.push(seedOutputNode());
+    }
+    setNodes(loadedNodes);
+    setEdges(
+      input.flow.edges.map((e) => ({
+        id: `e-${e.source}-${e.target}-${e.targetHandle ?? "main"}`,
+        source: e.source,
+        target: e.target,
+        ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}),
+      })),
+    );
+    setFlowName(input.name);
+    setSavedSnapshot(
+      JSON.stringify({
+        name: input.name,
+        flow: input.flow,
+        positions:
+          input.positions ??
+          Object.fromEntries(loadedNodes.map((n) => [n.id, n.position])),
+      }),
+    );
+    setLastRun(null);
+    setRunError(null);
+    setSelectedId(null);
+  }
+
+  async function loadSavedFlow(id: string) {
+    try {
+      const record = await fetchSavedFlow(id);
+      applyLoadedFlow(record);
+      setSavedId(record.id);
+      setLibraryOpen(false);
+    } catch (err) {
+      surfaceRunError(err);
+    }
+  }
+
+  function exportFlowFile() {
+    const name = flowName.trim() || "Untitled flow";
+    const sources = nodes
+      .filter((n) => n.data.kind === "source")
+      .map((n) => {
+        const fileId = String((n.data.flowData as { fileId?: string }).fileId ?? "");
+        const fileName = uploadsById.get(fileId)?.fileName;
+        return fileId && fileName ? { fileId, fileName } : null;
+      })
+      .filter((s): s is { fileId: string; fileName: string } => s !== null);
+    const fileObj = {
+      format: "polar-sextant-flow" as const,
+      version: 1 as const,
+      name,
+      flow: serializedFlow,
+      positions,
+      ...(sources.length > 0 ? { sources } : {}),
+    };
+    const blob = new Blob([JSON.stringify(fileObj, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "flow"}.json`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function importFlowFile(file: File) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch {
+      surfaceRunError(new Error("Import failed: file is not valid JSON."));
+      return;
+    }
+
+    let name: string;
+    let flow: Flow;
+    let filePositions: Record<string, { x: number; y: number }> | undefined;
+    let sourcesMeta: Array<{ fileId: string; fileName: string }> | undefined;
+
+    const asFile = FlowFileSchema.safeParse(parsed);
+    if (asFile.success) {
+      name = asFile.data.name;
+      flow = asFile.data.flow;
+      filePositions = asFile.data.positions;
+      sourcesMeta = asFile.data.sources;
+    } else {
+      const asFlow = FlowSchema.safeParse(parsed);
+      if (!asFlow.success) {
+        const issue = asFile.error.issues[0] ?? asFlow.error.issues[0];
+        surfaceRunError(
+          new Error(
+            `Import failed: ${issue ? `${issue.path.join(".")}: ${issue.message}` : "unrecognized flow file"}`,
+          ),
+        );
+        return;
+      }
+      name = file.name.replace(/\.json$/i, "") || "Imported flow";
+      flow = asFlow.data;
+    }
+
+    // Remap source fileIds by file name when this session has the same
+    // uploads under different ids (e.g. flow exported from another machine).
+    if (sourcesMeta && sourcesMeta.length > 0) {
+      const byFileName = new Map(uploads.map((u) => [u.fileName, u.fileId]));
+      flow = {
+        ...flow,
+        nodes: flow.nodes.map((n) => {
+          if (n.type !== "source") return n;
+          const meta = sourcesMeta!.find((s) => s.fileId === n.data.fileId);
+          const mapped = meta ? byFileName.get(meta.fileName) : undefined;
+          return mapped && mapped !== n.data.fileId
+            ? { ...n, data: { fileId: mapped } }
+            : n;
+        }),
+      };
+    }
+
+    applyLoadedFlow({ name, flow, positions: filePositions });
+    setSavedId(null);
+    setSavedSnapshot(null);
+  }
+
+  async function removeSavedFlow(id: string) {
+    try {
+      await deleteSavedFlow(id);
+      if (id === savedId) {
+        setSavedId(null);
+        setSavedSnapshot(null);
+      }
+      await refreshLibrary();
+    } catch (err) {
+      surfaceRunError(err);
+    }
+  }
+
+  async function downloadResult() {
+    setExporting(true);
+    try {
+      const { blob, filename } = await exportFlowRequest(serializedFlow, exportFormat);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      surfaceRunError(err);
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function execute(nodeId?: string) {
+    setRunning(true);
+    setShowResults(true);
+    setResultsTab("preview");
+    try {
+      const result = await runFlowRequest(serializedFlow, nodeId, 1000);
+      setLastRun(result);
+      setRunError(null);
+      setNodes((prev) =>
+        prev.map((n) => ({
+          ...n,
+          data: { ...n.data, schema: result.nodeSchemas[n.id], hasError: false },
+        })),
+      );
+      setResultsTab("preview");
+    } catch (err) {
+      const runErr = err as RunError;
+      const message = err instanceof Error ? err.message : "Run failed";
+      setRunError({ message, nodeId: runErr.nodeId });
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === runErr.nodeId ? { ...n, data: { ...n.data, hasError: true } } : n,
+        ),
+      );
+      if (runErr.nodeId) setSelectedId(runErr.nodeId);
+      setResultsTab("errors");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <AppShell
+      header={{ height: 56 }}
+      navbar={{ width: 264, breakpoint: "sm" }}
+      aside={{ width: 330, breakpoint: "sm" }}
+      padding={0}
+    >
+      <AppShell.Header>
+        <Group h="100%" px="md" justify="space-between">
+          <Group gap="sm">
+            <Title order={3}>Polar Sextant</Title>
+            <TextInput
+              aria-label="Flow name"
+              value={flowName}
+              onChange={(e) => setFlowName(e.currentTarget.value)}
+              w={190}
+              size="sm"
+            />
+            {savedId && (
+              <Badge color={isDirty ? "yellow" : "green"} variant="light">
+                {isDirty ? "Unsaved changes" : "Saved"}
+              </Badge>
+            )}
+          </Group>
+          <Group>
+            <Badge variant="light">Phase 6 · Export + persistence</Badge>
+            <Button
+              variant="default"
+              loading={saving}
+              onClick={() => void saveCurrentFlow()}
+            >
+              Save flow
+            </Button>
+            <Button variant="default" onClick={() => setLibraryOpen(true)}>
+              Saved flows
+            </Button>
+            <Button variant="default" onClick={exportFlowFile}>
+              Export flow
+            </Button>
+            <Button variant="default" onClick={() => importRef.current?.click()}>
+              Import flow
+            </Button>
+            <input
+              ref={importRef}
+              type="file"
+              accept="application/json,.json"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void importFlowFile(file);
+              }}
+            />
+            <Button variant="default" onClick={() => setShowResults((v) => !v)}>
+              {showResults ? "Hide results" : "Show results"}
+            </Button>
+            <Button
+              variant="default"
+              onClick={() => {
+                setShowResults(true);
+                setResultsTab("code");
+              }}
+            >
+              Export code
+            </Button>
+            <Button onClick={() => void execute()} loading={running} disabled={!hasOutput}>
+              Run flow
+            </Button>
+          </Group>
+        </Group>
+      </AppShell.Header>
+
+      <AppShell.Navbar p="sm">
+        <ScrollArea h="100%">
+          <Stack gap="sm">
+            {apiOnline === false && (
+              <Alert color="yellow" variant="light" title="API server offline" p="xs">
+                <Text size="xs">
+                  Start it with <code>npm run dev</code> (both servers) or <code>npm run dev:api</code>.
+                </Text>
+              </Alert>
+            )}
+
+            <Text fw={600}>Source file</Text>
+            <Dropzone
+              onDrop={(files) => void handleDrop(files)}
+              onReject={() => setUploadError("File rejected: unsupported type or over the 50 MB limit.")}
+              accept={ACCEPT}
+              maxSize={MAX_FILE_BYTES}
+              multiple={false}
+              loading={uploading}
+              p="sm"
+            >
+              <Stack align="center" gap={2}>
+                <Text size="sm" fw={600} ta="center">
+                  Drop a data file, or click to browse
+                </Text>
+                <Text size="xs" c="dimmed" ta="center">
+                  CSV · JSON · NDJSON · Parquet — up to 50 MB
+                </Text>
+              </Stack>
+            </Dropzone>
+            {uploadError && (
+              <Text size="xs" c="red">
+                {uploadError}
+              </Text>
+            )}
+            {uploads.length > 0 && (
+              <Stack gap={4}>
+                {uploads.map((u) => (
+                  <Badge key={u.fileId} variant="light" color="gray" fullWidth>
+                    {u.fileName} · {u.format} · {u.shape.rows}×{u.shape.columns}
+                  </Badge>
+                ))}
+              </Stack>
+            )}
+
+            <Divider />
+            <Text fw={600}>Add node</Text>
+            <Stack gap="xs">
+              {PALETTE_KINDS.map((kind) => {
+                const disabled =
+                  (kind === "source" && uploads.length === 0) || (kind === "output" && hasOutput);
+                return (
+                  <Button
+                    key={kind}
+                    variant="light"
+                    color={KIND_META[kind].color}
+                    justify="flex-start"
+                    disabled={disabled}
+                    onClick={() => addNode(kind)}
+                  >
+                    {KIND_META[kind].label}
+                  </Button>
+                );
+              })}
+            </Stack>
+
+            <Divider />
+            <Text size="xs" c="dimmed">
+              Drag from a node's right handle to connect. Join takes a second
+              input on its lower-left (right) handle. Select an edge or node
+              and press Delete to remove it.
+            </Text>
+            <Button variant="subtle" color="gray" onClick={clearGraph}>
+              Clear graph
+            </Button>
+          </Stack>
+        </ScrollArea>
+      </AppShell.Navbar>
+
+      <AppShell.Aside p="sm">
+        <ScrollArea h="100%">
+          {selectedNode ? (
+            <NodeInspector
+              key={selectedNode.id}
+              node={selectedNode}
+              uploads={uploads}
+              columnNames={inputColumnsFor(selectedNode.id)}
+              onApply={applyNodeData}
+              onPreview={(id) => void execute(id)}
+              onDelete={deleteNode}
+              previewLoading={running}
+            />
+          ) : (
+            <Stack gap="sm">
+              <Text fw={600}>Inspector</Text>
+              <Text size="sm" c="dimmed">
+                Select a node to edit its settings. Upload a file to create a
+                source node, add transform nodes from the palette, connect
+                them left-to-right, then Run flow.
+              </Text>
+              <Text size="xs" c="dimmed">
+                {nodes.length} nodes · {edges.length} edges
+              </Text>
+            </Stack>
+          )}
+        </ScrollArea>
+      </AppShell.Aside>
+
+      <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 56px)" }}>
+        <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            onConnect={onConnect}
+            isValidConnection={isValidConnection}
+            onSelectionChange={({ nodes: selected }) =>
+              setSelectedId(selected[0]?.id ?? null)
+            }
+            nodeTypes={nodeTypes}
+            onInit={(instance) => {
+              rfRef.current = instance;
+            }}
+            fitView
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background />
+            <Controls />
+          </ReactFlow>
+          {nodes.length <= 1 && (
+            <div
+              style={{
+                position: "absolute",
+                left: "50%",
+                top: 24,
+                transform: "translateX(-50%)",
+                pointerEvents: "none",
+              }}
+            >
+              <Text c="dimmed" ta="center">
+                Upload a file to create a source node wired to the output, then
+                insert transforms between them.
+              </Text>
+            </div>
+          )}
+        </div>
+
+        {showResults && (
+          <div style={{ height: 320, borderTop: "1px solid var(--mantine-color-gray-3)" }}>
+            <Tabs
+              value={resultsTab}
+              onChange={(v) => setResultsTab(v ?? "preview")}
+              style={{ height: "100%", display: "flex", flexDirection: "column" }}
+            >
+              <Tabs.List px="md">
+                <Tabs.Tab value="preview">Preview</Tabs.Tab>
+                <Tabs.Tab value="code">Code</Tabs.Tab>
+                <Tabs.Tab value="schema">Schema</Tabs.Tab>
+                <Tabs.Tab value="errors">Errors</Tabs.Tab>
+                {lastRun && (
+                  <Badge variant="light" ml="sm" my="auto">
+                    node: {lastRun.previewedNodeId} · {lastRun.timingMs} ms
+                  </Badge>
+                )}
+              </Tabs.List>
+
+              <Tabs.Panel value="preview" style={{ flex: 1, minHeight: 0 }}>
+                <Stack h="100%" gap={0}>
+                  <Group px="sm" pt="sm" justify="space-between">
+                    <Select
+                      aria-label="Export format"
+                      w={170}
+                      size="xs"
+                      data={[
+                        { value: "csv", label: "CSV" },
+                        { value: "json", label: "JSON" },
+                        { value: "ndjson", label: "NDJSON" },
+                        { value: "parquet", label: "Parquet" },
+                      ]}
+                      value={exportFormat}
+                      onChange={(v) => setExportFormat((v as ExportFormat) ?? "csv")}
+                    />
+                    <Button
+                      size="xs"
+                      variant="light"
+                      loading={exporting}
+                      disabled={!hasOutput}
+                      onClick={() => void downloadResult()}
+                    >
+                      Download result
+                    </Button>
+                  </Group>
+                  {lastRun ? (
+                    <ScrollArea style={{ flex: 1, minHeight: 0 }} p="sm">
+                      <ResultPreview
+                        payload={lastRun.preview}
+                        fileName={`preview-${lastRun.previewedNodeId}`}
+                      />
+                    </ScrollArea>
+                  ) : (
+                    <Text p="md" c="dimmed">
+                      Run the flow (or preview a node) to see its result here.
+                      Download exports the full result regardless.
+                    </Text>
+                  )}
+                </Stack>
+              </Tabs.Panel>
+
+              <Tabs.Panel value="code" style={{ flex: 1, minHeight: 0 }}>
+                <CodePanel flow={serializedFlow} uploads={uploads} />
+              </Tabs.Panel>
+
+              <Tabs.Panel value="schema" style={{ flex: 1, minHeight: 0 }}>
+                <ScrollArea h="100%" p="sm">
+                  {lastRun ? (
+                    <Stack gap="xs">
+                      {Object.entries(lastRun.nodeSchemas).map(([nodeId, schema]) => (
+                        <Group key={nodeId} gap="xs" align="flex-start">
+                          <Text size="sm" fw={600} w={110}>
+                            {nodeId}
+                          </Text>
+                          <Group gap={4}>
+                            {schema.map((c) => (
+                              <Badge key={c.name} size="xs" variant="light" color="gray">
+                                {c.name}: {c.dtype}
+                              </Badge>
+                            ))}
+                          </Group>
+                        </Group>
+                      ))}
+                    </Stack>
+                  ) : (
+                    <Text c="dimmed">Node schemas appear here after a run.</Text>
+                  )}
+                </ScrollArea>
+              </Tabs.Panel>
+
+              <Tabs.Panel value="errors" style={{ flex: 1, minHeight: 0 }}>
+                <ScrollArea h="100%" p="sm">
+                  {runError ? (
+                    <Alert
+                      color="red"
+                      variant="light"
+                      title={runError.nodeId ? `Error at node ${runError.nodeId}` : "Run failed"}
+                    >
+                      {runError.message}
+                    </Alert>
+                  ) : (
+                    <Text c="dimmed">No errors. Validation and execution errors appear here.</Text>
+                  )}
+                </ScrollArea>
+              </Tabs.Panel>
+            </Tabs>
+          </div>
+        )}
+      </AppShell.Main>
+
+      <Modal
+        opened={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        title="Saved flows"
+        centered
+      >
+        {savedFlows.length === 0 ? (
+          <Text c="dimmed">
+            No saved flows yet. Name the flow in the header and click “Save flow”.
+          </Text>
+        ) : (
+          <Stack gap="xs">
+            {savedFlows.map((saved) => (
+              <Group key={saved.id} justify="space-between" wrap="nowrap">
+                <Stack gap={0}>
+                  <Text size="sm" fw={600}>
+                    {saved.name}
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    {new Date(saved.updatedAt).toLocaleString()}
+                  </Text>
+                </Stack>
+                <Group gap="xs" wrap="nowrap">
+                  <Button
+                    size="xs"
+                    variant="light"
+                    onClick={() => void loadSavedFlow(saved.id)}
+                  >
+                    Load
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="subtle"
+                    color="red"
+                    onClick={() => void removeSavedFlow(saved.id)}
+                  >
+                    Delete
+                  </Button>
+                </Group>
+              </Group>
+            ))}
+          </Stack>
+        )}
+      </Modal>
+    </AppShell>
+  );
+}

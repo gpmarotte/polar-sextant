@@ -1,0 +1,214 @@
+import type { Flow, FlowEdge, FlowNode, OutputNode } from "@polar-sextant/flow";
+import { FlowError } from "./errors.js";
+
+export interface ValidatedFlow {
+  flow: Flow;
+  nodeById: Map<string, FlowNode>;
+  /** Incoming edges per node id (target = key), in flow order. */
+  incoming: Map<string, FlowEdge[]>;
+  /** Node ids in topological execution order. */
+  topoOrder: string[];
+  outputId: string;
+}
+
+const handleOf = (edge: FlowEdge): "main" | "right" => edge.targetHandle ?? "main";
+
+function duplicates(values: string[]): string | undefined {
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+  }
+  return undefined;
+}
+
+/**
+ * Structural graph validation beyond the zod schema: unique ids, edge
+ * endpoints, per-kind arity, exactly one output, acyclicity, every node
+ * connected upstream of the output, and known source files.
+ *
+ * `sourceExists` resolves `source` node fileIds (upload registry in prod).
+ * Column-level checks that need a frame are left to execution, where they
+ * surface attributed to the failing node.
+ */
+export function validateFlow(
+  flow: Flow,
+  sourceExists: (fileId: string) => boolean,
+): ValidatedFlow {
+  const nodeById = new Map<string, FlowNode>();
+  for (const node of flow.nodes) {
+    if (nodeById.has(node.id)) {
+      throw new FlowError(400, `Duplicate node id "${node.id}".`, node.id);
+    }
+    nodeById.set(node.id, node);
+  }
+
+  const outputs = flow.nodes.filter((n): n is OutputNode => n.type === "output");
+  if (outputs.length !== 1) {
+    throw new FlowError(
+      400,
+      `Flow must contain exactly one output node, found ${outputs.length}.`,
+    );
+  }
+  const outputId = outputs[0].id;
+
+  const incoming = new Map<string, FlowEdge[]>(
+    flow.nodes.map((n) => [n.id, [] as FlowEdge[]]),
+  );
+  const seenEdges = new Set<string>();
+  for (const edge of flow.edges) {
+    if (!nodeById.has(edge.source)) {
+      throw new FlowError(400, `Edge references unknown source node "${edge.source}".`, edge.source);
+    }
+    if (!nodeById.has(edge.target)) {
+      throw new FlowError(400, `Edge references unknown target node "${edge.target}".`, edge.target);
+    }
+    const key = `${edge.source}->${edge.target}#${handleOf(edge)}`;
+    if (seenEdges.has(key)) {
+      throw new FlowError(400, `Duplicate edge ${edge.source} -> ${edge.target}.`, edge.target);
+    }
+    seenEdges.add(key);
+    incoming.get(edge.target)!.push(edge);
+  }
+
+  for (const node of flow.nodes) {
+    const edges = incoming.get(node.id)!;
+    const mains = edges.filter((e) => handleOf(e) === "main");
+    const rights = edges.filter((e) => handleOf(e) === "right");
+
+    switch (node.type) {
+      case "source": {
+        if (edges.length > 0) {
+          throw new FlowError(400, `Source node "${node.id}" must not have incoming edges.`, node.id);
+        }
+        if (!sourceExists(node.data.fileId)) {
+          throw new FlowError(
+            400,
+            `Source node "${node.id}" references unknown file "${node.data.fileId}" (upload it again).`,
+            node.id,
+          );
+        }
+        break;
+      }
+      case "output": {
+        if (mains.length !== 1 || rights.length > 0) {
+          throw new FlowError(400, `Output node "${node.id}" needs exactly one incoming edge.`, node.id);
+        }
+        break;
+      }
+      case "join": {
+        if (mains.length !== 1 || rights.length !== 1) {
+          throw new FlowError(
+            400,
+            `Join node "${node.id}" needs exactly two inputs (main and right), found ${edges.length}.`,
+            node.id,
+          );
+        }
+        const dupKey = duplicates(node.data.on);
+        if (dupKey) {
+          throw new FlowError(400, `Join node "${node.id}" repeats join key "${dupKey}".`, node.id);
+        }
+        break;
+      }
+      default: {
+        if (mains.length !== 1 || rights.length > 0) {
+          throw new FlowError(400, `Node "${node.id}" (${node.type}) needs exactly one incoming edge.`, node.id);
+        }
+      }
+    }
+
+    if (node.type === "select") {
+      const outNames = node.data.columns.map((c) => c.alias ?? c.name);
+      const dup = duplicates(outNames) ?? duplicates(node.data.columns.map((c) => c.name));
+      if (dup) {
+        throw new FlowError(400, `Select node "${node.id}" repeats column "${dup}".`, node.id);
+      }
+    }
+
+    if (node.type === "withColumn") {
+      const dup = duplicates(node.data.columns.map((c) => c.alias));
+      if (dup) {
+        throw new FlowError(400, `WithColumn node "${node.id}" repeats alias "${dup}".`, node.id);
+      }
+    }
+
+    if (node.type === "groupBy") {
+      const dupKey = duplicates(node.data.keys);
+      if (dupKey) {
+        throw new FlowError(400, `GroupBy node "${node.id}" repeats key "${dupKey}".`, node.id);
+      }
+      const aliases = node.data.aggregations.map((a) => a.alias);
+      const dupAlias = duplicates(aliases);
+      if (dupAlias) {
+        throw new FlowError(400, `GroupBy node "${node.id}" repeats alias "${dupAlias}".`, node.id);
+      }
+      const collision = aliases.find((a) => node.data.keys.includes(a));
+      if (collision) {
+        throw new FlowError(
+          400,
+          `GroupBy node "${node.id}" alias "${collision}" collides with a group key.`,
+          node.id,
+        );
+      }
+      for (const agg of node.data.aggregations) {
+        if (agg.fn !== "count" && !agg.column) {
+          throw new FlowError(
+            400,
+            `GroupBy node "${node.id}" aggregation "${agg.alias}" (${agg.fn}) requires a column.`,
+            node.id,
+          );
+        }
+      }
+    }
+  }
+
+  // Kahn topological sort (stable in flow-declared order).
+  const indegree = new Map(flow.nodes.map((n) => [n.id, incoming.get(n.id)!.length]));
+  const outgoing = new Map<string, string[]>(flow.nodes.map((n) => [n.id, [] as string[]]));
+  for (const edge of flow.edges) outgoing.get(edge.source)!.push(edge.target);
+
+  const orderIndex = new Map(flow.nodes.map((n, i) => [n.id, i]));
+  const ready = flow.nodes.filter((n) => indegree.get(n.id) === 0).map((n) => n.id);
+  const topoOrder: string[] = [];
+  while (ready.length > 0) {
+    ready.sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
+    const id = ready.shift()!;
+    topoOrder.push(id);
+    for (const target of outgoing.get(id)!) {
+      const next = indegree.get(target)! - 1;
+      indegree.set(target, next);
+      if (next === 0) ready.push(target);
+    }
+  }
+  if (topoOrder.length !== flow.nodes.length) {
+    const remaining = flow.nodes.find((n) => !topoOrder.includes(n.id));
+    throw new FlowError(
+      400,
+      `Flow contains a cycle involving node "${remaining?.id}".`,
+      remaining?.id,
+    );
+  }
+
+  // Every node must feed the output (walk incoming edges back from output).
+  const upstream = new Set<string>([outputId]);
+  const stack = [outputId];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    for (const edge of incoming.get(id)!) {
+      if (!upstream.has(edge.source)) {
+        upstream.add(edge.source);
+        stack.push(edge.source);
+      }
+    }
+  }
+  const orphan = flow.nodes.find((n) => !upstream.has(n.id));
+  if (orphan) {
+    throw new FlowError(
+      400,
+      `Node "${orphan.id}" (${orphan.type}) is not connected to the output.`,
+      orphan.id,
+    );
+  }
+
+  return { flow, nodeById, incoming, topoOrder, outputId };
+}

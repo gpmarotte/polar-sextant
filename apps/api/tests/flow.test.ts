@@ -1,0 +1,346 @@
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Flow, FlowNode } from "@polar-sextant/flow";
+import { runFlow } from "../src/flow/engine.js";
+import type { SourceResolver } from "../src/flow/engine.js";
+import { FlowError } from "../src/flow/errors.js";
+import { validateFlow } from "../src/flow/validate.js";
+
+const ORDERS_CSV = `order_id,customer_id,category,price,quantity
+1,10,fruit,1.5,2
+2,11,veg,2.0,1
+3,10,fruit,3.0,5
+4,12,dairy,4.0,1
+`;
+
+const CUSTOMERS_CSV = `customer_id,name
+10,Alice
+11,Bob
+12,Carol
+`;
+
+let dir: string;
+let resolver: SourceResolver;
+let sourceExists: (fileId: string) => boolean;
+
+beforeAll(async () => {
+  dir = await mkdtemp(join(tmpdir(), "polar-sextant-test-"));
+  const ordersPath = join(dir, "orders.csv");
+  const customersPath = join(dir, "customers.csv");
+  await writeFile(ordersPath, ORDERS_CSV);
+  await writeFile(customersPath, CUSTOMERS_CSV);
+
+  const files = new Map<string, { path: string; format: "csv" }>([
+    ["orders", { path: ordersPath, format: "csv" }],
+    ["customers", { path: customersPath, format: "csv" }],
+  ]);
+  resolver = (fileId) => {
+    const found = files.get(fileId);
+    if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
+    return found;
+  };
+  sourceExists = (fileId) => files.has(fileId);
+});
+
+afterAll(async () => {
+  const { rm } = await import("node:fs/promises");
+  await rm(dir, { recursive: true, force: true });
+});
+
+const src = (id: string, fileId: string): FlowNode => ({ id, type: "source", data: { fileId } });
+const out = (id = "out"): FlowNode => ({ id, type: "output", data: {} });
+const edges = (...pairs: Array<[string, string]>): Flow["edges"] =>
+  pairs.map(([source, target]) => ({ source, target }));
+const flowOf = (nodes: FlowNode[], flowEdges: Flow["edges"]): Flow => ({
+  version: 1,
+  nodes,
+  edges: flowEdges,
+});
+
+describe("validateFlow", () => {
+  it("rejects duplicate node ids", () => {
+    const flow = flowOf([src("s", "orders"), src("s", "orders"), out()], edges(["s", "out"]));
+    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "s" }),
+    );
+  });
+
+  it("rejects a cycle", () => {
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const f2: FlowNode = { id: "f2", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const flow = flowOf(
+      [src("s", "orders"), f1, f2, out()],
+      edges(["s", "f1"], ["f1", "f2"], ["f2", "f1"], ["f2", "out"]),
+    );
+    // f1 arity (2 inputs) fires before cycle detection in this shape; use a pure 2-cycle instead
+    const pure = flowOf(
+      [src("s", "orders"), f1, f2, out()],
+      edges(["f1", "f2"], ["f2", "f1"], ["f2", "out"]),
+    );
+    expect(() => validateFlow(pure, sourceExists)).toThrowError(/cycle/);
+    expect(() => validateFlow(flow, sourceExists)).toThrow();
+  });
+
+  it("rejects a join with only one input", () => {
+    const join: FlowNode = {
+      id: "j",
+      type: "join",
+      data: { on: ["customer_id"], how: "left" },
+    };
+    const flow = flowOf([src("s", "orders"), join, out()], edges(["s", "j"], ["j", "out"]));
+    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "j" }),
+    );
+  });
+
+  it("rejects unknown source files", () => {
+    const flow = flowOf([src("s", "missing"), out()], edges(["s", "out"]));
+    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "s" }),
+    );
+  });
+
+  it("rejects nodes not connected to the output", () => {
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const f2: FlowNode = { id: "f2", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const flow = flowOf(
+      [src("s", "orders"), f1, f2, out()],
+      edges(["s", "f1"], ["s", "f2"], ["f2", "out"]),
+    );
+    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "f1" }),
+    );
+  });
+});
+
+describe("runFlow", () => {
+  it("runs filter → select(rename) → sort → limit", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "f",
+          type: "filter",
+          data: {
+            conditions: [
+              { column: "category", op: "eq", value: "fruit" },
+              { column: "quantity", op: "gt", value: 1 },
+            ],
+          },
+        },
+        {
+          id: "sel",
+          type: "select",
+          data: { columns: [{ name: "order_id" }, { name: "price", alias: "cost" }] },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "cost", descending: true }] } },
+        { id: "lim", type: "limit", data: { n: 1 } },
+        out(),
+      ],
+      edges(["s", "f"], ["f", "sel"], ["sel", "sort"], ["sort", "lim"], ["lim", "out"]),
+    );
+
+    const result = await runFlow(flow, resolver, sourceExists);
+    expect(result.previewedNodeId).toBe("out");
+    expect(result.preview.rows).toEqual([{ order_id: 3, cost: 3 }]);
+    expect(result.schema).toEqual([
+      { name: "order_id", dtype: "Int64" },
+      { name: "cost", dtype: "Float64" },
+    ]);
+    expect(result.nodeSchemas["f"]).toEqual(
+      expect.arrayContaining([{ name: "category", dtype: "String" }]),
+    );
+    expect(result.totalRows).toBe(1);
+    expect(result.truncated).toBe(false);
+  });
+
+  it("previews an intermediate node on demand", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "f",
+          type: "filter",
+          data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+        },
+        { id: "lim", type: "limit", data: { n: 1 } },
+        out(),
+      ],
+      edges(["s", "f"], ["f", "lim"], ["lim", "out"]),
+    );
+
+    const result = await runFlow(flow, resolver, sourceExists, { nodeId: "f" });
+    expect(result.previewedNodeId).toBe("f");
+    expect(result.preview.rows).toHaveLength(2);
+    expect(result.totalRows).toBe(2);
+    expect(Object.keys(result.nodeSchemas).sort()).toEqual(["f", "s"]);
+  });
+
+  it("runs groupBy with sum and count(*)", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "g",
+          type: "groupBy",
+          data: {
+            keys: ["category"],
+            aggregations: [
+              { column: "price", fn: "sum", alias: "total" },
+              { fn: "count", alias: "n" },
+            ],
+          },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "category", descending: false }] } },
+        out(),
+      ],
+      edges(["s", "g"], ["g", "sort"], ["sort", "out"]),
+    );
+
+    const result = await runFlow(flow, resolver, sourceExists);
+    expect(result.preview.rows).toEqual([
+      { category: "dairy", total: 4, n: 1 },
+      { category: "fruit", total: 4.5, n: 2 },
+      { category: "veg", total: 2, n: 1 },
+    ]);
+  });
+
+  it("runs a left join of two sources", async () => {
+    const flow = flowOf(
+      [
+        src("orders", "orders"),
+        src("customers", "customers"),
+        { id: "j", type: "join", data: { on: ["customer_id"], how: "left" } },
+        {
+          id: "sel",
+          type: "select",
+          data: { columns: [{ name: "order_id" }, { name: "name" }] },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "order_id", descending: false }] } },
+        out(),
+      ],
+      [
+        { source: "orders", target: "j" },
+        { source: "customers", target: "j", targetHandle: "right" },
+        ...edges(["j", "sel"], ["sel", "sort"], ["sort", "out"]),
+      ],
+    );
+
+    const result = await runFlow(flow, resolver, sourceExists);
+    expect(result.preview.rows).toEqual([
+      { order_id: 1, name: "Alice" },
+      { order_id: 2, name: "Bob" },
+      { order_id: 3, name: "Alice" },
+      { order_id: 4, name: "Carol" },
+    ]);
+  });
+
+  it("attributes execution failures to the failing node", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "f",
+          type: "filter",
+          data: { conditions: [{ column: "nope", op: "eq", value: 1 }] },
+        },
+        out(),
+      ],
+      edges(["s", "f"], ["f", "out"]),
+    );
+
+    await expect(runFlow(flow, resolver, sourceExists)).rejects.toMatchObject({
+      status: 422,
+      nodeId: "f",
+    });
+  });
+});
+
+describe("withColumn", () => {
+  it("derives columns via binary expressions", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "wc",
+          type: "withColumn",
+          data: {
+            columns: [
+              {
+                alias: "line_total",
+                expr: {
+                  kind: "binary",
+                  op: "mul",
+                  left: { kind: "column", column: "price" },
+                  right: { kind: "column", column: "quantity" },
+                },
+              },
+              {
+                alias: "summary",
+                expr: { kind: "literal", value: "x" },
+              },
+            ],
+          },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "order_id", descending: false }] } },
+        out(),
+      ],
+      edges(["s", "wc"], ["wc", "sort"], ["sort", "out"]),
+    );
+
+    const result = await runFlow(flow, resolver, sourceExists);
+    expect(result.preview.rows.map((r) => r["line_total"])).toEqual([3, 2, 15, 4]);
+    expect(result.preview.rows.map((r) => r["summary"])).toEqual(["x", "x", "x", "x"]);
+  });
+
+  it("casts columns to another dtype", async () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "wc",
+          type: "withColumn",
+          data: {
+            columns: [
+              { alias: "price_int", expr: { kind: "cast", column: "price", dtype: "Int64" } },
+            ],
+          },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "order_id", descending: false }] } },
+        out(),
+      ],
+      edges(["s", "wc"], ["wc", "sort"], ["sort", "out"]),
+    );
+
+    const result = await runFlow(flow, resolver, sourceExists);
+    expect(result.preview.rows.map((r) => r["price_int"])).toEqual([1, 2, 3, 4]);
+    expect(result.schema).toEqual(
+      expect.arrayContaining([{ name: "price_int", dtype: "Int64" }]),
+    );
+  });
+
+  it("rejects duplicate derived aliases", () => {
+    const flow = flowOf(
+      [
+        src("s", "orders"),
+        {
+          id: "wc",
+          type: "withColumn",
+          data: {
+            columns: [
+              { alias: "dup", expr: { kind: "literal", value: 1 } },
+              { alias: "dup", expr: { kind: "literal", value: 2 } },
+            ],
+          },
+        },
+        out(),
+      ],
+      edges(["s", "wc"], ["wc", "out"]),
+    );
+    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "wc" }),
+    );
+  });
+});
