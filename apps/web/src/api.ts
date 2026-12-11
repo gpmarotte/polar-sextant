@@ -1,5 +1,6 @@
 import type {
   DbConnectionInfo,
+  DbColumnsResponse,
   DbConnectionInput,
   DbTablesResponse,
   ExportFormat,
@@ -206,6 +207,20 @@ export async function fetchConnectionTables(id: string): Promise<string[]> {
   }
   const body = (await res.json().catch(() => null)) as DbTablesResponse | null;
   return Array.isArray(body?.tables) ? body.tables : [];
+}
+
+/** List a table's columns on a saved connection, for the insert column lookup. */
+export async function fetchConnectionColumns(id: string, table: string): Promise<string[]> {
+  const res = await fetch(
+    `/api/connections/${id}/tables/${encodeURIComponent(table)}/columns`,
+  ).catch(() => null);
+  if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+  const body = (await res.json().catch(() => null)) as DbColumnsResponse | null;
+  return Array.isArray(body?.columns) ? body.columns : [];
 }
 
 /** Export the full flow result (`POST /api/flows/export`) as a downloadable blob. */

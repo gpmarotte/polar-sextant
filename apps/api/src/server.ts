@@ -17,6 +17,7 @@ import {
   fetchRows,
   initConnectionsDir,
   insertRows,
+  listColumns,
   listConnections,
   listTables,
   rebuildConnections,
@@ -152,6 +153,13 @@ export async function buildApp(): Promise<FastifyInstance> {
   app.get<{ Params: { id: string } }>("/api/connections/:id/tables", async (request) => {
     return { tables: await listTables(request.params.id) };
   });
+
+  app.get<{ Params: { id: string; table: string } }>(
+    "/api/connections/:id/tables/:table/columns",
+    async (request) => {
+      return { columns: await listColumns(request.params.id, request.params.table) };
+    },
+  );
 
   app.post("/api/connections", async (request, reply) => {
     const parsed = parseConnectionInput(request.body);

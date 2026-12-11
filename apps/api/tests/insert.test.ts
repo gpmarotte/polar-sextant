@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Flow, FlowNode } from "@polar-sextant/flow";
 import { collectFlowFrame, runFlow } from "../src/flow/engine.js";
@@ -6,6 +9,9 @@ import { FlowError } from "../src/flow/errors.js";
 import { validateFlow } from "../src/flow/validate.js";
 import {
   buildInsertText,
+  createConnection,
+  deleteConnection,
+  listColumns,
   listTables,
   normalizeInsertValue,
   quoteMssqlIdent,
@@ -279,6 +285,38 @@ describe("insert SQL builders", () => {
   it("listTables rejects unknown/malformed connection ids with 404", async () => {
     await expect(listTables("missing-conn")).rejects.toMatchObject({ status: 404 });
     await expect(listTables("../bad")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("listColumns rejects unknown connections (404) and invalid table refs (400)", async () => {
+    await expect(listColumns("missing-conn", "public.orders")).rejects.toMatchObject({
+      status: 404,
+    });
+    const dir = await mkdtemp(join(tmpdir(), "polar-sextant-cols-test-"));
+    const prevEnv = process.env.POLAR_SEXTANT_DATA_DIR;
+    process.env.POLAR_SEXTANT_DATA_DIR = dir;
+    let connId: string | undefined;
+    try {
+      const conn = await createConnection({
+        kind: "postgres",
+        name: "unreachable",
+        host: "127.0.0.1",
+        port: 59999,
+        database: "postgres",
+        user: "postgres",
+        password: "",
+        ssl: false,
+      });
+      connId = conn.id;
+      await expect(listColumns(conn.id, "orders; DROP TABLE orders")).rejects.toMatchObject({
+        status: 400,
+      });
+      await expect(listColumns(conn.id, "public.orders")).rejects.toMatchObject({ status: 502 });
+    } finally {
+      if (connId) await deleteConnection(connId).catch(() => undefined);
+      if (prevEnv === undefined) delete process.env.POLAR_SEXTANT_DATA_DIR;
+      else process.env.POLAR_SEXTANT_DATA_DIR = prevEnv;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("normalizes values for binding", () => {

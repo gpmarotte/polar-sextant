@@ -30,7 +30,7 @@ import type {
 } from "@polar-sextant/flow";
 import { IconRefresh } from "@tabler/icons-react";
 import { InsertTableSchema } from "@polar-sextant/flow";
-import { fetchConnectionTables } from "./api";
+import { fetchConnectionColumns, fetchConnectionTables } from "./api";
 import type { GraphNode } from "./flowGraph";
 import { KIND_META, connectionDetail, connectionKindLabel } from "./flowGraph";
 
@@ -876,11 +876,13 @@ function DbInsertForm({
 }) {
   const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
   const [table, setTable] = useState(initial.table);
+  const [committedTable, setCommittedTable] = useState(initial.table);
   const [rows, setRows] = useState<Array<{ source: string; target: string }>>(() =>
     initial.columns
       ? initial.columns.map((c) => ({ ...c }))
       : columnNames.map((c) => ({ source: c, target: c })),
   );
+  const [addSource, setAddSource] = useState("");
   const selectedConnectionId = entryKey.startsWith("db:") ? entryKey.slice(3) : "";
   const [tables, setTables] = useState<string[] | null>(null);
   const [tablesLoading, setTablesLoading] = useState(false);
@@ -912,6 +914,42 @@ function DbInsertForm({
       cancelled = true;
     };
   }, [selectedConnectionId, retryNonce, connections]);
+  const [tableColumns, setTableColumns] = useState<string[] | null>(null);
+  const [columnsLoading, setColumnsLoading] = useState(false);
+  const [columnsError, setColumnsError] = useState<string | null>(null);
+  useEffect(() => {
+    const tbl = committedTable.trim();
+    if (
+      !selectedConnectionId ||
+      !InsertTableSchema.safeParse(tbl).success ||
+      !connections.some((c) => c.id === selectedConnectionId)
+    ) {
+      setTableColumns(null);
+      setColumnsError(null);
+      return;
+    }
+    let cancelled = false;
+    setColumnsLoading(true);
+    fetchConnectionColumns(selectedConnectionId, tbl)
+      .then((cols) => {
+        if (!cancelled) {
+          setTableColumns(cols);
+          setColumnsError(null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setTableColumns(null);
+          setColumnsError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setColumnsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [committedTable, selectedConnectionId, connections]);
   if (connections.length === 0) {
     return (
       <Text size="sm">
@@ -943,6 +981,15 @@ function DbInsertForm({
     if (!InsertTableSchema.safeParse(trimmed).success) return;
     if (trimmed === initial.table && entryKey.slice(3) === initial.connectionId) return;
     commit(entryKey.slice(3), trimmed);
+    setCommittedTable(trimmed);
+  };
+  const mappedSources = new Set(rows.map((r) => r.source));
+  const unmappedColumns = columnNames.filter((c) => !mappedSources.has(c));
+  const addRow = (sourceValue: string = addSource) => {
+    const src = sourceValue.trim();
+    if (!src || mappedSources.has(src)) return;
+    setRows((prev) => [...prev, { source: src, target: src }]);
+    setAddSource("");
   };
   return (
     <Stack gap="sm">
@@ -1016,6 +1063,11 @@ function DbInsertForm({
           <Text size="xs" c="dimmed">
             Column mapping (input → target); remove a row to skip that column.
             Identity mapping over all input columns is saved implicit.
+            {tableColumns && tableColumns.length > 0
+              ? ` Target suggestions loaded from ${committedTable.trim()}.`
+              : columnsError
+                ? ` Could not load ${committedTable.trim()} columns (${columnsError}) — type targets manually.`
+                : ""}
           </Text>
           {rows.map((row, i) => (
             <Group key={i} gap="xs" wrap="nowrap">
@@ -1023,14 +1075,15 @@ function DbInsertForm({
                 {row.source}
               </Text>
               <Text size="sm">→</Text>
-              <TextInput
+              <Autocomplete
                 aria-label={`Target column for ${row.source}`}
                 value={row.target}
-                onChange={(e) =>
-                  setRows((prev) =>
-                    prev.map((r, j) => (j === i ? { ...r, target: e.currentTarget.value } : r)),
-                  )
+                onChange={(v) =>
+                  setRows((prev) => prev.map((r, j) => (j === i ? { ...r, target: v } : r)))
                 }
+                data={tableColumns ?? []}
+                placeholder={columnsLoading ? "Loading columns…" : "target column"}
+                limit={100}
                 style={{ flex: 1 }}
               />
               <RemoveButton
@@ -1040,10 +1093,39 @@ function DbInsertForm({
             </Group>
           ))}
         </Stack>
-      ) : (
+      ) : unmappedColumns.length === 0 ? (
         <Text size="xs" c="dimmed">
           No input columns known yet — all input columns will be inserted
           as-is. Connect an upstream node, then reopen to map/rename columns.
+        </Text>
+      ) : null}
+      <Group align="flex-end" gap="xs" wrap="nowrap">
+        <Autocomplete
+          label="Add mapping for field"
+          placeholder={
+            unmappedColumns.length > 0 ? "Pick an unmapped field" : "Type a field name"
+          }
+          data={unmappedColumns}
+          value={addSource}
+          onChange={setAddSource}
+          onOptionSubmit={(v) => addRow(v)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") addRow();
+          }}
+          limit={100}
+          style={{ flex: 1 }}
+        />
+        <Button
+          variant="light"
+          disabled={!addSource.trim() || mappedSources.has(addSource.trim())}
+          onClick={() => addRow()}
+        >
+          Add
+        </Button>
+      </Group>
+      {columnNames.length > 0 && unmappedColumns.length === 0 && rows.length > 0 && (
+        <Text size="xs" c="dimmed">
+          All input columns are mapped.
         </Text>
       )}
       <ApplyButton onClick={apply} />

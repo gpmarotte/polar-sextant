@@ -691,6 +691,59 @@ async function listSqlServerTables(record: SqlServerRecord): Promise<string[]> {
   return toTableRefs(result.recordset as Array<{ schema: string; table: string }>);
 }
 
+/** List a table's columns (definition order) on a vault connection, for the insert-node column lookup. */
+export async function listColumns(connectionId: string, table: string): Promise<string[]> {
+  assertValidId(connectionId);
+  const record = registry.get(connectionId);
+  if (!record) throw new HttpError(404, `Unknown connection: ${connectionId}`);
+  let parts: string[];
+  try {
+    parts = tableParts(table);
+  } catch {
+    throw new HttpError(400, `Invalid table name "${table}" (expected name or schema.name).`);
+  }
+  try {
+    return await (record.kind === "sqlserver"
+      ? listSqlServerColumns(record, parts)
+      : listPostgresColumns(record, parts));
+  } catch (err) {
+    const detail =
+      err instanceof Error ? err.message.split("\n")[0].slice(0, 300) : String(err);
+    throw new HttpError(502, `Failed to list columns: ${detail}`);
+  }
+}
+
+async function listPostgresColumns(record: PostgresRecord, parts: string[]): Promise<string[]> {
+  // to_regclass resolves the (optionally schema-qualified) name through the
+  // search_path, exactly like a query against the table would.
+  const result = await postgresPoolFor(record).query(
+    `SELECT a.attname AS column
+     FROM pg_attribute a
+     WHERE a.attrelid = to_regclass($1)
+       AND a.attnum > 0 AND NOT a.attisdropped
+     ORDER BY a.attnum`,
+    [parts.join(".")],
+  );
+  return (result.rows as Array<{ column: string }>).map((r) => r.column);
+}
+
+async function listSqlServerColumns(record: SqlServerRecord, parts: string[]): Promise<string[]> {
+  const [schema, table] = parts.length === 2 ? parts : [undefined, parts[0]];
+  const request = sqlServerPoolFor(record).request();
+  request.input("table", sql.NVarChar, table);
+  request.input("schema", sql.NVarChar, schema ?? null);
+  const result = await request.query(
+    `SELECT TABLE_SCHEMA AS schema, COLUMN_NAME AS column
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_NAME = @table AND (@schema IS NULL OR TABLE_SCHEMA = @schema)
+     ORDER BY TABLE_SCHEMA, ORDINAL_POSITION`,
+  );
+  const rows = result.recordset as Array<{ schema: string; column: string }>;
+  if (schema || rows.length === 0) return rows.map((r) => r.column);
+  const firstSchema = rows[0].schema;
+  return rows.filter((r) => r.schema === firstSchema).map((r) => r.column);
+}
+
 // --- Arbitrary SQL execution (executeSql node) --------------------------------
 
 /**

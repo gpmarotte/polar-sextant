@@ -11,6 +11,7 @@ import {
   fetchRows,
   getConnection,
   insertRows,
+  listColumns,
   listTables,
   listConnections,
   testConnection,
@@ -295,6 +296,17 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
       ]);
       await testStoredConnection(created.id);
       expect(await listTables(created.id)).toContain("public.psx_orders");
+      expect(await listColumns(created.id, "public.psx_orders")).toEqual([
+        "order_id",
+        "category",
+        "price",
+      ]);
+      expect(await listColumns(created.id, "psx_orders")).toEqual([
+        "order_id",
+        "category",
+        "price",
+      ]);
+      expect(await listColumns(created.id, "public.missing_table")).toEqual([]);
     } finally {
       if (connectionId) await deleteConnection(connectionId).catch(() => undefined);
       await pool.query("DROP TABLE IF EXISTS psx_orders").catch(() => undefined);

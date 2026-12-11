@@ -475,6 +475,11 @@ export interface DbTablesResponse {
   tables: string[];
 }
 
+/** Response of `GET /api/connections/:id/tables/:table/columns` (definition order). */
+export interface DbColumnsResponse {
+  columns: string[];
+}
+
 const ConnectionNameSchema = z.string().trim().min(1).max(100);
 /** Optional on update: omit or empty to keep the stored password. */
 const ConnectionPasswordSchema = z.string().optional();

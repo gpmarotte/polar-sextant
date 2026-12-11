@@ -1131,7 +1131,7 @@ export function App() {
       </AppShell.Navbar>
 
       <AppShell.Aside p="xs">
-        <ScrollArea h="100%">
+        <ScrollArea h="100%" offsetScrollbars>
           {selectedNode ? (
             <NodeInspector
               key={selectedNode.id}
