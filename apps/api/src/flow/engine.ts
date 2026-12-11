@@ -46,21 +46,29 @@ export interface FlowSources {
     targets: string[],
     rows: Record<string, unknown>[],
   ): Promise<{ inserted: number }>;
+  /** Run an arbitrary SQL command on a vault connection. */
+  executeSql(connectionId: string, sql: string): Promise<{ rowsAffected?: number }>;
   fileExists(fileId: string): boolean;
   connectionExists(connectionId: string): boolean;
 }
 
-/** A built `insert` node's deferred write (executed only on a full run). */
-interface PendingInsert {
-  nodeId: string;
-  connectionId: string;
-  table: string;
-  columns?: Array<{ source: string; target: string }>;
-  /** `${nodeId}#${portId}` key of the input frame in the built frames map. */
-  frameKey: string;
-  /** Resolved after the build loop (post inactive-signal suppression). */
-  frame?: LazyFrame;
-}
+/**
+ * A built sink node's deferred side effect (executed only on a full run,
+ * in topological order across both kinds).
+ */
+type PendingSideEffect =
+  | {
+      kind: "insert";
+      nodeId: string;
+      connectionId: string;
+      table: string;
+      columns?: Array<{ source: string; target: string }>;
+      /** `${nodeId}#${portId}` key of the input frame in the built frames map. */
+      frameKey: string;
+      /** Resolved after the build loop (post inactive-signal suppression). */
+      frame?: LazyFrame;
+    }
+  | { kind: "executeSql"; nodeId: string; connectionId: string; sql: string };
 
 export interface ExecuteOptions {
   previewLimit?: number;
@@ -180,8 +188,8 @@ interface BuiltFrames {
   nodeSchemas: Record<string, ColumnSchema[]>;
   /** Boolean dependency signal emitted by each built node, keyed by node id. */
   signals: Record<string, boolean>;
-  /** Deferred insert writes, in topological order (never executed during build). */
-  pendingInserts: PendingInsert[];
+  /** Deferred sink side effects, in topological order (never run during build). */
+  pendingSideEffects: PendingSideEffect[];
 }
 
 /** Fold a logic node's incoming dependency signals. */
@@ -223,9 +231,10 @@ function predicateOf(conditions: FilterCondition[]): Expr {
  * (schemas intact). Per-node previews always see the frame the node
  * would produce, inactive or not.
  *
- * `insert` nodes produce no frame: builds only validate their input and
- * queue a pending write, which `executeValidatedFlow` runs after a
- * successful preview collect — full runs only, never previews/exports.
+ * Sink nodes (`insert`, `executeSql`) produce no frame: builds only
+ * validate (insert) / queue a pending side effect, which
+ * `executeValidatedFlow` runs in topological order after a successful
+ * preview collect — full runs only, never previews/exports.
  */
 async function buildFrames(
   validated: ValidatedFlow,
@@ -273,7 +282,7 @@ async function buildFrames(
   const frames = new Map<string, LazyFrame>();
   const nodeSchemas: Record<string, ColumnSchema[]> = {};
   const signals: Record<string, boolean> = {};
-  const pendingInserts: PendingInsert[] = [];
+  const pendingSideEffects: PendingSideEffect[] = [];
   const voidSignalIn = (nodeId: string): boolean[] =>
     incoming
       .get(nodeId)!
@@ -382,12 +391,25 @@ async function buildFrames(
           // suppression of the upstream frame is honored.
           const inputSchemaDf = await mainInput().limit(0).collect();
           nodeSchemas[node.id] = frameSchema(inputSchemaDf);
-          pendingInserts.push({
+          pendingSideEffects.push({
+            kind: "insert",
             nodeId: node.id,
             connectionId: node.data.connectionId,
             table: node.data.table,
             columns: node.data.columns,
             frameKey: `${mainEdge!.source}#${mainEdge!.sourceHandle ?? "out"}`,
+          });
+          break;
+        }
+        case "executeSql": {
+          // Void-only command node: no frame to validate — just queue the
+          // command for the full-run execution phase (never during build,
+          // so previews/exports cannot run it).
+          pendingSideEffects.push({
+            kind: "executeSql",
+            nodeId: node.id,
+            connectionId: node.data.connectionId,
+            sql: node.data.sql,
           });
           break;
         }
@@ -424,11 +446,11 @@ async function buildFrames(
     }
   }
 
-  for (const pending of pendingInserts) {
-    pending.frame = frames.get(pending.frameKey);
+  for (const pending of pendingSideEffects) {
+    if (pending.kind === "insert") pending.frame = frames.get(pending.frameKey);
   }
 
-  return { frames, nodeSchemas, signals, pendingInserts };
+  return { frames, nodeSchemas, signals, pendingSideEffects };
 }
 
 /** The frame to preview/collect for a node: its `out` (or `matching`) port, resolving output pass-through. */
@@ -453,6 +475,10 @@ function frameForPreview(
     )!;
     return frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!;
   }
+  if (node.type === "executeSql") {
+    // No data frame exists to preview (and previewing must not run it).
+    return pl.DataFrame({}).lazy();
+  }
   return frames.get(`${nodeId}#out`) ?? frames.get(`${nodeId}#matching`)!;
 }
 
@@ -469,7 +495,7 @@ export async function executeValidatedFlow(
     throw new FlowError(400, `Unknown node "${previewedNodeId}".`, previewedNodeId);
   }
 
-  const { frames, nodeSchemas, signals, pendingInserts } = await buildFrames(
+  const { frames, nodeSchemas, signals, pendingSideEffects } = await buildFrames(
     validated,
     sources,
     previewedNodeId,
@@ -488,14 +514,35 @@ export async function executeValidatedFlow(
     );
   }
 
-  // Deferred insert writes: execute only on a full run (target = output),
-  // after the preview collect has validated the data path, and only for
-  // inserts whose dependency signal is active. Per-node previews and the
+  // Deferred sink side effects (insert writes + executeSql commands):
+  // execute only on a full run (target = output), after the preview collect
+  // has validated the data path, in topological order, and only for nodes
+  // whose dependency signal is active. Per-node previews and the
   // download-export path (collectFlowFrame) never reach this code.
   const inserts: NonNullable<RunResponse["inserts"]> = {};
+  const executes: NonNullable<RunResponse["executes"]> = {};
   if (previewedNodeId === validated.outputId) {
-    for (const pending of pendingInserts) {
-      if (signals[pending.nodeId] !== true || !pending.frame) continue;
+    for (const pending of pendingSideEffects) {
+      if (signals[pending.nodeId] !== true) continue;
+      if (pending.kind === "executeSql") {
+        try {
+          const { rowsAffected } = await sources.executeSql(
+            pending.connectionId,
+            pending.sql,
+          );
+          executes[pending.nodeId] =
+            rowsAffected === undefined ? {} : { rowsAffected };
+        } catch (err) {
+          if (err instanceof FlowError) throw err;
+          throw new FlowError(
+            422,
+            `Execute SQL node "${pending.nodeId}" failed: ${detail(err)}`,
+            pending.nodeId,
+          );
+        }
+        continue;
+      }
+      if (!pending.frame) continue;
       try {
         const df = await pending.frame.collect();
         if (df.height === 0) continue;
@@ -555,6 +602,7 @@ export async function executeValidatedFlow(
     nodeSchemas,
     signals,
     ...(Object.keys(inserts).length > 0 ? { inserts } : {}),
+    ...(Object.keys(executes).length > 0 ? { executes } : {}),
     truncated: totalRows !== undefined ? totalRows > limit : collected.height >= limit,
     ...(totalRows !== undefined ? { totalRows } : {}),
     timingMs: Math.round(performance.now() - started),

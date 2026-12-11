@@ -155,6 +155,13 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
         node.id,
       );
     }
+    if (node.type === "executeSql" && !sources.connectionExists(node.data.connectionId)) {
+      throw new FlowError(
+        400,
+        `Execute SQL node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
+        node.id,
+      );
+    }
 
     for (const port of PORTS[node.type].inputs) {
       const count = incomingPortCounts.get(`${node.id}#${port.id}`) ?? 0;

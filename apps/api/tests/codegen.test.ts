@@ -243,3 +243,52 @@ describe("insert codegen", () => {
     expect(py).toContain('os.environ["POLAR_SEXTANT_DATABASE_URL"]');
   });
 });
+
+describe("executeSql codegen", () => {
+  const execSources = new Map([
+    ["orders-id", { fileName: "orders.csv", format: "csv" as const }],
+    ["pg1", { fileName: "PG", connectionName: "PG", connectionKind: "postgres" as const }],
+    ["ms1", { fileName: "MS", connectionName: "MS", connectionKind: "sqlserver" as const }],
+  ]);
+  const execFlow = (connectionId: string): Flow => ({
+    version: 1,
+    nodes: [
+      { id: "s", type: "source", data: { fileId: "orders-id" } },
+      {
+        id: "exec",
+        type: "executeSql",
+        data: { connectionId, sql: "UPDATE orders SET category = 'x' WHERE order_id = 1" },
+      },
+      { id: "out", type: "output", data: {} },
+    ],
+    edges: [
+      { source: "s", target: "out" },
+      { source: "exec", target: "out", sourceHandle: "voidOut", targetHandle: "voidIn" },
+    ],
+  });
+
+  it("emits a gated Postgres command in TypeScript (no frame var)", () => {
+    const ts = generateTypeScriptCode(execFlow("pg1"), execSources);
+    expect(ts).not.toContain("const exec =");
+    expect(ts).toContain("const exec_active = true;");
+    expect(ts).toContain(
+      `await pgClient.query("UPDATE orders SET category = 'x' WHERE order_id = 1");`,
+    );
+  });
+
+  it("emits a gated SQL Server command in TypeScript", () => {
+    const ts = generateTypeScriptCode(execFlow("ms1"), execSources);
+    expect(ts).toContain(
+      `await mssqlPool.request().query("UPDATE orders SET category = 'x' WHERE order_id = 1");`,
+    );
+  });
+
+  it("emits a gated sqlalchemy command in Python", () => {
+    const py = generatePythonCode(execFlow("pg1"), execSources);
+    expect(py).toContain("if exec_active:");
+    expect(py).toContain("from sqlalchemy import create_engine, text");
+    expect(py).toContain(
+      `exec_conn.execute(text("UPDATE orders SET category = 'x' WHERE order_id = 1"))`,
+    );
+  });
+});

@@ -126,6 +126,13 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
             inserted {data.lastInserted}
           </Badge>
         )}
+        {data.kind === "executeSql" && data.lastExecuted && (
+          <Badge color="orange" variant="light" size="sm">
+            {typeof data.lastRowsAffected === "number"
+              ? `executed (${data.lastRowsAffected})`
+              : "executed"}
+          </Badge>
+        )}
       </Group>
       <Text size="sm" mt={4} lineClamp={3} style={{ wordBreak: "break-word" }}>
         {(data.kind === "source" || data.kind === "dbQuery") && data.fileLabel

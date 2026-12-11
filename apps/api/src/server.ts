@@ -13,6 +13,7 @@ import {
   connectionExists,
   createConnection,
   deleteConnection,
+  executeSql,
   fetchRows,
   initConnectionsDir,
   insertRows,
@@ -105,6 +106,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     fetchRows: (connectionId, query) => fetchRows(connectionId, query),
     insertRows: (connectionId, table, targets, rows) =>
       insertRows(connectionId, table, targets, rows),
+    executeSql: (connectionId, sql) => executeSql(connectionId, sql),
     fileExists: (fileId) => getStoredFile(fileId) !== undefined,
     connectionExists: (id) => connectionExists(id),
   };

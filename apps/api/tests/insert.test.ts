@@ -42,6 +42,9 @@ const stubSources = (overrides: Partial<FlowSources> = {}): FlowSources => ({
     insertCalls.push({ connectionId, table, targets, rows });
     return { inserted: rows.length };
   },
+  executeSql: async () => {
+    throw new Error("not used in insert tests");
+  },
   fileExists: () => false,
   connectionExists: (id) => id === "pg1",
   ...overrides,

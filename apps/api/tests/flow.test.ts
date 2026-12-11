@@ -47,6 +47,9 @@ beforeAll(async () => {
     insertRows: async () => {
       throw new Error("Database is not available in this test harness.");
     },
+    executeSql: async () => {
+      throw new Error("Database is not available in this test harness.");
+    },
     fileExists: (fileId) => files.has(fileId),
     connectionExists: () => false,
   };

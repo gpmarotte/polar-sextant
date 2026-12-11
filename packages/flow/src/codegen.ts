@@ -311,7 +311,7 @@ export function generateTypeScriptCode(
       : null;
     body.push(`// ${node.id} (${node.type})`);
     for (const dep of voidDependencies(flow, nodeId)) body.push(`// depends on: ${dep}`);
-    let insertBlock: string[] = [];
+    let sideEffectBlock: string[] = [];
     switch (node.type) {
       case "source": {
         const info = sourceInfo.get(node.data.fileId);
@@ -447,7 +447,7 @@ export function generateTypeScriptCode(
           ? JSON.stringify(node.data.columns.map((c) => [c.source, c.target]))
           : "null";
         const inputVar = input ?? "pl.DataFrame({}).lazy()";
-        insertBlock.push(
+        sideEffectBlock.push(
           `// insert into ${node.data.table} on "${label}" (${sqlserver ? "sqlserver" : "postgres"})`,
           `const ${v}_rows = ${v}_active ? (await ${inputVar}.collect()).toRecords() : [];`,
           `if (${v}_rows.length > 0) {`,
@@ -458,7 +458,7 @@ export function generateTypeScriptCode(
           `  const ${v}_chunkSize = Math.max(1, Math.floor(${sqlserver ? 2000 : 65535} / ${v}_targets.length));`,
         );
         if (sqlserver) {
-          insertBlock.push(
+          sideEffectBlock.push(
             `  const ${v}_tx = new sql.Transaction(mssqlPool);`,
             `  await ${v}_tx.begin();`,
             `  try {`,
@@ -474,7 +474,7 @@ export function generateTypeScriptCode(
             `  } catch (${v}_err) { await ${v}_tx.rollback(); throw ${v}_err; }`,
           );
         } else {
-          insertBlock.push(
+          sideEffectBlock.push(
             `  await pgClient.query("BEGIN");`,
             `  try {`,
             `    for (let ${v}_i = 0; ${v}_i < ${v}_rows.length; ${v}_i += ${v}_chunkSize) {`,
@@ -489,7 +489,25 @@ export function generateTypeScriptCode(
             `  } catch (${v}_err) { await pgClient.query("ROLLBACK"); throw ${v}_err; }`,
           );
         }
-        insertBlock.push(`}`);
+        sideEffectBlock.push(`}`);
+        break;
+      }
+      case "executeSql": {
+        // Void-only command: no frame variable; emit the command after this
+        // node's `<v>_active` line. Running this script executes the SQL.
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        if (sqlserver) needsMssql = true;
+        else needsPg = true;
+        sideEffectBlock.push(
+          `// execute SQL on "${label}" (${sqlserver ? "sqlserver" : "postgres"})`,
+          `if (${v}_active) {`,
+          sqlserver
+            ? `  await mssqlPool.request().query(${JSON.stringify(node.data.sql)});`
+            : `  await pgClient.query(${JSON.stringify(node.data.sql)});`,
+          `}`,
+        );
         break;
       }
       case "output":
@@ -500,7 +518,7 @@ export function generateTypeScriptCode(
       const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
       body.push(`const ${v}_active = ${deps.length ? deps.join(" && ") : "true"};`);
     }
-    body.push(...insertBlock);
+    body.push(...sideEffectBlock);
   }
 
   if (needsPg) {
@@ -596,7 +614,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       : null;
     lines.push(`# ${node.id} (${node.type})`);
     for (const dep of voidDependencies(flow, nodeId)) lines.push(`# depends on: ${dep}`);
-    let insertBlock: string[] = [];
+    let sideEffectBlock: string[] = [];
     switch (node.type) {
       case "source": {
         const info = sourceInfo.get(node.data.fileId);
@@ -707,12 +725,29 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         const dfExpr = node.data.columns
           ? `${inputVar}.select([${node.data.columns.map((c) => `pl.col(${JSON.stringify(c.source)}).alias(${JSON.stringify(c.target)})`).join(", ")}])`
           : inputVar;
-        insertBlock.push(
+        sideEffectBlock.push(
           `# insert into ${node.data.table} on "${label}" (${sqlserver ? "sqlserver" : "postgres"}) — requires: pip install sqlalchemy pandas + the DB driver for your POLAR_SEXTANT_DATABASE_URL`,
           `${v}_df = ${dfExpr}`,
           `if ${v}_active and not ${v}_df.is_empty():`,
           `    ${v}_n = ${v}_df.write_database(table_name=${JSON.stringify(node.data.table)}, connection=os.environ["POLAR_SEXTANT_DATABASE_URL"], if_table_exists="append")`,
           `    print(f"inserted {${v}_n} rows into ${node.data.table}")`,
+        );
+        break;
+      }
+      case "executeSql": {
+        // Void-only command: emit after this node's `<v>_active` line;
+        // running this script executes the SQL.
+        needsOs = true;
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        sideEffectBlock.push(
+          `# execute SQL on "${label}" (${sqlserver ? "sqlserver" : "postgres"}) — requires: pip install sqlalchemy + the DB driver for your POLAR_SEXTANT_DATABASE_URL`,
+          `if ${v}_active:`,
+          `    from sqlalchemy import create_engine, text`,
+          `    with create_engine(os.environ["POLAR_SEXTANT_DATABASE_URL"]).connect() as ${v}_conn:`,
+          `        ${v}_conn.execute(text(${JSON.stringify(node.data.sql)}))`,
+          `        ${v}_conn.commit()`,
         );
         break;
       }
@@ -724,7 +759,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
       lines.push(`${v}_active = ${deps.length ? deps.join(" and ") : "True"}`);
     }
-    lines.push(...insertBlock);
+    lines.push(...sideEffectBlock);
   }
 
   const outputNode = flow.nodes.find((n) => n.type === "output");

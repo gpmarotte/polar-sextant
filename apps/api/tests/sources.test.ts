@@ -7,6 +7,7 @@ import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow"
 import {
   createConnection,
   deleteConnection,
+  executeSql,
   fetchRows,
   getConnection,
   insertRows,
@@ -46,6 +47,7 @@ const stubSources = (overrides: Partial<FlowSources> = {}): FlowSources => ({
     ],
   }),
   insertRows: async (_connectionId, _table, _targets, rows) => ({ inserted: rows.length }),
+  executeSql: async () => ({ rowsAffected: 0 }),
   fileExists: () => false,
   connectionExists: (id) => id === "pg1",
   ...overrides,
@@ -267,6 +269,7 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         },
         fetchRows: (id, query) => fetchRows(id, query),
         insertRows: (id, table, targets, rows) => insertRows(id, table, targets, rows),
+        executeSql: (id, sql) => executeSql(id, sql),
         fileExists: () => false,
         connectionExists: (id) => id === connectionId,
       };

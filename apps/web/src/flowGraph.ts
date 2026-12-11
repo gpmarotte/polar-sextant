@@ -38,6 +38,10 @@ export interface GraphNodeData {
   fileLabel?: string;
   /** Rows written by an `insert` node on the last full run, when known. */
   lastInserted?: number;
+  /** Whether an `executeSql` node ran on the last full run. */
+  lastExecuted?: boolean;
+  /** Driver-reported affected rows for that execution, when known. */
+  lastRowsAffected?: number;
 }
 
 export type GraphNode = Node<GraphNodeData, "flowNode">;
@@ -59,6 +63,7 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   not: { label: "Not", color: "red" },
   limit: { label: "Limit", color: "gray" },
   insert: { label: "Insert", color: "red" },
+  executeSql: { label: "Execute SQL", color: "orange" },
   output: { label: "Output", color: "green" },
 };
 
@@ -144,6 +149,13 @@ export function defaultFlowData(
         connectionId: connection?.id ?? "",
         table: "my_table",
       } satisfies DataOf<"insert">;
+    }
+    case "executeSql": {
+      const connection = connections[0];
+      return {
+        connectionId: connection?.id ?? "",
+        sql: "-- SQL command to run on full flow run",
+      } satisfies DataOf<"executeSql">;
     }
     case "output":
       return {} satisfies DataOf<"output">;
@@ -268,6 +280,14 @@ export function summarizeFlowData(
           ? ` (${insertData.columns.map((c) => (c.source === c.target ? c.source : `${c.source} → ${c.target}`)).join(", ")})`
           : "";
       return `${kind} · ${name} · ${insertData.table ?? ""}${mapping}`;
+    }
+    case "executeSql": {
+      const execData = data as DataOf<"executeSql">;
+      const conn = connectionsById?.get(execData.connectionId);
+      const name = conn?.name ?? (execData.connectionId ? execData.connectionId.slice(0, 8) + "…" : "(no connection)");
+      const kind = conn ? connectionKindLabel(conn.kind) : "DB";
+      const sql = (execData.sql ?? "").replace(/\s+/g, " ").trim();
+      return `${kind} · ${name} · ${sql.length > 80 ? sql.slice(0, 80) + "…" : sql}`;
     }
     case "output":
       return "Output";

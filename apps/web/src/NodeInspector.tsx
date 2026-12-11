@@ -1051,6 +1051,69 @@ function DbInsertForm({
   );
 }
 
+function DbExecuteForm({
+  initial,
+  connections,
+  lastExecuted,
+  lastRowsAffected,
+  onApply,
+}: {
+  initial: DataOf<"executeSql">;
+  connections: DbConnectionInfo[];
+  lastExecuted?: boolean;
+  lastRowsAffected?: number;
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
+  const [sql, setSql] = useState(initial.sql);
+  if (connections.length === 0) {
+    return (
+      <Text size="sm">
+        Add a database connection in the Sources vault (left panel) first.
+      </Text>
+    );
+  }
+  const known = connections.some((c) => `db:${c.id}` === entryKey);
+  return (
+    <Stack gap="sm">
+      <Alert color="yellow" variant="light">
+        Runs this SQL command <b>only on a full flow run</b> (never on
+        preview or download). Dependency links only — no data in or out.
+        {lastExecuted && (
+          <>
+            {" "}
+            Last full run executed it
+            {typeof lastRowsAffected === "number"
+              ? ` (${lastRowsAffected} row(s) affected)`
+              : ""}
+            .
+          </>
+        )}
+      </Alert>
+      <Select
+        label="Connection"
+        placeholder="Pick a connection"
+        data={connections.map((c) => ({
+          value: `db:${c.id}`,
+          label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
+        }))}
+        value={known ? entryKey : null}
+        onChange={(v) => setEntryKey(v ?? "")}
+      />
+      <Textarea
+        label="SQL command"
+        autosize
+        minRows={4}
+        value={sql}
+        onChange={(e) => setSql(e.currentTarget.value)}
+      />
+      <ApplyButton
+        onClick={() => onApply({ connectionId: entryKey.slice(3), sql: sql.trim() })}
+      />
+    </Stack>
+  );
+}
+
 export function NodeInspector({
   node,
   uploads,
@@ -1090,6 +1153,15 @@ export function NodeInspector({
           connections={connections}
           columnNames={columnNames}
           lastInserted={node.data.lastInserted}
+          onApply={apply}
+        />
+      )}
+      {kind === "executeSql" && (
+        <DbExecuteForm
+          initial={flowData as DataOf<"executeSql">}
+          connections={connections}
+          lastExecuted={node.data.lastExecuted}
+          lastRowsAffected={node.data.lastRowsAffected}
           onApply={apply}
         />
       )}

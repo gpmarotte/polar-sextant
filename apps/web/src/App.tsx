@@ -54,6 +54,7 @@ import {
   IconLogicNot,
   IconLogicOr,
   IconLogicXor,
+  IconSql,
   IconSum,
 } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
@@ -93,7 +94,7 @@ import {
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
-  { id: "io", label: "Input & output", kinds: ["source", "dbQuery", "insert", "output"] },
+  { id: "io", label: "Input & output", kinds: ["source", "dbQuery", "insert", "executeSql", "output"] },
   {
     id: "transform",
     label: "Transform",
@@ -121,6 +122,7 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   source: IconFileUpload,
   dbQuery: IconDatabase,
   insert: IconDatabaseImport,
+  executeSql: IconSql,
   filter: IconFilter,
   select: IconColumns3,
   withColumn: IconColumnInsertRight,
@@ -470,7 +472,7 @@ export function App() {
       event.dataTransfer.getData("text/plain")) as FlowNodeKind;
     if (!PALETTE_KINDS.includes(kind)) return;
     if (kind === "source" && uploads.length === 0) return;
-    if ((kind === "dbQuery" || kind === "insert") && connections.length === 0) return;
+    if ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0) return;
     if (kind === "output" && nodes.some((n) => n.data.kind === "output")) return;
     const position = rfRef.current?.screenToFlowPosition({
       x: event.clientX,
@@ -515,6 +517,8 @@ export function App() {
             flowData,
             hasError: false,
             lastInserted: undefined,
+            lastExecuted: undefined,
+            lastRowsAffected: undefined,
             ...(fileLabel ? { fileLabel } : {}),
           },
         };
@@ -735,7 +739,10 @@ export function App() {
       })
       .filter((s): s is { fileId: string; fileName: string } => s !== null);
     const connectionRefs = nodes
-      .filter((n) => n.data.kind === "dbQuery" || n.data.kind === "insert")
+      .filter(
+        (n) =>
+          n.data.kind === "dbQuery" || n.data.kind === "insert" || n.data.kind === "executeSql",
+      )
       .map((n) => {
         const connectionId = (n.data.flowData as { connectionId?: string }).connectionId;
         const name = connectionId ? connectionsById.get(connectionId)?.name : undefined;
@@ -820,21 +827,23 @@ export function App() {
       flow = {
         ...flow,
         nodes: flow.nodes.map((n) => {
-          if (n.type !== "dbQuery" && n.type !== "insert") return n;
+          if (n.type !== "dbQuery" && n.type !== "insert" && n.type !== "executeSql") return n;
           const currentConnectionId = n.data.connectionId;
           const meta = connectionsMeta!.find((m) => m.connectionId === currentConnectionId);
           const mapped = meta ? byConnectionName.get(meta.name) : undefined;
           if (!mapped || mapped === currentConnectionId) return n;
           return n.type === "dbQuery"
             ? { ...n, data: { connectionId: mapped, query: n.data.query } }
-            : {
-                ...n,
-                data: {
-                  connectionId: mapped,
-                  table: n.data.table,
-                  ...(n.data.columns ? { columns: n.data.columns } : {}),
-                },
-              };
+            : n.type === "insert"
+              ? {
+                  ...n,
+                  data: {
+                    connectionId: mapped,
+                    table: n.data.table,
+                    ...(n.data.columns ? { columns: n.data.columns } : {}),
+                  },
+                }
+              : { ...n, data: { connectionId: mapped, sql: n.data.sql } };
         }),
       };
     }
@@ -901,6 +910,9 @@ export function App() {
               signalOut: signals[n.id],
               signalIn: sources.length ? sources.every((s) => signals[s] === true) : undefined,
               lastInserted: result.inserts?.[n.id]?.rows,
+              lastExecuted:
+                result.executes && n.id in result.executes ? true : undefined,
+              lastRowsAffected: result.executes?.[n.id]?.rowsAffected,
             },
           };
         }),
@@ -938,6 +950,8 @@ export function App() {
             signalIn: undefined,
             signalOut: undefined,
             lastInserted: undefined,
+            lastExecuted: undefined,
+            lastRowsAffected: undefined,
           },
         })),
       );
@@ -1090,7 +1104,7 @@ export function App() {
                       {category.kinds.map((kind) => {
                         const disabled =
                           (kind === "source" && uploads.length === 0) ||
-                          ((kind === "dbQuery" || kind === "insert") && connections.length === 0) ||
+                          ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0) ||
                           (kind === "output" && hasOutput);
                         const Icon = KIND_ICONS[kind];
                         return (

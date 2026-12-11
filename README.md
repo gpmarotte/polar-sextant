@@ -88,6 +88,13 @@ minimum app width.
   run response (`inserts`) and show on the node card/inspector.
   Generated TS mirrors the transactional insert; generated Python uses
   `write_database(..., if_table_exists="append")`.
+- `executeSql` node: runs an arbitrary SQL command
+  (`{connectionId, sql}`) against a vault connection. Void ports only —
+  no data in or out; wire `voidOut` into whatever it must precede
+  (e.g. an `insert`), and its own void inputs gate it. Same execution
+  rules as `insert` (full runs only, never preview/export, topo-ordered
+  with inserts, counts in `executes`); generated scripts emit the raw
+  command (`pg`/`mssql` query in TS, sqlalchemy `text()` in Python).
 - Flow import/export: header buttons download/upload a
   `polar-sextant-flow` JSON file (IR + name + positions + source file
   names, so imports on another session remap source fileIds by name).

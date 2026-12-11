@@ -690,3 +690,51 @@ async function listSqlServerTables(record: SqlServerRecord): Promise<string[]> {
     );
   return toTableRefs(result.recordset as Array<{ schema: string; table: string }>);
 }
+
+// --- Arbitrary SQL execution (executeSql node) --------------------------------
+
+/**
+ * Run an arbitrary SQL command through the connection's driver (the
+ * `executeSql` node). Unlike `fetchRows`, any statement(s) the driver
+ * accepts are passed through unchanged; returns the driver-reported
+ * affected-row count when available.
+ */
+export async function executeSql(
+  connectionId: string,
+  sql: string,
+): Promise<{ rowsAffected?: number }> {
+  const record = registry.get(connectionId);
+  if (!record) throw new Error(`Unknown connection "${connectionId}".`);
+  return record.kind === "sqlserver"
+    ? executeSqlServerSql(record, sql)
+    : executePostgresSql(record, sql);
+}
+
+async function executePostgresSql(
+  record: PostgresRecord,
+  sql: string,
+): Promise<{ rowsAffected?: number }> {
+  const client = await postgresPoolFor(record).connect();
+  try {
+    const result = await client.query({ text: sql });
+    const results = Array.isArray(result) ? result : [result];
+    let total: number | undefined;
+    for (const r of results) {
+      if (typeof r.rowCount === "number") total = (total ?? 0) + r.rowCount;
+    }
+    return total === undefined ? {} : { rowsAffected: total };
+  } finally {
+    client.release();
+  }
+}
+
+async function executeSqlServerSql(
+  record: SqlServerRecord,
+  sql: string,
+): Promise<{ rowsAffected?: number }> {
+  const result = await sqlServerPoolFor(record).request().query(sql);
+  const affected = result.rowsAffected ?? [];
+  return affected.length > 0
+    ? { rowsAffected: affected.reduce((acc, n) => acc + n, 0) }
+    : {};
+}

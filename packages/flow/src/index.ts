@@ -6,7 +6,8 @@
  *
  * MVP node catalog: source (file) / dbQuery (database query) / filter /
  * select / withColumn / sort / groupBy / join / union / split / and / or /
- * xor / not / limit / insert (terminal DB sink) / output.
+ * xor / not / limit / insert (terminal DB sink) / executeSql (void-only
+ * SQL command) / output.
  * The logic kinds are pure control nodes over boolean `void` dependency
  * signals. `withColumn` expressions
  * are a small closed set (column, literal, binary arithmetic, cast) — no
@@ -64,6 +65,7 @@ export const FLOW_NODE_KINDS = [
   "not",
   "limit",
   "insert",
+  "executeSql",
   "output",
 ] as const;
 
@@ -118,6 +120,9 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   // No table output; downstream nodes can only depend on it via `voidOut`
   // (e.g. wiring `voidOut` into the output node's `voidIn`).
   insert: { inputs: [voidIn, tableIn("main")], outputs: [voidOut] },
+  // Void-only command node: runs arbitrary SQL on a full run; carries no
+  // data frame — downstream nodes can only depend on it via `voidOut`.
+  executeSql: { inputs: [voidIn], outputs: [voidOut] },
   output: { inputs: [voidIn, tableIn("main")], outputs: [] },
 };
 
@@ -269,6 +274,18 @@ export const InsertDataSchema = z.object({
 });
 export type InsertData = z.infer<typeof InsertDataSchema>;
 
+/**
+ * An `executeSql` node runs an arbitrary SQL command (any statement(s) the
+ * driver accepts) against the referenced connection. Void ports only: it
+ * sits in dependency chains (e.g. before an `insert` that writes to a
+ * table it creates) and executes on full runs only, like `insert`.
+ */
+export const ExecuteSqlDataSchema = z.object({
+  connectionId: id,
+  sql: z.string().trim().min(1),
+});
+export type ExecuteSqlData = z.infer<typeof ExecuteSqlDataSchema>;
+
 export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({ ...nodeBase, type: z.literal("source"), data: SourceDataSchema }),
   z.object({ ...nodeBase, type: z.literal("dbQuery"), data: DbQueryDataSchema }),
@@ -341,6 +358,7 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
     data: z.object({ n: z.number().int().positive().max(10_000_000) }),
   }),
   z.object({ ...nodeBase, type: z.literal("insert"), data: InsertDataSchema }),
+  z.object({ ...nodeBase, type: z.literal("executeSql"), data: ExecuteSqlDataSchema }),
   z.object({ ...nodeBase, type: z.literal("output"), data: z.object({}).default({}) }),
 ]);
 export type FlowNode = z.infer<typeof FlowNodeSchema>;
@@ -360,6 +378,7 @@ export type XorNode = Extract<FlowNode, { type: "xor" }>;
 export type NotNode = Extract<FlowNode, { type: "not" }>;
 export type LimitNode = Extract<FlowNode, { type: "limit" }>;
 export type InsertNode = Extract<FlowNode, { type: "insert" }>;
+export type ExecuteSqlNode = Extract<FlowNode, { type: "executeSql" }>;
 export type OutputNode = Extract<FlowNode, { type: "output" }>;
 
 export const FlowEdgeSchema = z.object({
@@ -394,7 +413,7 @@ export const FlowFileSchema = z.object({
   sources: z
     .array(z.object({ fileId: z.string(), fileName: z.string() }))
     .optional(),
-  /** Database connections referenced by dbQuery/insert nodes, for id remapping by name on import. */
+  /** Database connections referenced by dbQuery/insert/executeSql nodes, for id remapping by name on import. */
   connections: z
     .array(z.object({ connectionId: z.string(), name: z.string() }))
     .optional(),
@@ -546,6 +565,12 @@ export interface RunResponse {
    * and exports never write. Absent when no insert executed.
    */
   inserts?: Record<string, { table: string; rows: number }>;
+  /**
+   * SQL commands actually executed by `executeSql` nodes during this run,
+   * keyed by node id (`rowsAffected` when the driver reports it). Same
+   * full-run-only gating as `inserts`.
+   */
+  executes?: Record<string, { rowsAffected?: number }>;
   /** True when the full frame has more rows than the preview. */
   truncated: boolean;
   totalRows?: number;
