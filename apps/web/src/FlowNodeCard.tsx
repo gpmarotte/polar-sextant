@@ -23,10 +23,10 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
   return (
     <div
       style={{
-        width: 220,
+        width: 190,
         border: `2px solid ${borderColor}`,
         borderRadius: 8,
-        padding: "8px 10px",
+        padding: "6px 8px",
         background: "var(--mantine-color-body)",
         boxShadow: selected ? "0 4px 16px rgb(0 0 0 / 18%)" : "0 2px 8px rgb(0 0 0 / 10%)",
       }}
@@ -53,13 +53,13 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
           </Badge>
         )}
       </Group>
-      <Text size="xs" mt={6} lineClamp={3} style={{ wordBreak: "break-word" }}>
+      <Text size="sm" mt={4} lineClamp={3} style={{ wordBreak: "break-word" }}>
         {data.kind === "source" && data.fileLabel
           ? data.fileLabel
           : summarizeFlowData(data.kind, data.flowData, EMPTY_UPLOADS)}
       </Text>
       {data.schema && data.schema.length > 0 && (
-        <Group gap={4} mt={6}>
+        <Group gap={4} mt={4}>
           {data.schema.slice(0, 4).map((c) => (
             <Badge key={c.name} size="xs" variant="light" color="gray" title={`${c.name}: ${c.dtype}`}>
               {c.name}

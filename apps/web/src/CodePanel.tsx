@@ -75,8 +75,8 @@ export function CodePanel({ flow, uploads }: { flow: Flow; uploads: FileInfo[] }
           p="md"
           style={{
             fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-            fontSize: 13,
-            lineHeight: 1.55,
+            fontSize: 12,
+            lineHeight: 1.5,
             background: "var(--mantine-color-gray-light)",
             borderRadius: 8,
             whiteSpace: "pre",

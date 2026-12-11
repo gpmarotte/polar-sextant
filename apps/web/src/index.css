@@ -1,0 +1,32 @@
+/* Desktop-only app: keep the layout at a sane minimum width instead of
+   collapsing sidebars/panels if the window gets narrow. */
+body {
+  min-width: 1024px;
+}
+
+/* Slim scrollbars to match the compact density. */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--mantine-color-gray-5);
+  border-radius: 4px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* React Flow canvas in dark mode (the installed build has no colorMode prop). */
+[data-mantine-color-scheme="dark"] .react-flow {
+  --xy-background-color: transparent;
+  --xy-controls-button-background-color: var(--mantine-color-dark-6);
+  --xy-controls-button-background-color-hover: var(--mantine-color-dark-5);
+  --xy-controls-button-color: var(--mantine-color-gray-2);
+  --xy-controls-button-border-color: var(--mantine-color-dark-4);
+  --xy-edge-stroke: var(--mantine-color-gray-5);
+  --xy-connectionline-stroke: var(--mantine-color-gray-3);
+  --xy-handle-background-color: var(--mantine-color-gray-3);
+}

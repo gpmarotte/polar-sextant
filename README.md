@@ -4,7 +4,12 @@ A web UI for building and running Polars data flows: a Mantine-based
 visual flow editor (graph + code export) backed by a Node server running
 [`nodejs-polars`](https://github.com/pola-rs/nodejs-polars).
 
-## Status: Phase 6+ — withColumn expressions + flow import/export
+## Status: Phase 6+ — withColumn expressions + flow import/export + compact desktop UI
+
+The UI is desktop-only and compact: a Mantine v10 theme with shrunk
+font/spacing tokens and small default component sizes, slim 44px header,
+narrower side panels, denser node cards and preview grid, and a 1024px
+minimum app width.
 
 - npm-workspaces monorepo: `apps/web`, `apps/api`, `packages/flow`
   (pnpm isn't available in the dev environment; npm workspaces keeps the

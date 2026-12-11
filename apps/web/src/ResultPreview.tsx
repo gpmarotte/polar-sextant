@@ -42,7 +42,7 @@ export function ResultPreview({
 
   return (
     <div>
-      <DataGrid store={store} highlightOnHover minHeight={120}>
+      <DataGrid store={store} highlightOnHover minHeight={96}>
         <DataGrid.Toolbar>
           <DataGrid.GlobalFilter placeholder="Filter preview…" />
           <div style={{ flex: 1 }} />

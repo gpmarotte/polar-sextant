@@ -47,6 +47,7 @@ import {
 } from "./api";
 import type { RunError } from "./api";
 import { CodePanel } from "./CodePanel";
+import { SettingsModal } from "./SettingsModal";
 import { FlowNodeCard } from "./FlowNodeCard";
 import { NodeInspector } from "./NodeInspector";
 import { ResultPreview } from "./ResultPreview";
@@ -114,6 +115,7 @@ export function App() {
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [savedFlows, setSavedFlows] = useState<
     Array<{ id: string; name: string; updatedAt: string }>
   >([]);
@@ -127,12 +129,37 @@ export function App() {
   const edgesRef = useRef(edges);
   edgesRef.current = edges;
   const rfRef = useRef<ReactFlowInstance<GraphNode, Edge> | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement>(null);
 
-  /** Bring a newly added node into view (fitView only runs on mount otherwise). */
+  /**
+   * Bring a newly added node into view by panning at the current zoom
+   * (fitView on a single node would zoom in far too much).
+   */
   const focusNode = useCallback((nodeId: string) => {
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
-        rfRef.current?.fitView({ nodes: [{ id: nodeId }], padding: 0.6, duration: 300 });
+        const instance = rfRef.current;
+        const node = instance?.getNode(nodeId);
+        const rect = canvasWrapRef.current?.getBoundingClientRect();
+        if (!instance || !node || !rect) return;
+        const center = { x: node.position.x + 95, y: node.position.y + 45 };
+        const screen = instance.flowToScreenPosition(center);
+        const margin = 40;
+        const visible =
+          screen.x > rect.left + margin &&
+          screen.x < rect.right - margin &&
+          screen.y > rect.top + margin &&
+          screen.y < rect.bottom - margin;
+        if (visible) return;
+        const viewport = instance.getViewport();
+        instance.setViewport(
+          {
+            x: viewport.x + (rect.left + rect.width / 2 - screen.x),
+            y: viewport.y + (rect.top + rect.height / 2 - screen.y),
+            zoom: viewport.zoom,
+          },
+          { duration: 300 },
+        );
       }),
     );
   }, []);
@@ -602,21 +629,21 @@ export function App() {
 
   return (
     <AppShell
-      header={{ height: 56 }}
-      navbar={{ width: 264, breakpoint: "sm" }}
-      aside={{ width: 330, breakpoint: "sm" }}
+      header={{ height: 44 }}
+      navbar={{ width: 232, breakpoint: "sm" }}
+      aside={{ width: 300, breakpoint: "sm" }}
       padding={0}
     >
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
           <Group gap="sm">
-            <Title order={3}>Polar Sextant</Title>
+            <Title order={4}>Polar Sextant</Title>
             <TextInput
               aria-label="Flow name"
               value={flowName}
               onChange={(e) => setFlowName(e.currentTarget.value)}
-              w={190}
-              size="sm"
+              w={170}
+              size="xs"
             />
             {savedId && (
               <Badge color={isDirty ? "yellow" : "green"} variant="light">
@@ -665,6 +692,9 @@ export function App() {
             >
               Export code
             </Button>
+            <Button variant="default" onClick={() => setSettingsOpen(true)}>
+              Settings
+            </Button>
             <Button onClick={() => void execute()} loading={running} disabled={!hasOutput}>
               Run flow
             </Button>
@@ -672,9 +702,9 @@ export function App() {
         </Group>
       </AppShell.Header>
 
-      <AppShell.Navbar p="sm">
+      <AppShell.Navbar p="xs">
         <ScrollArea h="100%">
-          <Stack gap="sm">
+          <Stack gap="xs">
             {apiOnline === false && (
               <Alert color="yellow" variant="light" title="API server offline" p="xs">
                 <Text size="xs">
@@ -691,7 +721,7 @@ export function App() {
               maxSize={MAX_FILE_BYTES}
               multiple={false}
               loading={uploading}
-              p="sm"
+              p="xs"
             >
               <Stack align="center" gap={2}>
                 <Text size="sm" fw={600} ta="center">
@@ -751,7 +781,7 @@ export function App() {
         </ScrollArea>
       </AppShell.Navbar>
 
-      <AppShell.Aside p="sm">
+      <AppShell.Aside p="xs">
         <ScrollArea h="100%">
           {selectedNode ? (
             <NodeInspector
@@ -780,8 +810,8 @@ export function App() {
         </ScrollArea>
       </AppShell.Aside>
 
-      <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 56px)" }}>
-        <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+      <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 44px)" }}>
+        <div ref={canvasWrapRef} style={{ flex: 1, minHeight: 0, position: "relative" }}>
           <ReactFlow
             nodes={nodes}
             edges={edges}
@@ -796,7 +826,9 @@ export function App() {
             onInit={(instance) => {
               rfRef.current = instance;
             }}
-            fitView
+            defaultViewport={{ x: 16, y: 16, zoom: 0.85 }}
+            minZoom={0.25}
+            maxZoom={2}
             proOptions={{ hideAttribution: true }}
           >
             <Background />
@@ -821,7 +853,7 @@ export function App() {
         </div>
 
         {showResults && (
-          <div style={{ height: 320, borderTop: "1px solid var(--mantine-color-gray-3)" }}>
+          <div style={{ height: 260, borderTop: "1px solid var(--mantine-color-gray-3)" }}>
             <Tabs
               value={resultsTab}
               onChange={(v) => setResultsTab(v ?? "preview")}
@@ -929,6 +961,8 @@ export function App() {
           </div>
         )}
       </AppShell.Main>
+
+      <SettingsModal opened={settingsOpen} onClose={() => setSettingsOpen(false)} />
 
       <Modal
         opened={libraryOpen}
