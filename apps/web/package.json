@@ -15,6 +15,7 @@
     "@mantine/dropzone": "^10.0.0-alpha.0",
     "@mantine/hooks": "10.0.0-alpha.0",
     "@polar-sextant/flow": "*",
+    "@tabler/icons-react": "^3.57.0",
     "@tanstack/match-sorter-utils": "^9.0.0",
     "@tanstack/react-table": "^9.0.0",
     "@tanstack/react-virtual": "^3.13.0",

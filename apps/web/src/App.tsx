@@ -33,6 +33,18 @@ import type {
   FlowNodeKind,
   RunResponse,
 } from "@polar-sextant/flow";
+import {
+  IconArrowsSort,
+  IconColumnInsertRight,
+  IconColumns3,
+  IconFileUpload,
+  IconFilter,
+  IconFlag,
+  IconGitMerge,
+  IconListNumbers,
+  IconSum,
+} from "@tabler/icons-react";
+import type { TablerIcon } from "@tabler/icons-react";
 import { FlowFileSchema, FlowSchema } from "@polar-sextant/flow";
 import {
   checkApiHealth,
@@ -77,6 +89,19 @@ const PALETTE_KINDS: FlowNodeKind[] = [
 ];
 
 const nodeTypes = { flowNode: FlowNodeCard };
+
+/** Representative Tabler icon per node kind, shown in the left palette. */
+const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
+  source: IconFileUpload,
+  filter: IconFilter,
+  select: IconColumns3,
+  withColumn: IconColumnInsertRight,
+  sort: IconArrowsSort,
+  groupBy: IconSum,
+  join: IconGitMerge,
+  limit: IconListNumbers,
+  output: IconFlag,
+};
 
 function seedOutputNode(): GraphNode {
   return {
@@ -231,17 +256,24 @@ export function App() {
     [schemaOfNode],
   );
 
-  function addNode(kind: FlowNodeKind, fileLabel?: string) {
+  function addNode(
+    kind: FlowNodeKind,
+    opts?: { position?: { x: number; y: number }; fileLabel?: string },
+  ) {
     const existing = new Set(nodes.map((n) => n.id));
     const id = makeNodeId(kind, existing);
     const count = nodes.length;
     const label =
-      fileLabel ?? (kind === "source" ? uploads[0]?.fileName : undefined);
+      opts?.fileLabel ?? (kind === "source" ? uploads[0]?.fileName : undefined);
     const node: GraphNode = {
       id,
       type: "flowNode",
-      // Spaced grid so 220px-wide cards never spawn on top of each other.
-      position: { x: 60 + (count % 4) * 270, y: 60 + Math.floor(count / 4) * 170 },
+      // Spaced grid so cards never spawn on top of each other (unless
+      // dropped at an explicit position from the palette).
+      position: opts?.position ?? {
+        x: 60 + (count % 4) * 270,
+        y: 60 + Math.floor(count / 4) * 170,
+      },
       selected: true,
       data: {
         kind,
@@ -251,8 +283,33 @@ export function App() {
     };
     setNodes((prev) => [...prev.map((n) => ({ ...n, selected: false })), node]);
     setSelectedId(id);
-    focusNode(id);
+    if (!opts?.position) focusNode(id);
     return id;
+  }
+
+  function onPaletteDragStart(event: React.DragEvent, kind: FlowNodeKind) {
+    event.dataTransfer.setData("application/polar-sextant-node", kind);
+    event.dataTransfer.setData("text/plain", kind);
+    event.dataTransfer.effectAllowed = "move";
+  }
+
+  function onCanvasDragOver(event: React.DragEvent) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }
+
+  function onCanvasDrop(event: React.DragEvent) {
+    event.preventDefault();
+    const kind = (event.dataTransfer.getData("application/polar-sextant-node") ||
+      event.dataTransfer.getData("text/plain")) as FlowNodeKind;
+    if (!PALETTE_KINDS.includes(kind)) return;
+    if (kind === "source" && uploads.length === 0) return;
+    if (kind === "output" && nodes.some((n) => n.data.kind === "output")) return;
+    const position = rfRef.current?.screenToFlowPosition({
+      x: event.clientX,
+      y: event.clientY,
+    });
+    if (position) addNode(kind, { position });
   }
 
   function deleteNode(nodeId: string) {
@@ -753,13 +810,18 @@ export function App() {
               {PALETTE_KINDS.map((kind) => {
                 const disabled =
                   (kind === "source" && uploads.length === 0) || (kind === "output" && hasOutput);
+                const Icon = KIND_ICONS[kind];
                 return (
                   <Button
                     key={kind}
                     variant="light"
                     color={KIND_META[kind].color}
                     justify="flex-start"
+                    leftSection={<Icon size={16} stroke={1.75} />}
                     disabled={disabled}
+                    draggable={!disabled}
+                    onDragStart={(e) => onPaletteDragStart(e, kind)}
+                    style={{ cursor: disabled ? undefined : "grab" }}
                     onClick={() => addNode(kind)}
                   >
                     {KIND_META[kind].label}
@@ -770,7 +832,8 @@ export function App() {
 
             <Divider />
             <Text size="xs" c="dimmed">
-              Drag from a node's right handle to connect. Join takes a second
+              Click a node type to add it, or drag it onto the canvas. Drag
+              from a node's right handle to connect. Join takes a second
               input on its lower-left (right) handle. Select an edge or node
               and press Delete to remove it.
             </Text>
@@ -811,7 +874,12 @@ export function App() {
       </AppShell.Aside>
 
       <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 44px)" }}>
-        <div ref={canvasWrapRef} style={{ flex: 1, minHeight: 0, position: "relative" }}>
+        <div
+          ref={canvasWrapRef}
+          style={{ flex: 1, minHeight: 0, position: "relative" }}
+          onDragOver={onCanvasDragOver}
+          onDrop={onCanvasDrop}
+        >
           <ReactFlow
             nodes={nodes}
             edges={edges}
