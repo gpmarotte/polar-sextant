@@ -18,7 +18,9 @@ import type {
 
 export interface CodegenSourceInfo {
   fileName: string;
-  format: FileFormat;
+  format?: FileFormat;
+  /** For Postgres connections (keyed by connectionId): display name. */
+  connectionName?: string;
 }
 
 export type CodegenSources =
@@ -270,6 +272,7 @@ export function generateTypeScriptCode(
     'import pl from "nodejs-polars";',
   ];
   let needsReadFile = false;
+  let needsPg = false;
   const body: string[] = [];
 
   for (const nodeId of topoOrder(flow)) {
@@ -290,6 +293,16 @@ export function generateTypeScriptCode(
     for (const dep of voidDependencies(flow, nodeId)) body.push(`// depends on: ${dep}`);
     switch (node.type) {
       case "source": {
+        if ("connectionId" in node.data) {
+          needsPg = true;
+          const info = sourceInfo.get(node.data.connectionId);
+          const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+          body.push(`// postgres connection "${label}" (POLAR_SEXTANT_DATABASE_URL)`);
+          body.push(
+            `const ${v} = pl.readRecords((await pgClient.query(${JSON.stringify(node.data.query)})).rows).lazy();`,
+          );
+          break;
+        }
         const info = sourceInfo.get(node.data.fileId);
         const label = info?.fileName ?? `${node.data.fileId}.csv`;
         const format = info ? info.format : formatFromLabel(label, "csv");
@@ -395,16 +408,29 @@ export function generateTypeScriptCode(
     }
   }
 
+  if (needsPg) {
+    body.unshift(
+      "const pgClient = new Client({ connectionString: process.env.POLAR_SEXTANT_DATABASE_URL });",
+      "await pgClient.connect();",
+    );
+  }
   const outputNode = flow.nodes.find((n) => n.type === "output");
   const order = topoOrder(flow);
   const resultNodeId = outputNode?.id ?? order[order.length - 1];
   if (resultNodeId) {
-    lines.push(...body, "", `const result = await ${names.get(resultNodeId) ?? "pl.DataFrame({}).lazy()"}.collect();`, "console.log(result.toString());");
+    lines.push(
+      ...body,
+      "",
+      `const result = await ${names.get(resultNodeId) ?? "pl.DataFrame({}).lazy()"}.collect();`,
+      ...(needsPg ? ["await pgClient.end();"] : []),
+      "console.log(result.toString());",
+    );
   } else {
     body.push("// (empty flow — connect a source node to generate code)");
     lines.push(...body);
   }
   if (needsReadFile) lines.splice(2, 0, 'import { readFile } from "node:fs/promises";');
+  if (needsPg) lines.splice(2, 0, 'import { Client } from "pg";');
   return lines.join("\n") + "\n";
 }
 
@@ -418,6 +444,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
     "import polars as pl",
     "",
   ];
+  let needsOs = false;
 
   for (const nodeId of topoOrder(flow)) {
     const node = byId.get(nodeId);
@@ -437,6 +464,16 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
     for (const dep of voidDependencies(flow, nodeId)) lines.push(`# depends on: ${dep}`);
     switch (node.type) {
       case "source": {
+        if ("connectionId" in node.data) {
+          needsOs = true;
+          const info = sourceInfo.get(node.data.connectionId);
+          const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+          lines.push(`# postgres connection "${label}" — requires: pip install connectorx`);
+          lines.push(
+            `${v} = pl.read_database_uri(query=${JSON.stringify(node.data.query)}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
+          );
+          break;
+        }
         const info = sourceInfo.get(node.data.fileId);
         const label = info?.fileName ?? `${node.data.fileId}.csv`;
         const format = info ? info.format : formatFromLabel(label, "csv");
@@ -534,5 +571,6 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
   } else {
     lines.push("# (empty flow — connect a source node to generate code)");
   }
+  if (needsOs) lines.splice(2, 0, "import os");
   return lines.join("\n") + "\n";
 }

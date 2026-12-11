@@ -16,7 +16,6 @@ import {
   TextInput,
   Title,
 } from "@mantine/core";
-import { Dropzone } from "@mantine/dropzone";
 import {
   Background,
   Controls,
@@ -28,6 +27,7 @@ import {
 import type { Connection, Edge, ReactFlowInstance } from "@xyflow/react";
 import type {
   ColumnSchema,
+  DbConnectionInfo,
   ExportFormat,
   FileInfo,
   Flow,
@@ -55,33 +55,31 @@ import type { TablerIcon } from "@tabler/icons-react";
 import { FlowFileSchema, FlowSchema, PORTS, defaultSourcePort } from "@polar-sextant/flow";
 import {
   checkApiHealth,
+  createConnectionRequest,
+  deleteConnectionRequest,
+  deleteFileRequest,
   deleteSavedFlow,
   exportFlowRequest,
+  fetchConnections,
   fetchFiles,
   fetchSavedFlow,
   listSavedFlows,
   runFlowRequest,
   saveFlowRequest,
+  testConnectionRequest,
+  testStoredConnectionRequest,
+  updateConnectionRequest,
   uploadFile,
 } from "./api";
 import type { RunError } from "./api";
 import { CodePanel } from "./CodePanel";
+import { SourcesVault } from "./SourcesVault";
 import { SettingsModal } from "./SettingsModal";
 import { FlowNodeCard } from "./FlowNodeCard";
 import { NodeInspector } from "./NodeInspector";
 import { ResultPreview } from "./ResultPreview";
 import type { GraphNode } from "./flowGraph";
 import { KIND_META, defaultFlowData, makeNodeId } from "./flowGraph";
-
-const ACCEPT = [
-  "text/csv",
-  "application/json",
-  "text/x-ndjson",
-  "application/vnd.apache.parquet",
-  "application/octet-stream",
-];
-
-const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
@@ -138,6 +136,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [uploads, setUploads] = useState<FileInfo[]>([]);
+  const [connections, setConnections] = useState<DbConnectionInfo[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
@@ -214,6 +213,10 @@ export function App() {
         const files = await fetchFiles();
         if (!cancelled && files.length > 0) setUploads(files);
       }
+      if (online) {
+        const conns = await fetchConnections();
+        if (!cancelled && conns.length > 0) setConnections(conns);
+      }
     };
     void check();
     const timer = setInterval(() => void check(), 10_000);
@@ -226,6 +229,11 @@ export function App() {
   const uploadsById = useMemo(
     () => new Map(uploads.map((u) => [u.fileId, u])),
     [uploads],
+  );
+
+  const connectionsById = useMemo(
+    () => new Map(connections.map((c) => [c.id, c])),
+    [connections],
   );
 
   const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
@@ -241,8 +249,8 @@ export function App() {
       const node = nodesRef.current.find((n) => n.id === nodeId);
       if (!node) return [];
       if (node.data.kind === "source") {
-        const fileId = String((node.data.flowData as { fileId?: string }).fileId ?? "");
-        return uploadsById.get(fileId)?.schema ?? [];
+        const fileId = (node.data.flowData as { fileId?: string }).fileId;
+        return fileId ? (uploadsById.get(fileId)?.schema ?? []) : [];
       }
       const incomingEdges = edgesRef.current.filter((e) => e.target === nodeId);
       const main = incomingEdges.find((e) => (e.targetHandle ?? "main") === "main");
@@ -279,7 +287,11 @@ export function App() {
     const id = makeNodeId(kind, existing);
     const count = nodes.length;
     const label =
-      opts?.fileLabel ?? (kind === "source" ? uploads.at(-1)?.fileName : undefined);
+      opts?.fileLabel ??
+      (kind === "source"
+        ? (uploads.at(-1)?.fileName ??
+          (connections[0] ? `Postgres · ${connections[0].name}` : undefined))
+        : undefined);
     const node: GraphNode = {
       id,
       type: "flowNode",
@@ -292,7 +304,7 @@ export function App() {
       selected: true,
       data: {
         kind,
-        flowData: defaultFlowData(kind, uploads),
+        flowData: defaultFlowData(kind, uploads, connections),
         ...(label ? { fileLabel: label } : {}),
       },
     };
@@ -345,9 +357,14 @@ export function App() {
     setNodes((prev) =>
       prev.map((n) => {
         if (n.id !== nodeId) return n;
+        const fd = flowData as { fileId?: string; connectionId?: string };
         const fileLabel =
           n.data.kind === "source"
-            ? uploadsById.get(String((flowData as { fileId?: string }).fileId ?? ""))?.fileName
+            ? fd.fileId
+              ? uploadsById.get(fd.fileId)?.fileName
+              : fd.connectionId
+                ? `Postgres · ${connectionsById.get(fd.connectionId)?.name ?? "missing connection"}`
+                : n.data.fileLabel
             : n.data.fileLabel;
         return {
           ...n,
@@ -516,8 +533,9 @@ export function App() {
         ...(n.type === "source"
           ? {
               fileLabel:
-                uploadsById.get(String((n.data as { fileId?: string }).fileId ?? ""))
-                  ?.fileName ?? "missing upload",
+                "connectionId" in n.data
+                  ? `Postgres · ${connectionsById.get(n.data.connectionId)?.name ?? "missing connection"}`
+                  : (uploadsById.get(n.data.fileId)?.fileName ?? "missing upload"),
             }
           : {}),
       },
@@ -571,6 +589,14 @@ export function App() {
         return fileId && fileName ? { fileId, fileName } : null;
       })
       .filter((s): s is { fileId: string; fileName: string } => s !== null);
+    const connectionRefs = nodes
+      .filter((n) => n.data.kind === "source")
+      .map((n) => {
+        const connectionId = (n.data.flowData as { connectionId?: string }).connectionId;
+        const name = connectionId ? connectionsById.get(connectionId)?.name : undefined;
+        return connectionId && name ? { connectionId, name } : null;
+      })
+      .filter((s): s is { connectionId: string; name: string } => s !== null);
     const fileObj = {
       format: "polar-sextant-flow" as const,
       version: 1 as const,
@@ -578,6 +604,7 @@ export function App() {
       flow: serializedFlow,
       positions,
       ...(sources.length > 0 ? { sources } : {}),
+      ...(connectionRefs.length > 0 ? { connections: connectionRefs } : {}),
     };
     const blob = new Blob([JSON.stringify(fileObj, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -601,6 +628,7 @@ export function App() {
     let flow: Flow;
     let filePositions: Record<string, { x: number; y: number }> | undefined;
     let sourcesMeta: Array<{ fileId: string; fileName: string }> | undefined;
+    let connectionsMeta: Array<{ connectionId: string; name: string }> | undefined;
 
     const asFile = FlowFileSchema.safeParse(parsed);
     if (asFile.success) {
@@ -608,6 +636,7 @@ export function App() {
       flow = asFile.data.flow;
       filePositions = asFile.data.positions;
       sourcesMeta = asFile.data.sources;
+      connectionsMeta = asFile.data.connections;
     } else {
       const asFlow = FlowSchema.safeParse(parsed);
       if (!asFlow.success) {
@@ -630,11 +659,28 @@ export function App() {
       flow = {
         ...flow,
         nodes: flow.nodes.map((n) => {
-          if (n.type !== "source") return n;
-          const meta = sourcesMeta!.find((s) => s.fileId === n.data.fileId);
+          if (n.type !== "source" || !("fileId" in n.data)) return n;
+          const currentFileId = n.data.fileId;
+          const meta = sourcesMeta!.find((s) => s.fileId === currentFileId);
           const mapped = meta ? byFileName.get(meta.fileName) : undefined;
-          return mapped && mapped !== n.data.fileId
-            ? { ...n, data: { fileId: mapped } }
+          return mapped && mapped !== currentFileId ? { ...n, data: { fileId: mapped } } : n;
+        }),
+      };
+    }
+
+    // Remap Postgres connectionIds by connection name when this session's
+    // vault has the same connection under a different id.
+    if (connectionsMeta && connectionsMeta.length > 0) {
+      const byConnectionName = new Map(connections.map((c) => [c.name, c.id]));
+      flow = {
+        ...flow,
+        nodes: flow.nodes.map((n) => {
+          if (n.type !== "source" || !("connectionId" in n.data)) return n;
+          const currentConnectionId = n.data.connectionId;
+          const meta = connectionsMeta!.find((m) => m.connectionId === currentConnectionId);
+          const mapped = meta ? byConnectionName.get(meta.name) : undefined;
+          return mapped && mapped !== currentConnectionId
+            ? { ...n, data: { connectionId: mapped, query: n.data.query } }
             : n;
         }),
       };
@@ -829,7 +875,7 @@ export function App() {
       </AppShell.Header>
 
       <AppShell.Navbar p="xs">
-        <ScrollArea h="100%">
+        <ScrollArea h="100%" offsetScrollbars>
           <Stack gap="xs">
             {apiOnline === false && (
               <Alert color="yellow" variant="light" title="API server offline" p="xs">
@@ -839,39 +885,34 @@ export function App() {
               </Alert>
             )}
 
-            <Text fw={600}>Source file</Text>
-            <Dropzone
-              onDrop={(files) => void handleDrop(files)}
-              onReject={() => setUploadError("File rejected: unsupported type or over the 50 MB limit.")}
-              accept={ACCEPT}
-              maxSize={MAX_FILE_BYTES}
-              multiple={false}
-              loading={uploading}
-              p="xs"
-            >
-              <Stack align="center" gap={2}>
-                <Text size="sm" fw={600} ta="center">
-                  Drop a data file, or click to browse
-                </Text>
-                <Text size="xs" c="dimmed" ta="center">
-                  CSV · JSON · NDJSON · Parquet — up to 50 MB
-                </Text>
-              </Stack>
-            </Dropzone>
-            {uploadError && (
-              <Text size="xs" c="red">
-                {uploadError}
-              </Text>
-            )}
-            {uploads.length > 0 && (
-              <Stack gap={4}>
-                {uploads.map((u) => (
-                  <Badge key={u.fileId} variant="light" color="gray" fullWidth>
-                    {u.fileName} · {u.format} · {u.shape.rows}×{u.shape.columns}
-                  </Badge>
-                ))}
-              </Stack>
-            )}
+            <SourcesVault
+              uploads={uploads}
+              connections={connections}
+              uploading={uploading}
+              uploadError={uploadError}
+              onDropFiles={(files) => void handleDrop(files)}
+              onRejectFile={() =>
+                setUploadError("File rejected: unsupported type or over the 50 MB limit.")
+              }
+              onDeleteFile={async (fileId) => {
+                await deleteFileRequest(fileId);
+                setUploads((prev) => prev.filter((u) => u.fileId !== fileId));
+              }}
+              onCreateConnection={async (input) => {
+                const created = await createConnectionRequest(input);
+                setConnections((prev) => [...prev, created]);
+              }}
+              onUpdateConnection={async (id, input) => {
+                const updated = await updateConnectionRequest(id, input);
+                setConnections((prev) => prev.map((c) => (c.id === id ? updated : c)));
+              }}
+              onDeleteConnection={async (id) => {
+                await deleteConnectionRequest(id);
+                setConnections((prev) => prev.filter((c) => c.id !== id));
+              }}
+              onTestDraft={(input) => testConnectionRequest(input)}
+              onTestStored={(id) => testStoredConnectionRequest(id)}
+            />
 
             <Divider />
             <Text fw={600}>Add node</Text>
@@ -939,6 +980,7 @@ export function App() {
               key={selectedNode.id}
               node={selectedNode}
               uploads={uploads}
+              connections={connections}
               columnNames={inputColumnsFor(selectedNode.id)}
               onApply={applyNodeData}
               onPreview={(id) => void execute(id)}
@@ -1070,7 +1112,7 @@ export function App() {
               </Tabs.Panel>
 
               <Tabs.Panel value="code" style={{ flex: 1, minHeight: 0 }}>
-                <CodePanel flow={serializedFlow} uploads={uploads} />
+                <CodePanel flow={serializedFlow} uploads={uploads} connections={connections} />
               </Tabs.Panel>
 
               <Tabs.Panel value="schema" style={{ flex: 1, minHeight: 0 }}>

@@ -68,6 +68,23 @@ describe("POST /api/flows/run (integration)", () => {
     expect(body.schema.map((c) => c.name)).toEqual(["order_id", "category", "price"]);
   });
 
+  it("deletes an uploaded file and 404s afterwards", async () => {
+    const form = new FormData();
+    form.append("file", new Blob([ORDERS_CSV], { type: "text/csv" }), "delete-me.csv");
+    const uploadRes = await fetch(`${base}/api/files`, { method: "POST", body: form });
+    expect(uploadRes.status).toBe(201);
+    const uploaded = (await uploadRes.json()) as { fileId: string };
+
+    const del = await fetch(`${base}/api/files/${uploaded.fileId}`, { method: "DELETE" });
+    expect(del.status).toBe(204);
+
+    const get = await fetch(`${base}/api/files/${uploaded.fileId}`);
+    expect(get.status).toBe(404);
+
+    const delAgain = await fetch(`${base}/api/files/${uploaded.fileId}`, { method: "DELETE" });
+    expect(delAgain.status).toBe(404);
+  });
+
   it("returns 400 with nodeId for an unknown preview node", async () => {
     const res = await fetch(`${base}/api/flows/run`, {
       method: "POST",

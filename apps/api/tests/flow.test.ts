@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Flow, FlowNode } from "@polar-sextant/flow";
 import { runFlow } from "../src/flow/engine.js";
-import type { SourceResolver } from "../src/flow/engine.js";
+import type { FlowSources } from "../src/flow/engine.js";
 import { FlowError } from "../src/flow/errors.js";
 import { validateFlow } from "../src/flow/validate.js";
 
@@ -22,8 +22,7 @@ const CUSTOMERS_CSV = `customer_id,name
 `;
 
 let dir: string;
-let resolver: SourceResolver;
-let sourceExists: (fileId: string) => boolean;
+let sources: FlowSources;
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "polar-sextant-test-"));
@@ -36,12 +35,18 @@ beforeAll(async () => {
     ["orders", { path: ordersPath, format: "csv" }],
     ["customers", { path: customersPath, format: "csv" }],
   ]);
-  resolver = (fileId) => {
-    const found = files.get(fileId);
-    if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
-    return found;
+  sources = {
+    resolveFile: (fileId) => {
+      const found = files.get(fileId);
+      if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
+      return found;
+    },
+    fetchPostgres: async () => {
+      throw new Error("Postgres is not available in this test harness.");
+    },
+    fileExists: (fileId) => files.has(fileId),
+    connectionExists: () => false,
   };
-  sourceExists = (fileId) => files.has(fileId);
 });
 
 afterAll(async () => {
@@ -62,7 +67,7 @@ const flowOf = (nodes: FlowNode[], flowEdges: Flow["edges"]): Flow => ({
 describe("validateFlow", () => {
   it("rejects duplicate node ids", () => {
     const flow = flowOf([src("s", "orders"), src("s", "orders"), out()], edges(["s", "out"]));
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "s" }),
     );
   });
@@ -79,8 +84,8 @@ describe("validateFlow", () => {
       [src("s", "orders"), f1, f2, out()],
       edges(["f1", "f2"], ["f2", "f1"], ["f2", "out"]),
     );
-    expect(() => validateFlow(pure, sourceExists)).toThrowError(/cycle/);
-    expect(() => validateFlow(flow, sourceExists)).toThrow();
+    expect(() => validateFlow(pure, sources)).toThrowError(/cycle/);
+    expect(() => validateFlow(flow, sources)).toThrow();
   });
 
   it("rejects a join with only one input", () => {
@@ -90,14 +95,14 @@ describe("validateFlow", () => {
       data: { on: ["customer_id"], how: "left" },
     };
     const flow = flowOf([src("s", "orders"), join, out()], edges(["s", "j"], ["j", "out"]));
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "j" }),
     );
   });
 
   it("rejects unknown source files", () => {
     const flow = flowOf([src("s", "missing"), out()], edges(["s", "out"]));
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "s" }),
     );
   });
@@ -109,7 +114,7 @@ describe("validateFlow", () => {
       [src("s", "orders"), f1, f2, out()],
       edges(["s", "f1"], ["s", "f2"], ["f2", "out"]),
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "f1" }),
     );
   });
@@ -142,7 +147,7 @@ describe("runFlow", () => {
       edges(["s", "f"], ["f", "sel"], ["sel", "sort"], ["sort", "lim"], ["lim", "out"]),
     );
 
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.previewedNodeId).toBe("out");
     expect(result.preview.rows).toEqual([{ order_id: 3, cost: 3 }]);
     expect(result.schema).toEqual([
@@ -171,7 +176,7 @@ describe("runFlow", () => {
       edges(["s", "f"], ["f", "lim"], ["lim", "out"]),
     );
 
-    const result = await runFlow(flow, resolver, sourceExists, { nodeId: "f" });
+    const result = await runFlow(flow, sources, { nodeId: "f" });
     expect(result.previewedNodeId).toBe("f");
     expect(result.preview.rows).toHaveLength(2);
     expect(result.totalRows).toBe(2);
@@ -199,7 +204,7 @@ describe("runFlow", () => {
       edges(["s", "g"], ["g", "sort"], ["sort", "out"]),
     );
 
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toEqual([
       { category: "dairy", total: 4, n: 1 },
       { category: "fruit", total: 4.5, n: 2 },
@@ -228,7 +233,7 @@ describe("runFlow", () => {
       ],
     );
 
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toEqual([
       { order_id: 1, name: "Alice" },
       { order_id: 2, name: "Bob" },
@@ -251,7 +256,7 @@ describe("runFlow", () => {
       edges(["s", "f"], ["f", "out"]),
     );
 
-    await expect(runFlow(flow, resolver, sourceExists)).rejects.toMatchObject({
+    await expect(runFlow(flow, sources)).rejects.toMatchObject({
       status: 422,
       nodeId: "f",
     });
@@ -290,7 +295,7 @@ describe("withColumn", () => {
       edges(["s", "wc"], ["wc", "sort"], ["sort", "out"]),
     );
 
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows.map((r) => r["line_total"])).toEqual([3, 2, 15, 4]);
     expect(result.preview.rows.map((r) => r["summary"])).toEqual(["x", "x", "x", "x"]);
   });
@@ -314,7 +319,7 @@ describe("withColumn", () => {
       edges(["s", "wc"], ["wc", "sort"], ["sort", "out"]),
     );
 
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows.map((r) => r["price_int"])).toEqual([1, 2, 3, 4]);
     expect(result.schema).toEqual(
       expect.arrayContaining([{ name: "price_int", dtype: "Int64" }]),
@@ -339,7 +344,7 @@ describe("withColumn", () => {
       ],
       edges(["s", "wc"], ["wc", "out"]),
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "wc" }),
     );
   });

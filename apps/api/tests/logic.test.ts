@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Flow, FlowNode } from "@polar-sextant/flow";
 import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
 import { runFlow } from "../src/flow/engine.js";
-import type { SourceResolver } from "../src/flow/engine.js";
+import type { FlowSources } from "../src/flow/engine.js";
 import { FlowError } from "../src/flow/errors.js";
 import { validateFlow } from "../src/flow/validate.js";
 
@@ -17,8 +17,7 @@ const ORDERS_CSV = `order_id,customer_id,category,price,quantity
 `;
 
 let dir: string;
-let resolver: SourceResolver;
-let sourceExists: (fileId: string) => boolean;
+let sources: FlowSources;
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "polar-sextant-logic-"));
@@ -27,12 +26,18 @@ beforeAll(async () => {
   const files = new Map<string, { path: string; format: "csv" }>([
     ["orders", { path: ordersPath, format: "csv" }],
   ]);
-  resolver = (fileId) => {
-    const found = files.get(fileId);
-    if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
-    return found;
+  sources = {
+    resolveFile: (fileId) => {
+      const found = files.get(fileId);
+      if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
+      return found;
+    },
+    fetchPostgres: async () => {
+      throw new Error("Postgres is not available in this test harness.");
+    },
+    fileExists: (fileId) => files.has(fileId),
+    connectionExists: () => false,
   };
-  sourceExists = (fileId) => files.has(fileId);
 });
 
 afterAll(async () => {
@@ -67,7 +72,7 @@ describe("logic validation", () => {
       [src("s"), logic("a1", "and"), out()],
       [dataEdge("s", "out"), voidEdge("a1", "out")],
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "a1" }),
     );
   });
@@ -82,7 +87,7 @@ describe("logic validation", () => {
         voidEdge("n1", "out"),
       ],
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "n1" }),
     );
   });
@@ -92,7 +97,7 @@ describe("logic validation", () => {
       [src("s"), logic("n1", "not"), out()],
       [dataEdge("s", "out"), voidEdge("s", "n1"), voidEdge("n1", "out")],
     );
-    expect(() => validateFlow(flow, sourceExists)).not.toThrow();
+    expect(() => validateFlow(flow, sources)).not.toThrow();
   });
 });
 
@@ -107,7 +112,7 @@ describe("dependency signals", () => {
         voidEdge("a1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toHaveLength(4);
     expect(result.signals).toMatchObject({ s: true, f1: true, a1: true, out: true });
   });
@@ -132,7 +137,7 @@ describe("dependency signals", () => {
         voidEdge("n1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toHaveLength(4);
     expect(result.signals.fBad).toBe(false);
     expect(result.signals.f1).toBe(true);
@@ -152,7 +157,7 @@ describe("dependency signals", () => {
         voidEdge("o1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.signals.o1).toBe(true);
   });
 
@@ -168,7 +173,7 @@ describe("dependency signals", () => {
         voidEdge("x1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.signals.x1).toBe(false);
   });
 
@@ -182,7 +187,7 @@ describe("dependency signals", () => {
         voidEdge("n1", "out"),
       ],
     );
-    await expect(runFlow(flow, resolver, sourceExists)).rejects.toMatchObject({
+    await expect(runFlow(flow, sources)).rejects.toMatchObject({
       status: 422,
       nodeId: "fBad",
     });
@@ -198,7 +203,7 @@ describe("dependency signals", () => {
         voidEdge("a1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists, { nodeId: "a1" });
+    const result = await runFlow(flow, sources, { nodeId: "a1" });
     expect(result.preview.rows).toEqual([]);
     expect(result.signals.a1).toBe(true);
   });
@@ -219,12 +224,12 @@ describe("inactive dependency propagation", () => {
         voidEdge("n1", "f2"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toHaveLength(0);
     expect(result.signals.n1).toBe(false);
     expect(result.signals.f2).toBe(false);
 
-    const previewed = await runFlow(flow, resolver, sourceExists, { nodeId: "f2" });
+    const previewed = await runFlow(flow, sources, { nodeId: "f2" });
     expect(previewed.preview.rows).toHaveLength(4);
     expect(previewed.signals.f2).toBe(false);
   });
@@ -239,7 +244,7 @@ describe("inactive dependency propagation", () => {
         voidEdge("n1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toHaveLength(4);
     expect(result.signals.n1).toBe(false);
     expect(result.signals.out).toBe(false);
@@ -263,7 +268,7 @@ describe("inactive dependency propagation", () => {
         voidEdge("a1", "out"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toHaveLength(4);
     expect(result.signals.fBad).toBe(false);
     expect(result.signals.f1).toBe(false);
@@ -289,7 +294,7 @@ describe("inactive dependency propagation", () => {
         voidEdge("n1", "f2"),
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.signals.n1).toBe(true);
     expect(result.signals.f2).toBe(true);
   });
@@ -306,11 +311,11 @@ describe("dependency links do not satisfy data inputs", () => {
       nodeId: "f1",
       message: expect.stringContaining('input "main", found 0'),
     };
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(expect.objectContaining(expected));
-    await expect(runFlow(flow, resolver, sourceExists, { nodeId: "f1" })).rejects.toMatchObject(
+    expect(() => validateFlow(flow, sources)).toThrowError(expect.objectContaining(expected));
+    await expect(runFlow(flow, sources, { nodeId: "f1" })).rejects.toMatchObject(
       expected,
     );
-    await expect(runFlow(flow, resolver, sourceExists)).rejects.toMatchObject(expected);
+    await expect(runFlow(flow, sources)).rejects.toMatchObject(expected);
   });
 
   it("rejects a join whose second data input is only dependency-wired", () => {
@@ -323,7 +328,7 @@ describe("dependency links do not satisfy data inputs", () => {
       [src("s"), join, out()],
       [dataEdge("s", "j"), voidEdge("s", "j"), dataEdge("j", "out")],
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({
         status: 400,
         nodeId: "j",
@@ -334,7 +339,7 @@ describe("dependency links do not satisfy data inputs", () => {
 
   it("rejects an output wired only by dependency", () => {
     const flow = flowOf([src("s"), out()], [voidEdge("s", "out")]);
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({
         status: 400,
         nodeId: "out",

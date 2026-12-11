@@ -2,11 +2,29 @@ import { pathToFileURL } from "node:url";
 import Fastify from "fastify";
 import type { FastifyInstance } from "fastify";
 import multipart from "@fastify/multipart";
-import { ExportRequestSchema, RunRequestSchema, SavedFlowInputSchema } from "@polar-sextant/flow";
+import {
+  DbConnectionInputSchema,
+  ExportRequestSchema,
+  RunRequestSchema,
+  SavedFlowInputSchema,
+} from "@polar-sextant/flow";
 import type { ExportFormat } from "@polar-sextant/flow";
+import {
+  connectionExists,
+  createConnection,
+  deleteConnection,
+  fetchPostgresRows,
+  initConnectionsDir,
+  listConnections,
+  rebuildConnections,
+  testConnection,
+  testStoredConnection,
+  updateConnection,
+} from "./connections.js";
 import { HttpError } from "./errors.js";
 import { FlowError } from "./flow/errors.js";
 import { collectFlowFrame, runFlow } from "./flow/engine.js";
+import type { FlowSources } from "./flow/engine.js";
 import { serializeFrame } from "./frames.js";
 import {
   deleteFlowRecord,
@@ -16,6 +34,7 @@ import {
   updateFlowRecord,
 } from "./flowStore.js";
 import {
+  deleteStoredFile,
   getFileInfo,
   getFilePreview,
   getStoredFile,
@@ -73,6 +92,19 @@ export async function buildApp(): Promise<FastifyInstance> {
     return reply.code(201).send(uploaded);
   });
 
+  const flowSources: FlowSources = {
+    resolveFile: (fileId, nodeIdForError) => {
+      const stored = getStoredFile(fileId);
+      if (!stored) {
+        throw new FlowError(400, `Unknown source file "${fileId}".`, nodeIdForError);
+      }
+      return { path: stored.path, format: stored.format };
+    },
+    fetchPostgres: (connectionId, query) => fetchPostgresRows(connectionId, query),
+    fileExists: (fileId) => getStoredFile(fileId) !== undefined,
+    connectionExists: (id) => connectionExists(id),
+  };
+
   app.get("/api/files", async () => listStoredFiles());
 
   app.get<{ Params: { id: string } }>("/api/files/:id", async (request) => {
@@ -85,6 +117,57 @@ export async function buildApp(): Promise<FastifyInstance> {
       return getFilePreview(request.params.id, request.query.limit);
     },
   );
+
+  app.delete<{ Params: { id: string } }>("/api/files/:id", async (request, reply) => {
+    await deleteStoredFile(request.params.id);
+    return reply.code(204).send();
+  });
+
+  const parseConnectionInput = (body: unknown) => DbConnectionInputSchema.safeParse(body);
+
+  app.get("/api/connections", async () => listConnections());
+
+  app.post("/api/connections/test", async (request, reply) => {
+    const parsed = parseConnectionInput(request.body);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+      return reply.code(400).send({ error: `Invalid connection — ${where}` });
+    }
+    await testConnection(parsed.data);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/connections/:id/test", async (request) => {
+    await testStoredConnection(request.params.id);
+    return { ok: true };
+  });
+
+  app.post("/api/connections", async (request, reply) => {
+    const parsed = parseConnectionInput(request.body);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+      return reply.code(400).send({ error: `Invalid connection — ${where}` });
+    }
+    const created = await createConnection(parsed.data);
+    return reply.code(201).send(created);
+  });
+
+  app.put<{ Params: { id: string } }>("/api/connections/:id", async (request, reply) => {
+    const parsed = parseConnectionInput(request.body);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+      return reply.code(400).send({ error: `Invalid connection — ${where}` });
+    }
+    return updateConnection(request.params.id, parsed.data);
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/connections/:id", async (request, reply) => {
+    await deleteConnection(request.params.id);
+    return reply.code(204).send();
+  });
 
   app.post("/api/flows/run", async (request, reply) => {
     const parsed = RunRequestSchema.safeParse(request.body);
@@ -105,29 +188,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     }
 
     const { flow, previewLimit, nodeId } = parsed.data;
-    const result = await runFlow(
-      flow,
-      (fileId, nodeIdForError) => {
-        const stored = getStoredFile(fileId);
-        if (!stored) {
-          throw new FlowError(400, `Unknown source file "${fileId}".`, nodeIdForError);
-        }
-        return { path: stored.path, format: stored.format };
-      },
-      (fileId) => getStoredFile(fileId) !== undefined,
-      { previewLimit, nodeId },
-    );
+    const result = await runFlow(flow, flowSources, { previewLimit, nodeId });
     return reply.send(result);
   });
-
-  const resolveSource = (fileId: string, nodeIdForError: string) => {
-    const stored = getStoredFile(fileId);
-    if (!stored) {
-      throw new FlowError(400, `Unknown source file "${fileId}".`, nodeIdForError);
-    }
-    return { path: stored.path, format: stored.format };
-  };
-  const sourceExists = (fileId: string) => getStoredFile(fileId) !== undefined;
 
   const CONTENT_TYPES: Record<ExportFormat, string> = {
     csv: "text/csv",
@@ -144,7 +207,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       return reply.code(400).send({ error: `Invalid export request — ${where}` });
     }
     const { flow, format } = parsed.data;
-    const df = await collectFlowFrame(flow, resolveSource, sourceExists);
+    const df = await collectFlowFrame(flow, flowSources);
     const buffer = serializeFrame(df, format);
     return reply
       .header("Content-Type", CONTENT_TYPES[format])
@@ -187,6 +250,11 @@ export async function buildApp(): Promise<FastifyInstance> {
   await initUploadDir();
   const restored = await rebuildRegistry();
   if (restored > 0) app.log.info(`Restored ${restored} uploaded file(s) from disk`);
+  await initConnectionsDir();
+  const restoredConnections = await rebuildConnections();
+  if (restoredConnections > 0) {
+    app.log.info(`Restored ${restoredConnections} database connection(s) from disk`);
+  }
   return app;
 }
 

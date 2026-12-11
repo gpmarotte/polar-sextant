@@ -12,19 +12,36 @@ import type {
 } from "@polar-sextant/flow";
 import { PORTS, isLogicKind } from "@polar-sextant/flow";
 import type { LogicNodeKind } from "@polar-sextant/flow";
-import { clampPreviewLimit, frameSchema, previewFromRecords, readFrame } from "../frames.js";
-import type { Frame } from "../frames.js";
+import {
+  clampPreviewLimit,
+  frameFromPgRows,
+  frameSchema,
+  previewFromRecords,
+  readFrame,
+} from "../frames.js";
+import type { Frame, PgFieldInfo } from "../frames.js";
 import { FlowError } from "./errors.js";
 import { validateFlow } from "./validate.js";
 import type { ValidatedFlow } from "./validate.js";
 
-export interface ResolvedSource {
+export interface ResolvedFile {
   path: string;
   format: FileFormat;
 }
 
-/** Injectable source resolution (upload registry in prod, temp files in tests). */
-export type SourceResolver = (fileId: string, nodeId: string) => ResolvedSource;
+/**
+ * Injectable vault resolution (upload registry + connection vault in prod,
+ * temp files/stubs in tests). Also satisfies validateFlow's SourceChecks.
+ */
+export interface FlowSources {
+  resolveFile(fileId: string, nodeId: string): ResolvedFile;
+  fetchPostgres(
+    connectionId: string,
+    query: string,
+  ): Promise<{ rows: Record<string, unknown>[]; fields: PgFieldInfo[] }>;
+  fileExists(fileId: string): boolean;
+  connectionExists(connectionId: string): boolean;
+}
 
 export interface ExecuteOptions {
   previewLimit?: number;
@@ -187,7 +204,7 @@ function predicateOf(conditions: FilterCondition[]): Expr {
  */
 async function buildFrames(
   validated: ValidatedFlow,
-  resolveSource: SourceResolver,
+  sources: FlowSources,
   targetNodeId: string,
 ): Promise<BuiltFrames> {
   const { nodeById, incoming, topoOrder } = validated;
@@ -257,9 +274,17 @@ async function buildFrames(
       const produced: Array<[string, LazyFrame]> = [];
       switch (node.type) {
         case "source": {
-          const resolved = resolveSource(node.data.fileId, node.id);
-          const df = await readFrame(resolved.path, resolved.format);
-          produced.push(["out", df.lazy()]);
+          if ("fileId" in node.data) {
+            const resolved = sources.resolveFile(node.data.fileId, node.id);
+            const df = await readFrame(resolved.path, resolved.format);
+            produced.push(["out", df.lazy()]);
+          } else {
+            const { rows, fields } = await sources.fetchPostgres(
+              node.data.connectionId,
+              node.data.query,
+            );
+            produced.push(["out", frameFromPgRows(rows, fields).lazy()]);
+          }
           break;
         }
         case "filter":
@@ -378,7 +403,7 @@ function frameForPreview(
 
 export async function executeValidatedFlow(
   validated: ValidatedFlow,
-  resolveSource: SourceResolver,
+  sources: FlowSources,
   options: ExecuteOptions = {},
 ): Promise<RunResponse> {
   const started = performance.now();
@@ -391,7 +416,7 @@ export async function executeValidatedFlow(
 
   const { frames, nodeSchemas, signals } = await buildFrames(
     validated,
-    resolveSource,
+    sources,
     previewedNodeId,
   );
   const previewedLf = frameForPreview(validated, frames, previewedNodeId);
@@ -437,22 +462,20 @@ export async function executeValidatedFlow(
 /** Validate then execute — the one-call entry point used by the API route. */
 export async function runFlow(
   flow: Parameters<typeof validateFlow>[0],
-  resolveSource: SourceResolver,
-  sourceExists: (fileId: string) => boolean,
+  sources: FlowSources,
   options: ExecuteOptions = {},
 ): Promise<RunResponse> {
-  const validated = validateFlow(flow, sourceExists);
-  return executeValidatedFlow(validated, resolveSource, options);
+  const validated = validateFlow(flow, sources);
+  return executeValidatedFlow(validated, sources, options);
 }
 
 /** Execute a flow to a full materialized frame (for download export). */
 export async function collectFlowFrame(
   flow: Parameters<typeof validateFlow>[0],
-  resolveSource: SourceResolver,
-  sourceExists: (fileId: string) => boolean,
+  sources: FlowSources,
 ): Promise<Frame> {
-  const validated = validateFlow(flow, sourceExists);
-  const { frames } = await buildFrames(validated, resolveSource, validated.outputId);
+  const validated = validateFlow(flow, sources);
+  const { frames } = await buildFrames(validated, sources, validated.outputId);
   try {
     return await frameForPreview(validated, frames, validated.outputId).collect();
   } catch (err) {

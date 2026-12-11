@@ -1,4 +1,6 @@
 import type {
+  DbConnectionInfo,
+  DbConnectionInput,
   ExportFormat,
   FileInfo,
   Flow,
@@ -99,6 +101,98 @@ export async function fetchFiles(): Promise<FileInfo[]> {
   if (!res?.ok) return [];
   const body: unknown = await res.json().catch(() => null);
   return Array.isArray(body) ? (body as FileInfo[]) : [];
+}
+
+/** Delete a stored upload (`DELETE /api/files/:id`). */
+export async function deleteFileRequest(fileId: string): Promise<void> {
+  const res = await fetch(`/api/files/${fileId}`, { method: "DELETE" }).catch(() => null);
+  if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+}
+
+/** List vault database connections (`GET /api/connections`, passwords never included). */
+export async function fetchConnections(): Promise<DbConnectionInfo[]> {
+  const res = await fetch("/api/connections").catch(() => null);
+  if (!res?.ok) return [];
+  const body: unknown = await res.json().catch(() => null);
+  return Array.isArray(body) ? (body as DbConnectionInfo[]) : [];
+}
+
+async function connectionRequest(
+  path: string,
+  method: string,
+  input?: DbConnectionInput,
+): Promise<DbConnectionInfo> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: input ? { "content-type": "application/json" } : undefined,
+      body: input ? JSON.stringify(input) : undefined,
+    });
+  } catch {
+    throw new Error(`Could not reach the API server. ${API_HINT}`);
+  }
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+  return (await res.json()) as DbConnectionInfo;
+}
+
+export function createConnectionRequest(input: DbConnectionInput): Promise<DbConnectionInfo> {
+  return connectionRequest("/api/connections", "POST", input);
+}
+
+export function updateConnectionRequest(
+  id: string,
+  input: DbConnectionInput,
+): Promise<DbConnectionInfo> {
+  return connectionRequest(`/api/connections/${id}`, "PUT", input);
+}
+
+export async function deleteConnectionRequest(id: string): Promise<void> {
+  const res = await fetch(`/api/connections/${id}`, { method: "DELETE" }).catch(() => null);
+  if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+}
+
+/** Probe an unsaved form draft (`POST /api/connections/test`). */
+export async function testConnectionRequest(input: DbConnectionInput): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch("/api/connections/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+  } catch {
+    throw new Error(`Could not reach the API server. ${API_HINT}`);
+  }
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+}
+
+/** Probe a saved connection (`POST /api/connections/:id/test`, stored password). */
+export async function testStoredConnectionRequest(id: string): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/connections/${id}/test`, { method: "POST" });
+  } catch {
+    throw new Error(`Could not reach the API server. ${API_HINT}`);
+  }
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
 }
 
 /** Export the full flow result (`POST /api/flows/export`) as a downloadable blob. */

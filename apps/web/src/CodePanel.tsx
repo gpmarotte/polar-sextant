@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Box, Button, Group, ScrollArea, SegmentedControl, Stack } from "@mantine/core";
-import type { FileInfo, Flow } from "@polar-sextant/flow";
+import type { CodegenSourceInfo, DbConnectionInfo, FileInfo, Flow } from "@polar-sextant/flow";
 import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
 
 type Lang = "ts" | "py";
@@ -10,15 +10,27 @@ type Lang = "ts" | "py";
  * string building from the flow IR (see @polar-sextant/flow codegen), so
  * it updates as the graph changes and needs no server round-trip.
  */
-export function CodePanel({ flow, uploads }: { flow: Flow; uploads: FileInfo[] }) {
+export function CodePanel({
+  flow,
+  uploads,
+  connections,
+}: {
+  flow: Flow;
+  uploads: FileInfo[];
+  connections: DbConnectionInfo[];
+}) {
   const [lang, setLang] = useState<Lang>("ts");
   const [copied, setCopied] = useState(false);
 
-  const sources = useMemo(
-    () =>
-      new Map(uploads.map((u) => [u.fileId, { fileName: u.fileName, format: u.format }])),
-    [uploads],
-  );
+  const sources = useMemo(() => {
+    const map = new Map<string, CodegenSourceInfo>(
+      uploads.map((u) => [u.fileId, { fileName: u.fileName, format: u.format }]),
+    );
+    for (const c of connections) {
+      map.set(c.id, { fileName: c.name, connectionName: c.name });
+    }
+    return map;
+  }, [uploads, connections]);
   const tsCode = useMemo(
     () => generateTypeScriptCode(flow, sources),
     [flow, sources],

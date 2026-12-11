@@ -225,8 +225,19 @@ export type JoinHow = z.infer<typeof JoinHowSchema>;
 
 const nodeBase = { id };
 
+/**
+ * A `source` node references the vault: either an uploaded file (`fileId`)
+ * or a Postgres connection plus SQL query (`connectionId` + `query`).
+ * Credentials for connections live server-side only (see DbConnectionInfo).
+ */
+export const SourceDataSchema = z.union([
+  z.object({ fileId: id }),
+  z.object({ connectionId: id, query: z.string().trim().min(1) }),
+]);
+export type SourceData = z.infer<typeof SourceDataSchema>;
+
 export const FlowNodeSchema = z.discriminatedUnion("type", [
-  z.object({ ...nodeBase, type: z.literal("source"), data: z.object({ fileId: id }) }),
+  z.object({ ...nodeBase, type: z.literal("source"), data: SourceDataSchema }),
   z.object({
     ...nodeBase,
     type: z.literal("filter"),
@@ -346,6 +357,10 @@ export const FlowFileSchema = z.object({
   sources: z
     .array(z.object({ fileId: z.string(), fileName: z.string() }))
     .optional(),
+  /** Postgres connections referenced by source nodes, for id remapping by name on import. */
+  connections: z
+    .array(z.object({ connectionId: z.string(), name: z.string() }))
+    .optional(),
 });
 export type FlowFile = z.infer<typeof FlowFileSchema>;
 
@@ -365,6 +380,34 @@ export {
   generateTypeScriptCode,
 } from "./codegen.js";
 export type { CodegenSourceInfo, CodegenSources } from "./codegen.js";
+
+/**
+ * Public view of a vault database connection. The password never leaves
+ * the server; clients only see that one is stored (`hasPassword`).
+ */
+export interface DbConnectionInfo {
+  id: string;
+  name: string;
+  kind: "postgres";
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  ssl: boolean;
+  hasPassword: boolean;
+}
+
+export const DbConnectionInputSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  host: z.string().trim().min(1),
+  port: z.number().int().min(1).max(65535).default(5432),
+  database: z.string().trim().min(1),
+  user: z.string().trim().min(1),
+  /** Optional on update: omit or empty to keep the stored password. */
+  password: z.string().optional(),
+  ssl: z.boolean().default(false),
+});
+export type DbConnectionInput = z.infer<typeof DbConnectionInputSchema>;
 
 /** Lightweight metadata for a stored upload (no preview rows). */
 export interface FileInfo {

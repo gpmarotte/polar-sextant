@@ -1,0 +1,266 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Flow, FlowNode } from "@polar-sextant/flow";
+import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
+import {
+  createConnection,
+  deleteConnection,
+  fetchPostgresRows,
+  getConnection,
+  listConnections,
+  testConnection,
+  testStoredConnection,
+  updateConnection,
+} from "../src/connections.js";
+import { runFlow } from "../src/flow/engine.js";
+import type { FlowSources } from "../src/flow/engine.js";
+import { FlowError } from "../src/flow/errors.js";
+import { validateFlow } from "../src/flow/validate.js";
+import { frameFromPgRows, frameSchema } from "../src/frames.js";
+
+const dbSource = (id: string, connectionId = "pg1"): FlowNode => ({
+  id,
+  type: "source",
+  data: { connectionId, query: "SELECT order_id, category, price FROM orders" },
+});
+const out = (): FlowNode => ({ id: "out", type: "output", data: {} });
+const flowOf = (nodes: FlowNode[], edges: Flow["edges"]): Flow => ({ version: 1, nodes, edges });
+
+const stubSources = (overrides: Partial<FlowSources> = {}): FlowSources => ({
+  resolveFile: (fileId) => {
+    throw new FlowError(400, `Unknown source file "${fileId}".`);
+  },
+  fetchPostgres: async () => ({
+    rows: [
+      { order_id: 1, category: "fruit", price: 1.5 },
+      { order_id: 2, category: "veg", price: 2.0 },
+    ],
+    fields: [
+      { name: "order_id", dataTypeID: 23 },
+      { name: "category", dataTypeID: 1043 },
+      { name: "price", dataTypeID: 701 },
+    ],
+  }),
+  fileExists: () => false,
+  connectionExists: (id) => id === "pg1",
+  ...overrides,
+});
+
+describe("postgres source validation", () => {
+  it("rejects an unknown connectionId", () => {
+    const flow = flowOf([dbSource("db", "nope"), out()], [{ source: "db", target: "out" }]);
+    expect(() => validateFlow(flow, stubSources())).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "db" }),
+    );
+  });
+
+  it("accepts a known connectionId", () => {
+    const flow = flowOf([dbSource("db"), out()], [{ source: "db", target: "out" }]);
+    expect(() => validateFlow(flow, stubSources())).not.toThrow();
+  });
+});
+
+describe("postgres source execution (stubbed fetcher)", () => {
+  it("materializes query rows into a frame", async () => {
+    const filter: FlowNode = {
+      id: "f",
+      type: "filter",
+      data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+    };
+    const flow = flowOf(
+      [dbSource("db"), filter, out()],
+      [
+        { source: "db", target: "f" },
+        { source: "f", target: "out" },
+      ],
+    );
+    const result = await runFlow(flow, stubSources());
+    expect(result.preview.rows).toEqual([{ order_id: 1, category: "fruit", price: 1.5 }]);
+    expect(result.schema.map((c) => c.name)).toEqual(["order_id", "category", "price"]);
+  });
+
+  it("surfaces fetcher failures as node errors", async () => {
+    const flow = flowOf([dbSource("db"), out()], [{ source: "db", target: "out" }]);
+    const sources = stubSources({
+      fetchPostgres: async () => {
+        throw new Error("connection refused");
+      },
+    });
+    await expect(runFlow(flow, sources)).rejects.toMatchObject({ status: 422, nodeId: "db" });
+  });
+});
+
+describe("frameFromPgRows", () => {
+  it("builds a correctly-typed empty frame from fields", () => {
+    const frame = frameFromPgRows([], [
+      { name: "id", dataTypeID: 20 },
+      { name: "active", dataTypeID: 16 },
+      { name: "price", dataTypeID: 1700 },
+      { name: "day", dataTypeID: 1082 },
+      { name: "label", dataTypeID: 25 },
+    ]);
+    expect(frame.height).toBe(0);
+    expect(frameSchema(frame)).toEqual([
+      { name: "id", dtype: "Int64" },
+      { name: "active", dtype: "Bool" },
+      { name: "price", dtype: "String" },
+      { name: "day", dtype: "String" },
+      { name: "label", dtype: "String" },
+    ]);
+  });
+
+  it("preserves int8 precision via BigInt", () => {
+    const frame = frameFromPgRows([{ big: 9007199254740993n }], [{ name: "big", dataTypeID: 20 }]);
+    const records = frame.toRecords() as Record<string, unknown>[];
+    expect(String(records[0]?.["big"])).toBe("9007199254740993");
+  });
+});
+
+describe("connection vault store", () => {
+  let dir: string;
+  const prevEnv = process.env.POLAR_SEXTANT_DATA_DIR;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "polar-sextant-connections-"));
+    process.env.POLAR_SEXTANT_DATA_DIR = dir;
+  });
+
+  afterAll(async () => {
+    if (prevEnv === undefined) delete process.env.POLAR_SEXTANT_DATA_DIR;
+    else process.env.POLAR_SEXTANT_DATA_DIR = prevEnv;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const input = {
+    name: "Local analytics",
+    host: "127.0.0.1",
+    port: 5432,
+    database: "analytics",
+    user: "analyst",
+    password: "s3cret",
+    ssl: false,
+  };
+
+  it("creates, lists (without password), updates and deletes connections", async () => {
+    const created = await createConnection(input);
+    expect(created.name).toBe("Local analytics");
+    expect(created.hasPassword).toBe(true);
+    expect(created).not.toHaveProperty("password");
+    expect(getConnection(created.id)?.password).toBe("s3cret");
+    expect(listConnections().map((c) => c.id)).toContain(created.id);
+
+    // Empty password on update keeps the stored one.
+    const updated = await updateConnection(created.id, { ...input, name: "Renamed", password: "" });
+    expect(updated.name).toBe("Renamed");
+    expect(getConnection(created.id)?.password).toBe("s3cret");
+
+    const rotated = await updateConnection(created.id, { ...input, password: "new-pass" });
+    expect(rotated.hasPassword).toBe(true);
+    expect(getConnection(created.id)?.password).toBe("new-pass");
+
+    await deleteConnection(created.id);
+    expect(getConnection(created.id)).toBeUndefined();
+    expect(listConnections().map((c) => c.id)).not.toContain(created.id);
+    await expect(deleteConnection(created.id)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("reports unreachable connections without hanging", async () => {
+    await expect(
+      testConnection({ ...input, port: 1, name: "Bad" }),
+    ).rejects.toThrowError(/Connection failed/);
+    await expect(testStoredConnection("missing-id")).rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe("codegen for postgres sources", () => {
+  const flow: Flow = {
+    version: 1,
+    nodes: [dbSource("db1"), out()],
+    edges: [{ source: "db1", target: "out" }],
+  };
+  const sources = new Map([["pg1", { fileName: "Analytics DB", connectionName: "Analytics DB" }]]);
+
+  it("emits a pg client snippet (TS)", () => {
+    const ts = generateTypeScriptCode(flow, sources);
+    expect(ts).toContain('import { Client } from "pg";');
+    expect(ts).toContain("POLAR_SEXTANT_DATABASE_URL");
+    expect(ts).toContain("SELECT order_id, category, price FROM orders");
+    expect(ts).toContain("await pgClient.end();");
+  });
+
+  it("emits read_database_uri (Python)", () => {
+    const py = generatePythonCode(flow, sources);
+    expect(py).toContain("import os");
+    expect(py).toContain("pl.read_database_uri");
+    expect(py).toContain('os.environ["POLAR_SEXTANT_DATABASE_URL"]');
+    expect(py).toContain("connectorx");
+  });
+});
+
+const pgUrl = process.env.POLAR_SEXTANT_TEST_PG_URL;
+
+describe.skipIf(!pgUrl)("postgres integration (live)", () => {
+  it("runs a flow against a real Postgres via the vault store", async () => {
+    const { Pool } = await import("pg");
+    const url = new URL(pgUrl!);
+    const dir = await mkdtemp(join(tmpdir(), "polar-sextant-pg-test-"));
+    process.env.POLAR_SEXTANT_DATA_DIR = dir;
+    const pool = new Pool({ connectionString: pgUrl });
+    let connectionId: string | undefined;
+    try {
+      await pool.query("DROP TABLE IF EXISTS psx_orders");
+      await pool.query(
+        "CREATE TABLE psx_orders (order_id bigint PRIMARY KEY, category text, price numeric)",
+      );
+      await pool.query(
+        "INSERT INTO psx_orders VALUES (1, 'fruit', 1.50), (2, 'veg', 2.00), (3, 'fruit', 3.25)",
+      );
+      const created = await createConnection({
+        name: "Integration PG",
+        host: url.hostname,
+        port: Number(url.port || 5432),
+        database: url.pathname.slice(1),
+        user: decodeURIComponent(url.username),
+        password: decodeURIComponent(url.password),
+        ssl: false,
+      });
+      connectionId = created.id;
+      const sources: FlowSources = {
+        resolveFile: () => {
+          throw new FlowError(400, "no files in this test");
+        },
+        fetchPostgres: (id, query) => fetchPostgresRows(id, query),
+        fileExists: () => false,
+        connectionExists: (id) => id === connectionId,
+      };
+      const flow = flowOf(
+        [
+          {
+            id: "db",
+            type: "source",
+            data: {
+              connectionId: created.id,
+              query: "SELECT order_id, category, price FROM psx_orders ORDER BY order_id",
+            },
+          },
+          out(),
+        ],
+        [{ source: "db", target: "out" }],
+      );
+      const result = await runFlow(flow, sources);
+      expect(result.preview.rows).toEqual([
+        { order_id: 1, category: "fruit", price: "1.50" },
+        { order_id: 2, category: "veg", price: "2.00" },
+        { order_id: 3, category: "fruit", price: "3.25" },
+      ]);
+      await testStoredConnection(created.id);
+    } finally {
+      if (connectionId) await deleteConnection(connectionId).catch(() => undefined);
+      await pool.query("DROP TABLE IF EXISTS psx_orders").catch(() => undefined);
+      await pool.end().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

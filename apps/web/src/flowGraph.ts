@@ -1,6 +1,7 @@
 import type { Node } from "@xyflow/react";
 import type {
   ColumnSchema,
+  DbConnectionInfo,
   FilterCondition,
   FlowNode,
   FlowNodeKind,
@@ -56,6 +57,7 @@ type DataOf<K extends FlowNodeKind> = Extract<FlowNode, { type: K }>["data"];
 export function defaultFlowData(
   kind: FlowNodeKind,
   uploads: FileInfo[],
+  connections: DbConnectionInfo[] = [],
 ): Record<string, unknown> {
   // Defaults follow the most recently uploaded file, not uploads[0]
   // (after a restart the list is rebuilt from disk in arbitrary order).
@@ -64,8 +66,19 @@ export function defaultFlowData(
   const firstNumericCol =
     firstFile?.schema.find((c) => /Int|UInt|Float|Decimal/i.test(c.dtype))?.name ?? firstCol;
   switch (kind) {
-    case "source":
-      return { fileId: firstFile?.fileId ?? "" } satisfies DataOf<"source">;
+    case "source": {
+      if (firstFile) {
+        return { fileId: firstFile.fileId } satisfies DataOf<"source">;
+      }
+      const connection = connections[0];
+      if (connection) {
+        return {
+          connectionId: connection.id,
+          query: "SELECT * FROM my_table",
+        } satisfies DataOf<"source">;
+      }
+      return { fileId: "" } satisfies DataOf<"source">;
+    }
     case "filter":
       return {
         conditions: [{ column: firstCol, op: "eq", value: "" }],
@@ -158,10 +171,18 @@ export function summarizeFlowData(
   kind: FlowNodeKind,
   data: Record<string, unknown>,
   uploadsById: ReadonlyMap<string, FileInfo>,
+  connectionsById?: ReadonlyMap<string, DbConnectionInfo>,
 ): string {
   switch (kind) {
     case "source": {
-      const fileId = String((data as DataOf<"source">).fileId ?? "");
+      const sourceData = data as DataOf<"source">;
+      if ("connectionId" in sourceData) {
+        const name =
+          connectionsById?.get(sourceData.connectionId)?.name ??
+          sourceData.connectionId.slice(0, 8) + "…";
+        return `Postgres · ${name} · ${sourceData.query}`;
+      }
+      const fileId = sourceData.fileId;
       return uploadsById.get(fileId)?.fileName ?? (fileId ? fileId.slice(0, 8) + "…" : "(no file)");
     }
     case "filter": {

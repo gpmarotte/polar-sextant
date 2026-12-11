@@ -9,12 +9,14 @@ import {
   Stack,
   Switch,
   Text,
+  Textarea,
   TextInput,
 } from "@mantine/core";
 import type {
   AggFn,
   BinaryOp,
   CastDtype,
+  DbConnectionInfo,
   DerivedColumn,
   FilterCondition,
   FilterOp,
@@ -29,6 +31,7 @@ import { KIND_META } from "./flowGraph";
 export interface NodeInspectorProps {
   node: GraphNode;
   uploads: FileInfo[];
+  connections: DbConnectionInfo[];
   /** Column names available at this node's input (for pickers). */
   columnNames: string[];
   onApply: (nodeId: string, flowData: Record<string, unknown>) => void;
@@ -775,28 +778,72 @@ function LimitForm({
 function SourceForm({
   initial,
   uploads,
+  connections,
   onApply,
 }: {
   initial: DataOf<"source">;
   uploads: FileInfo[];
+  connections: DbConnectionInfo[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [fileId, setFileId] = useState(initial.fileId ?? "");
-  if (uploads.length === 0) {
-    return <Text size="sm">Upload a file first (left panel), then pick it here.</Text>;
+  const initialKey =
+    "connectionId" in initial ? `pg:${initial.connectionId}` : `file:${initial.fileId}`;
+  const [entryKey, setEntryKey] = useState(initialKey);
+  const [query, setQuery] = useState(
+    "connectionId" in initial ? initial.query : "SELECT * FROM my_table",
+  );
+  if (uploads.length === 0 && connections.length === 0) {
+    return (
+      <Text size="sm">
+        Upload a file or add a database connection in the Sources vault (left
+        panel) first.
+      </Text>
+    );
   }
+  const known =
+    uploads.some((u) => `file:${u.fileId}` === entryKey) ||
+    connections.some((c) => `pg:${c.id}` === entryKey);
+  const isPg = entryKey.startsWith("pg:");
   return (
     <Stack gap="sm">
       <Select
-        label="Uploaded file"
-        data={uploads.map((u) => ({
-          value: u.fileId,
-          label: `${u.fileName} (${u.shape.rows}×${u.shape.columns})`,
-        }))}
-        value={fileId || null}
-        onChange={(v) => setFileId(v ?? "")}
+        label="Vault entry"
+        placeholder="Pick a file or connection"
+        data={[
+          {
+            group: "Files",
+            items: uploads.map((u) => ({
+              value: `file:${u.fileId}`,
+              label: `${u.fileName} (${u.shape.rows}×${u.shape.columns})`,
+            })),
+          },
+          {
+            group: "Postgres",
+            items: connections.map((c) => ({
+              value: `pg:${c.id}`,
+              label: `${c.name} (${c.user}@${c.host}:${c.port}/${c.database})`,
+            })),
+          },
+        ]}
+        value={known ? entryKey : null}
+        onChange={(v) => setEntryKey(v ?? "")}
       />
-      <ApplyButton onClick={() => onApply({ fileId })} />
+      {isPg && (
+        <Textarea
+          label="SQL query"
+          autosize
+          minRows={3}
+          value={query}
+          onChange={(e) => setQuery(e.currentTarget.value)}
+        />
+      )}
+      <ApplyButton
+        onClick={() =>
+          isPg
+            ? onApply({ connectionId: entryKey.slice(3), query: query.trim() })
+            : onApply({ fileId: entryKey.slice(5) })
+        }
+      />
     </Stack>
   );
 }
@@ -804,6 +851,7 @@ function SourceForm({
 export function NodeInspector({
   node,
   uploads,
+  connections,
   columnNames,
   onApply,
   onPreview,
@@ -824,7 +872,12 @@ export function NodeInspector({
       </Group>
 
       {kind === "source" && (
-        <SourceForm initial={flowData as DataOf<"source">} uploads={uploads} onApply={apply} />
+        <SourceForm
+          initial={flowData as DataOf<"source">}
+          uploads={uploads}
+          connections={connections}
+          onApply={apply}
+        />
       )}
       {kind === "filter" && (
         <FilterForm initial={flowData as DataOf<"filter">} columnNames={columnNames} onApply={apply} />

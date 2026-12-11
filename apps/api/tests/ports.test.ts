@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Flow, FlowNode } from "@polar-sextant/flow";
 import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
 import { runFlow } from "../src/flow/engine.js";
-import type { SourceResolver } from "../src/flow/engine.js";
+import type { FlowSources } from "../src/flow/engine.js";
 import { FlowError } from "../src/flow/errors.js";
 import { validateFlow } from "../src/flow/validate.js";
 
@@ -23,8 +23,7 @@ const CUSTOMERS_CSV = `customer_id,name
 `;
 
 let dir: string;
-let resolver: SourceResolver;
-let sourceExists: (fileId: string) => boolean;
+let sources: FlowSources;
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "polar-sextant-ports-"));
@@ -36,12 +35,18 @@ beforeAll(async () => {
     ["orders", { path: ordersPath, format: "csv" }],
     ["customers", { path: customersPath, format: "csv" }],
   ]);
-  resolver = (fileId) => {
-    const found = files.get(fileId);
-    if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
-    return found;
+  sources = {
+    resolveFile: (fileId) => {
+      const found = files.get(fileId);
+      if (!found) throw new FlowError(400, `Unknown source file "${fileId}".`);
+      return found;
+    },
+    fetchPostgres: async () => {
+      throw new Error("Postgres is not available in this test harness.");
+    },
+    fileExists: (fileId) => files.has(fileId),
+    connectionExists: () => false,
   };
-  sourceExists = (fileId) => files.has(fileId);
 });
 
 afterAll(async () => {
@@ -77,7 +82,7 @@ describe("port validation", () => {
     );
     // s.out (table) -> f.voidIn (void) mismatches and must be rejected
     // before the (valid) void->void edge is even considered.
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(/port types must match/);
+    expect(() => validateFlow(flow, sources)).toThrowError(/port types must match/);
   });
 
   it("accepts void -> void dependency edges", () => {
@@ -94,7 +99,7 @@ describe("port validation", () => {
         { source: "f", target: "out" },
       ],
     );
-    expect(() => validateFlow(flow, sourceExists)).not.toThrow();
+    expect(() => validateFlow(flow, sources)).not.toThrow();
   });
 
   it("rejects unknown source ports", () => {
@@ -102,7 +107,7 @@ describe("port validation", () => {
       [src("s", "orders"), out()],
       [{ source: "s", target: "out", sourceHandle: "bogus" }],
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "s" }),
     );
   });
@@ -115,7 +120,7 @@ describe("port validation", () => {
         { source: "u", target: "out" },
       ],
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(
+    expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "u" }),
     );
   });
@@ -141,7 +146,7 @@ describe("port validation", () => {
         { source: "b", target: "a", targetHandle: "voidIn", sourceHandle: "voidOut" },
       ],
     );
-    expect(() => validateFlow(flow, sourceExists)).toThrowError(/cycle/);
+    expect(() => validateFlow(flow, sources)).toThrowError(/cycle/);
   });
 });
 
@@ -154,7 +159,7 @@ describe("split execution", () => {
         { source: "sp", target: "out", sourceHandle: "matching" },
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows.map((r) => r["order_id"])).toEqual([1, 3]);
   });
 
@@ -166,7 +171,7 @@ describe("split execution", () => {
         { source: "sp", target: "out", sourceHandle: "rest" },
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows.map((r) => r["order_id"])).toEqual([2, 4]);
   });
 });
@@ -181,7 +186,7 @@ describe("union execution", () => {
         { source: "u", target: "out" },
       ],
     );
-    const result = await runFlow(flow, resolver, sourceExists);
+    const result = await runFlow(flow, sources);
     expect(result.preview.rows).toHaveLength(8);
     expect(result.totalRows).toBe(8);
   });
@@ -200,7 +205,7 @@ describe("union execution", () => {
         { source: "u", target: "out" },
       ],
     );
-    await expect(runFlow(flow, resolver, sourceExists)).rejects.toMatchObject({
+    await expect(runFlow(flow, sources)).rejects.toMatchObject({
       status: 422,
       nodeId: "u",
     });

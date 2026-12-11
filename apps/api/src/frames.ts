@@ -47,6 +47,65 @@ export async function readFrame(path: string, format: FileFormat): Promise<Frame
   }
 }
 
+export interface PgFieldInfo {
+  name: string;
+  dataTypeID: number;
+}
+
+/**
+ * Build a Polars frame from Postgres query results, column-wise from the
+ * driver-reported fields so the schema is correct even for zero rows
+ * (and when leading values are null). Type policy (v1): integers →
+ * Int64 (int8 arrives as BigInt via the pg type parser), floats →
+ * Float64, timestamps → Datetime(ms); everything else (text, numeric,
+ * date, uuid, json) stays String — precision-safe for numeric, and
+ * castable downstream with a `cast` expression. Duplicate result column
+ * names collapse (Polars frames cannot hold duplicates anyway).
+ */
+export function frameFromPgRows(rows: Record<string, unknown>[], fields: PgFieldInfo[]): Frame {
+  const columns: Record<string, unknown> = {};
+  for (const field of fields) {
+    const values = rows.map((row) => {
+      const value = row[field.name];
+      if (value === null || value === undefined) return null;
+      if (field.dataTypeID === 1082 && value instanceof Date) {
+        return value.toISOString().slice(0, 10);
+      }
+      if (typeof value === "object" && !(value instanceof Date) && !(value instanceof Uint8Array)) {
+        return JSON.stringify(value);
+      }
+      return value;
+    });
+    columns[field.name] = pgSeries(field.name, values, field.dataTypeID);
+  }
+  return pl.DataFrame(columns) as Frame;
+}
+
+function pgSeries(name: string, values: unknown[], oid: number): unknown {
+  // Explicit dtypes only for empty/all-null columns (schema must still be
+  // right); with values present, let the binding infer — passing Int64
+  // explicitly alongside BigInt values silently yields nulls in
+  // nodejs-polars 0.26.2, while inference preserves them exactly.
+  const allNull = values.every((v) => v === null);
+  if (!allNull) return pl.Series(name, values);
+  switch (oid) {
+    case 16: // bool
+      return pl.Series(name, values, pl.Bool);
+    case 20: // int8
+    case 21: // int2
+    case 23: // int4
+      return pl.Series(name, values, pl.Int64);
+    case 700: // float4
+    case 701: // float8
+      return pl.Series(name, values, pl.Float64);
+    case 1114: // timestamp
+    case 1184: // timestamptz
+      return pl.Series(name, values, pl.Datetime("ms"));
+    default:
+      return pl.Series(name, values, pl.String);
+  }
+}
+
 /** `DataType(Float64)` → `Float64` (complex types keep their parameters). */
 export function cleanDtype(dtype: unknown): string {
   const raw = String(dtype);

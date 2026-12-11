@@ -164,6 +164,13 @@ export async function saveUpload(input: {
   }
 }
 
+export async function deleteStoredFile(fileId: string): Promise<void> {
+  const stored = registry.get(fileId);
+  if (!stored) throw new HttpError(404, `Unknown file: ${fileId}`);
+  registry.delete(fileId);
+  await unlink(stored.path).catch(() => undefined);
+}
+
 export async function getFileInfo(fileId: string) {
   const stored = registry.get(fileId);
   if (!stored) throw new HttpError(404, `Unknown file: ${fileId}`);

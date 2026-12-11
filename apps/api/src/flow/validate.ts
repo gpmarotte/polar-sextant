@@ -35,14 +35,17 @@ function duplicates(values: string[]): string | undefined {
  * `PORTS`), exactly one output, acyclicity, every node connected upstream
  * of the output, and known source files.
  *
- * `sourceExists` resolves `source` node fileIds (upload registry in prod).
+ * `sources` resolves `source` node vault references (upload registry and
+ * connection vault in prod).
  * Column-level checks that need a frame are left to execution, where they
  * surface attributed to the failing node.
  */
-export function validateFlow(
-  flow: Flow,
-  sourceExists: (fileId: string) => boolean,
-): ValidatedFlow {
+export interface SourceChecks {
+  fileExists: (fileId: string) => boolean;
+  connectionExists: (connectionId: string) => boolean;
+}
+
+export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
   const nodeById = new Map<string, FlowNode>();
   for (const node of flow.nodes) {
     if (nodeById.has(node.id)) {
@@ -131,10 +134,21 @@ export function validateFlow(
   }
 
   for (const node of flow.nodes) {
-    if (node.type === "source" && !sourceExists(node.data.fileId)) {
+    if (node.type === "source" && "fileId" in node.data && !sources.fileExists(node.data.fileId)) {
       throw new FlowError(
         400,
         `Source node "${node.id}" references unknown file "${node.data.fileId}" (upload it again).`,
+        node.id,
+      );
+    }
+    if (
+      node.type === "source" &&
+      "connectionId" in node.data &&
+      !sources.connectionExists(node.data.connectionId)
+    ) {
+      throw new FlowError(
+        400,
+        `Source node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
         node.id,
       );
     }

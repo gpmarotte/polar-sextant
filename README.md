@@ -62,6 +62,14 @@ minimum app width.
 - Persistence: flows save/load via JSON file store under `data/flows/`
   (`POST/GET/PUT/DELETE /api/flows`, header name + Save/Saved flows
   library in the UI, positions preserved, “Unsaved changes” badge).
+- Sources vault: the left panel (`Sources vault`) manages both uploaded
+  files and Postgres connections (`/api/connections` CRUD + test endpoints;
+  records stored server-side under `data/connections/`, passwords never
+  sent to the client). A `source` node references either `{fileId}` or
+  `{connectionId, query}`; queries execute via `pg` and materialize into
+  Polars frames (int8 exact via BigInt; numeric/date kept textual in v1).
+  Generated TS uses `pg`, generated Python uses native `read_database_uri`
+  (connectorx); both take the DSN from `POLAR_SEXTANT_DATABASE_URL`.
 - `withColumn` expressions: derived columns from a closed expression set
   (copy column, literal, binary `+ − × ÷` over column/literal operands,
   cast to Int64/UInt64/Float64/String/Bool/Date) — executed by the engine,
