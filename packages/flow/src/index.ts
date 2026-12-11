@@ -5,7 +5,9 @@
  * so the graph editor and the executor always agree on the contract.
  *
  * MVP node catalog: source / filter / select / withColumn / sort /
- * groupBy / join / union / split / limit / output. `withColumn` expressions
+ * groupBy / join / union / split / and / or / xor / not / limit / output.
+ * The logic kinds are pure control nodes over boolean `void` dependency
+ * signals. `withColumn` expressions
  * are a small closed set (column, literal, binary arithmetic, cast) — no
  * arbitrary code. Nodes connect through typed ports (see `PORTS` below):
  * table/series/scalar data ports plus void dependency ports.
@@ -54,6 +56,10 @@ export const FLOW_NODE_KINDS = [
   "join",
   "union",
   "split",
+  "and",
+  "or",
+  "xor",
+  "not",
   "limit",
   "output",
 ] as const;
@@ -77,35 +83,48 @@ const voidOut: PortDef = { id: "voidOut", type: "void" };
  * rendering (web), connection validation (API), and engine wiring.
  * Data ports of the same type connect; `void` ports carry ordering
  * dependencies only. Legacy edges without `sourceHandle` resolve to the
- * node's `out` port.
+ * node's `out` port. Array order is the top-to-bottom handle order on
+ * the node card, with the `void` dependency port always first.
  */
 export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[] }> = {
-  source: { inputs: [], outputs: [tableOut("out"), voidOut] },
-  filter: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
-  select: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
-  withColumn: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
-  sort: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
-  groupBy: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  source: { inputs: [], outputs: [voidOut, tableOut("out")] },
+  filter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  select: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  withColumn: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  sort: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  groupBy: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   join: {
-    inputs: [tableIn("main"), tableIn("right"), voidIn],
-    outputs: [tableOut("out"), voidOut],
+    inputs: [voidIn, tableIn("main"), tableIn("right")],
+    outputs: [voidOut, tableOut("out")],
   },
   union: {
-    inputs: [tableIn("main"), tableIn("right"), voidIn],
-    outputs: [tableOut("out"), voidOut],
+    inputs: [voidIn, tableIn("main"), tableIn("right")],
+    outputs: [voidOut, tableOut("out")],
   },
   split: {
-    inputs: [tableIn("main"), voidIn],
-    outputs: [tableOut("matching"), tableOut("rest"), voidOut],
+    inputs: [voidIn, tableIn("main")],
+    outputs: [voidOut, tableOut("matching"), tableOut("rest")],
   },
-  limit: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
-  output: { inputs: [tableIn("main"), voidIn], outputs: [] },
+  and: { inputs: [voidIn], outputs: [voidOut] },
+  or: { inputs: [voidIn], outputs: [voidOut] },
+  xor: { inputs: [voidIn], outputs: [voidOut] },
+  not: { inputs: [voidIn], outputs: [voidOut] },
+  limit: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  output: { inputs: [voidIn, tableIn("main")], outputs: [] },
 };
 
 /** The output port an edge without `sourceHandle` intends (or undefined if ambiguous/absent). */
 export function defaultSourcePort(kind: FlowNodeKind): PortDef | undefined {
   const outputs = PORTS[kind].outputs;
   return outputs.find((p) => p.id === "out");
+}
+
+/** Boolean logic kinds — pure control nodes (void ports only, no data frame). */
+export const LOGIC_NODE_KINDS = ["and", "or", "xor", "not"] as const;
+export type LogicNodeKind = (typeof LOGIC_NODE_KINDS)[number];
+
+export function isLogicKind(kind: FlowNodeKind): kind is LogicNodeKind {
+  return (LOGIC_NODE_KINDS as readonly string[]).includes(kind);
 }
 
 export type FlowNodeKind = (typeof FLOW_NODE_KINDS)[number];
@@ -253,6 +272,26 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     ...nodeBase,
+    type: z.literal("and"),
+    data: z.object({}).default({}),
+  }),
+  z.object({
+    ...nodeBase,
+    type: z.literal("or"),
+    data: z.object({}).default({}),
+  }),
+  z.object({
+    ...nodeBase,
+    type: z.literal("xor"),
+    data: z.object({}).default({}),
+  }),
+  z.object({
+    ...nodeBase,
+    type: z.literal("not"),
+    data: z.object({}).default({}),
+  }),
+  z.object({
+    ...nodeBase,
     type: z.literal("limit"),
     data: z.object({ n: z.number().int().positive().max(10_000_000) }),
   }),
@@ -268,6 +307,10 @@ export type GroupByNode = Extract<FlowNode, { type: "groupBy" }>;
 export type JoinNode = Extract<FlowNode, { type: "join" }>;
 export type UnionNode = Extract<FlowNode, { type: "union" }>;
 export type SplitNode = Extract<FlowNode, { type: "split" }>;
+export type AndNode = Extract<FlowNode, { type: "and" }>;
+export type OrNode = Extract<FlowNode, { type: "or" }>;
+export type XorNode = Extract<FlowNode, { type: "xor" }>;
+export type NotNode = Extract<FlowNode, { type: "not" }>;
 export type LimitNode = Extract<FlowNode, { type: "limit" }>;
 export type OutputNode = Extract<FlowNode, { type: "output" }>;
 
@@ -371,6 +414,14 @@ export interface RunResponse {
   schema: ColumnSchema[];
   /** Schema of every node on the path to the previewed node, keyed by node id. */
   nodeSchemas: Record<string, ColumnSchema[]>;
+  /**
+   * Boolean dependency signal emitted by every built node (its `voidOut`
+   * value), keyed by node id. Normal nodes emit `true` iff they built
+   * successfully and all incoming dependency signals were active; logic
+   * nodes fold their inputs. Nodes on void-only branches that fail emit
+   * `false` instead of aborting the run.
+   */
+  signals: Record<string, boolean>;
   /** True when the full frame has more rows than the preview. */
   truncated: boolean;
   totalRows?: number;

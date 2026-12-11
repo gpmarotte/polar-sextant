@@ -236,7 +236,8 @@ function SplitForm({
     <Stack gap="sm">
       <Text size="xs" c="dimmed">
         Rows matching all conditions go to the <b>matching</b> output (top
-        right handle); the rest go to <b>rest</b> (bottom right handle).
+        table handle on the right); the rest go to <b>rest</b> (bottom table
+        handle on the right).
       </Text>
       <ConditionsEditor drafts={drafts} onChange={setDrafts} columnNames={columnNames} />
       <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
@@ -841,6 +842,21 @@ export function NodeInspector({
         <Text size="sm" c="dimmed">
           Concatenates both table inputs (left = main, lower-left = right).
           Schemas must match. Chain unions for more than two inputs.
+        </Text>
+      )}
+      {(kind === "and" || kind === "or" || kind === "xor" || kind === "not") && (
+        <Text size="sm" c="dimmed">
+          Pure logic gate over dependency (green arrow) signals — no data
+          frame.{" "}
+          {kind === "and" && "Active only when every incoming signal is active."}
+          {kind === "or" && "Active when at least one incoming signal is active."}
+          {kind === "xor" && "Active when an odd number of incoming signals are active."}
+          {kind === "not" && "Active when its single incoming signal is inactive."}{" "}
+          {typeof node.data.signalOut === "boolean" && (
+            <>
+              Last run: <b>{node.data.signalOut ? "active" : "inactive"}</b>.
+            </>
+          )}
         </Text>
       )}
       {kind === "sort" && (

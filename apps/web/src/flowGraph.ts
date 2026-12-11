@@ -16,6 +16,10 @@ export interface GraphNodeData {
   schema?: ColumnSchema[];
   /** True when the last run failed at this node. */
   hasError?: boolean;
+  /** Dependency signal on this node's void input(s) from the last run (AND of sources). */
+  signalIn?: boolean;
+  /** Dependency signal emitted on this node's void output from the last run. */
+  signalOut?: boolean;
   /** Display name for source nodes (the uploaded file's name). */
   fileLabel?: string;
 }
@@ -32,6 +36,10 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   join: { label: "Join", color: "cyan" },
   union: { label: "Union", color: "lime" },
   split: { label: "Split", color: "yellow" },
+  and: { label: "And", color: "indigo" },
+  or: { label: "Or", color: "violet" },
+  xor: { label: "Xor", color: "grape" },
+  not: { label: "Not", color: "red" },
   limit: { label: "Limit", color: "gray" },
   output: { label: "Output", color: "green" },
 };
@@ -93,6 +101,11 @@ export function defaultFlowData(
       return {
         conditions: [{ column: firstCol, op: "eq", value: "" }],
       } satisfies DataOf<"split">;
+    case "and":
+    case "or":
+    case "xor":
+    case "not":
+      return {} satisfies DataOf<typeof kind & ("and" | "or" | "xor" | "not")>;
     case "limit":
       return { n: 100 } satisfies DataOf<"limit">;
     case "output":
@@ -190,6 +203,14 @@ export function summarizeFlowData(
         .join("  AND  ");
       return `matching: ${text}`;
     }
+    case "and":
+      return "all inputs active";
+    case "or":
+      return "any input active";
+    case "xor":
+      return "odd inputs active";
+    case "not":
+      return "inverts its input";
     case "limit":
       return `${(data as DataOf<"limit">).n ?? 0} rows`;
     case "output":

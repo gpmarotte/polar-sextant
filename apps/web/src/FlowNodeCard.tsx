@@ -1,6 +1,8 @@
 import { Badge, Group, Text } from "@mantine/core";
 import { Handle, Position } from "@xyflow/react";
 import type { NodeProps } from "@xyflow/react";
+import { Icon123, IconArrowRight, IconChartLine, IconTable } from "@tabler/icons-react";
+import type { TablerIcon } from "@tabler/icons-react";
 import { PORTS } from "@polar-sextant/flow";
 import type { FileInfo, PortDef, PortType } from "@polar-sextant/flow";
 import type { GraphNode } from "./flowGraph";
@@ -10,9 +12,16 @@ const EMPTY_UPLOADS = new Map<string, FileInfo>();
 
 const PORT_COLORS: Record<PortType, string> = {
   table: "#228be6",
-  series: "#40c233",
-  scalar: "#fab005",
-  void: "transparent",
+  series: "#7048e8",
+  scalar: "#f08c00",
+  void: "#2f9e44",
+};
+
+const PORT_ICONS: Record<PortType, TablerIcon> = {
+  table: IconTable,
+  series: IconChartLine,
+  scalar: Icon123,
+  void: IconArrowRight,
 };
 
 function stackedTop(index: number, count: number): string {
@@ -21,14 +30,55 @@ function stackedTop(index: number, count: number): string {
   return `${20 + index * (60 / (count - 1))}%`;
 }
 
-function handleStyle(port: PortDef, top: string): React.CSSProperties {
+function handleStyle(
+  port: PortDef,
+  top: string,
+  voidActive?: boolean,
+): React.CSSProperties {
+  const inactiveVoid = port.type === "void" && voidActive === false;
   return {
     top,
-    width: 9,
-    height: 9,
-    background: PORT_COLORS[port.type],
-    border: `2px solid ${port.type === "void" ? "var(--mantine-color-gray-5)" : "var(--mantine-color-body)"}`,
+    width: 18,
+    height: 18,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: "50%",
+    background: inactiveVoid ? "var(--mantine-color-body)" : PORT_COLORS[port.type],
+    border: `2px solid ${inactiveVoid ? "var(--mantine-color-gray-5)" : "var(--mantine-color-body)"}`,
+    color: inactiveVoid ? "var(--mantine-color-gray-5)" : "#fff",
   };
+}
+
+function PortHandle({
+  port,
+  side,
+  top,
+  voidActive,
+}: {
+  port: PortDef;
+  side: "input" | "output";
+  top: string;
+  /** Last-run dependency signal for this port (void ports only). */
+  voidActive?: boolean;
+}) {
+  const Icon = PORT_ICONS[port.type];
+  const title =
+    port.type === "void" && voidActive !== undefined
+      ? `${port.id}: ${port.type} (${voidActive ? "active" : "inactive"})`
+      : `${port.id}: ${port.type}`;
+  return (
+    <Handle
+      type={side === "input" ? "target" : "source"}
+      position={side === "input" ? Position.Left : Position.Right}
+      id={port.id}
+      isConnectable
+      title={title}
+      style={handleStyle(port, top, voidActive)}
+    >
+      <Icon size={11} stroke={2.5} />
+    </Handle>
+  );
 }
 
 /** Canvas node card: kind badge, config summary, port handles, last-run schema chips. */
@@ -41,10 +91,6 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
       : "var(--mantine-color-gray-4)";
 
   const defs = PORTS[data.kind];
-  const dataInputs = defs.inputs.filter((p) => p.type !== "void");
-  const dataOutputs = defs.outputs.filter((p) => p.type !== "void");
-  const voidIn = defs.inputs.find((p) => p.id === "voidIn");
-  const voidOut = defs.outputs.find((p) => p.id === "voidOut");
 
   return (
     <div
@@ -57,25 +103,13 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
         boxShadow: selected ? "0 4px 16px rgb(0 0 0 / 18%)" : "0 2px 8px rgb(0 0 0 / 10%)",
       }}
     >
-      {voidIn && (
-        <Handle
-          type="target"
-          position={Position.Top}
-          id={voidIn.id}
-          isConnectable
-          title={`${voidIn.id}: ${voidIn.type}`}
-          style={handleStyle(voidIn, "50%")}
-        />
-      )}
-      {dataInputs.map((port, i) => (
-        <Handle
+      {defs.inputs.map((port, i) => (
+        <PortHandle
           key={port.id}
-          type="target"
-          position={Position.Left}
-          id={port.id}
-          isConnectable
-          title={`${port.id}: ${port.type}`}
-          style={handleStyle(port, stackedTop(i, dataInputs.length))}
+          port={port}
+          side="input"
+          top={stackedTop(i, defs.inputs.length)}
+          voidActive={port.type === "void" ? data.signalIn : undefined}
         />
       ))}
       <Group gap="xs" wrap="nowrap">
@@ -107,27 +141,15 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
           )}
         </Group>
       )}
-      {dataOutputs.map((port, i) => (
-        <Handle
+      {defs.outputs.map((port, i) => (
+        <PortHandle
           key={port.id}
-          type="source"
-          position={Position.Right}
-          id={port.id}
-          isConnectable
-          title={`${port.id}: ${port.type}`}
-          style={handleStyle(port, stackedTop(i, dataOutputs.length))}
+          port={port}
+          side="output"
+          top={stackedTop(i, defs.outputs.length)}
+          voidActive={port.type === "void" ? data.signalOut : undefined}
         />
       ))}
-      {voidOut && (
-        <Handle
-          type="source"
-          position={Position.Bottom}
-          id={voidOut.id}
-          isConnectable
-          title={`${voidOut.id}: ${voidOut.type}`}
-          style={handleStyle(voidOut, "50%")}
-        />
-      )}
     </div>
   );
 }

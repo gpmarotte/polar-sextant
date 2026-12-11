@@ -157,6 +157,24 @@ export function validateFlow(
       }
     }
 
+    if (node.type === "and" || node.type === "or" || node.type === "xor" || node.type === "not") {
+      const count = incomingPortCounts.get(`${node.id}#voidIn`) ?? 0;
+      if (node.type === "not" && count !== 1) {
+        throw new FlowError(
+          400,
+          `Not node "${node.id}" needs exactly one incoming dependency edge, found ${count}.`,
+          node.id,
+        );
+      }
+      if (node.type !== "not" && count === 0) {
+        throw new FlowError(
+          400,
+          `Logic node "${node.id}" (${node.type}) needs at least one incoming dependency edge.`,
+          node.id,
+        );
+      }
+    }
+
     if (node.type === "join") {
       const dupKey = duplicates(node.data.on);
       if (dupKey) {

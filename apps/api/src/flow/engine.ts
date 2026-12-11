@@ -10,6 +10,8 @@ import type {
   Operand,
   RunResponse,
 } from "@polar-sextant/flow";
+import { PORTS, isLogicKind } from "@polar-sextant/flow";
+import type { LogicNodeKind } from "@polar-sextant/flow";
 import { clampPreviewLimit, frameSchema, previewFromRecords, readFrame } from "../frames.js";
 import type { Frame } from "../frames.js";
 import { FlowError } from "./errors.js";
@@ -140,6 +142,22 @@ interface BuiltFrames {
   /** Frames keyed by `${nodeId}#${outputPortId}` (table ports only). */
   frames: Map<string, LazyFrame>;
   nodeSchemas: Record<string, ColumnSchema[]>;
+  /** Boolean dependency signal emitted by each built node, keyed by node id. */
+  signals: Record<string, boolean>;
+}
+
+/** Fold a logic node's incoming dependency signals. */
+function logicSignal(kind: LogicNodeKind, inputs: boolean[]): boolean {
+  switch (kind) {
+    case "and":
+      return inputs.every(Boolean);
+    case "or":
+      return inputs.some(Boolean);
+    case "xor":
+      return inputs.reduce((acc, v) => acc !== v, false);
+    case "not":
+      return !inputs[0];
+  }
 }
 
 function predicateOf(conditions: FilterCondition[]): Expr {
@@ -152,8 +170,20 @@ function predicateOf(conditions: FilterCondition[]): Expr {
  * `limit(0).collect()` as it is built: nodejs-polars has no
  * `collectSchema()`, so this is also how per-node schemas (with dtypes)
  * are obtained — and it attributes plan errors (unknown column, type
- * mismatch…) to the node that caused them. Void edges contribute their
- * source nodes to the ancestor set (built/validated) but carry no frame.
+ * mismatch…) to the node that caused them.
+ *
+ * Void (dependency) edges carry a boolean signal instead of a frame: a
+ * normal node's signal is `true` iff it built successfully and every
+ * incoming dependency signal was active; logic nodes fold their inputs.
+ * A failure in a node the target needs only through void edges (a
+ * "void-only branch") yields signal `false` rather than aborting the
+ * run; failures on the data path still throw, attributed to the node.
+ * A normal node with an inactive incoming signal still builds (and
+ * validates) its frame but emits `false`. In full-run mode (target is
+ * the output node — flow runs and exports) such a node contributes no
+ * rows downstream: its frames are replaced with `limit(0)` versions
+ * (schemas intact). Per-node previews always see the frame the node
+ * would produce, inactive or not.
  */
 async function buildFrames(
   validated: ValidatedFlow,
@@ -174,8 +204,38 @@ async function buildFrames(
     }
   }
 
+  // Nodes whose frames the target actually needs: reachable from the
+  // target through data edges only (target included). Any other ancestor
+  // contributes only a dependency signal.
+  const dataAncestors = new Set<string>([targetNodeId]);
+  const dataStack = [targetNodeId];
+  while (dataStack.length > 0) {
+    const id = dataStack.pop()!;
+    const owner = nodeById.get(id)!;
+    for (const edge of incoming.get(id)!) {
+      const port = PORTS[owner.type].inputs.find(
+        (p) => p.id === (edge.targetHandle ?? "main"),
+      );
+      if (port?.type === "void") continue;
+      if (!dataAncestors.has(edge.source)) {
+        dataAncestors.add(edge.source);
+        dataStack.push(edge.source);
+      }
+    }
+  }
+
+  // Full-run mode (targeting the output node) vs per-node preview:
+  // inactive nodes suppress their output only in full-run mode.
+  const runMode = targetNodeId === validated.outputId;
+
   const frames = new Map<string, LazyFrame>();
   const nodeSchemas: Record<string, ColumnSchema[]> = {};
+  const signals: Record<string, boolean> = {};
+  const voidSignalIn = (nodeId: string): boolean[] =>
+    incoming
+      .get(nodeId)!
+      .filter((e) => e.targetHandle === "voidIn")
+      .map((e) => signals[e.source] ?? false);
   const frameOfPort = (nodeId: string, portId: string): LazyFrame =>
     frames.get(`${nodeId}#${portId}`)!;
 
@@ -187,6 +247,11 @@ async function buildFrames(
     const rightEdge = edges.find((e) => e.targetHandle === "right");
     const mainInput = (): LazyFrame => frameOfPort(mainEdge!.source, mainEdge!.sourceHandle ?? "out");
     const rightInput = (): LazyFrame => frameOfPort(rightEdge!.source, rightEdge!.sourceHandle ?? "out");
+
+    if (isLogicKind(node.type)) {
+      signals[nodeId] = logicSignal(node.type, voidSignalIn(nodeId));
+      continue;
+    }
 
     try {
       const produced: Array<[string, LazyFrame]> = [];
@@ -270,13 +335,28 @@ async function buildFrames(
         frames.set(`${nodeId}#${portId}`, lf);
       }
       if (primarySchema) nodeSchemas[nodeId] = primarySchema;
+      const depSignals = voidSignalIn(nodeId);
+      signals[nodeId] = depSignals.every(Boolean);
+      if (runMode && depSignals.some((s) => !s)) {
+        for (const [portId, lf] of produced) {
+          frames.set(`${nodeId}#${portId}`, lf.limit(0));
+        }
+      }
     } catch (err) {
-      if (err instanceof FlowError) throw err;
-      throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
+      // Drop any frames produced before the failure so descendants cannot
+      // consume a half-built node's output.
+      for (const key of [...frames.keys()]) {
+        if (key.startsWith(`${nodeId}#`)) frames.delete(key);
+      }
+      if (dataAncestors.has(nodeId)) {
+        if (err instanceof FlowError) throw err;
+        throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
+      }
+      signals[nodeId] = false;
     }
   }
 
-  return { frames, nodeSchemas };
+  return { frames, nodeSchemas, signals };
 }
 
 /** The frame to preview/collect for a node: its `out` (or `matching`) port, resolving output pass-through. */
@@ -286,6 +366,7 @@ function frameForPreview(
   nodeId: string,
 ): LazyFrame {
   const node = validated.nodeById.get(nodeId)!;
+  if (isLogicKind(node.type)) return pl.DataFrame({}).lazy();
   if (node.type === "output") {
     const mainEdge = validated.edges.find(
       (e) => e.target === nodeId && e.targetHandle === "main",
@@ -308,7 +389,11 @@ export async function executeValidatedFlow(
     throw new FlowError(400, `Unknown node "${previewedNodeId}".`, previewedNodeId);
   }
 
-  const { frames, nodeSchemas } = await buildFrames(validated, resolveSource, previewedNodeId);
+  const { frames, nodeSchemas, signals } = await buildFrames(
+    validated,
+    resolveSource,
+    previewedNodeId,
+  );
   const previewedLf = frameForPreview(validated, frames, previewedNodeId);
   const limit = clampPreviewLimit(options.previewLimit);
 
@@ -342,6 +427,7 @@ export async function executeValidatedFlow(
     ),
     schema,
     nodeSchemas,
+    signals,
     truncated: totalRows !== undefined ? totalRows > limit : collected.height >= limit,
     ...(totalRows !== undefined ? { totalRows } : {}),
     timingMs: Math.round(performance.now() - started),

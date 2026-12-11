@@ -6,7 +6,15 @@
  *   (right joins swap frames, exactly like the server engine).
  * - Python output is idiomatic eager Polars.
  */
-import type { DerivedColumn, FileFormat, FilterCondition, Flow, Operand } from "./index.js";
+import { isLogicKind } from "./index.js";
+import type {
+  DerivedColumn,
+  FileFormat,
+  FilterCondition,
+  Flow,
+  LogicNodeKind,
+  Operand,
+} from "./index.js";
 
 export interface CodegenSourceInfo {
   fileName: string;
@@ -84,6 +92,37 @@ function voidDependencies(flow: Flow, nodeId: string): string[] {
   return flow.edges
     .filter((e) => e.target === nodeId && e.targetHandle === "voidIn")
     .map((e) => e.source);
+}
+
+/** Boolean dependency-signal variable for a node (`<var>_active`). */
+function activeVar(names: Map<string, string>, nodeId: string): string {
+  return `${names.get(nodeId) ?? "df"}_active`;
+}
+
+function tsLogicExpr(kind: LogicNodeKind, deps: string[]): string {
+  switch (kind) {
+    case "and":
+      return deps.length ? deps.join(" && ") : "true";
+    case "or":
+      return deps.length ? deps.join(" || ") : "false";
+    case "xor":
+      return deps.reduce((acc, d) => `(${acc} !== ${d})`, "false");
+    case "not":
+      return `!(${deps[0] ?? "true"})`;
+  }
+}
+
+function pyLogicExpr(kind: LogicNodeKind, deps: string[]): string {
+  switch (kind) {
+    case "and":
+      return deps.length ? deps.join(" and ") : "True";
+    case "or":
+      return deps.length ? deps.join(" or ") : "False";
+    case "xor":
+      return deps.reduce((acc, d) => `(${acc} != ${d})`, "False");
+    case "not":
+      return `not (${deps[0] ?? "True"})`;
+  }
 }
 
 function tsLiteral(value: unknown): string {
@@ -335,12 +374,24 @@ export function generateTypeScriptCode(
         body.push(`const ${v}_rest = ${input ?? "pl.DataFrame({}).lazy()"}.filter(${predicate}.not());`);
         break;
       }
+      case "and":
+      case "or":
+      case "xor":
+      case "not": {
+        const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+        body.push(`const ${v}_active = ${tsLogicExpr(node.type, deps)};`);
+        break;
+      }
       case "limit":
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.limit(${node.data.n});`);
         break;
       case "output":
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"};`);
         break;
+    }
+    if (node.type !== "output" && !isLogicKind(node.type)) {
+      const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+      body.push(`const ${v}_active = ${deps.length ? deps.join(" && ") : "true"};`);
     }
   }
 
@@ -454,12 +505,24 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         lines.push(`${v}_rest = ${input ?? "pl.DataFrame()"}.filter(~(${predicate}))`);
         break;
       }
+      case "and":
+      case "or":
+      case "xor":
+      case "not": {
+        const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+        lines.push(`${v}_active = ${pyLogicExpr(node.type, deps)}`);
+        break;
+      }
       case "limit":
         lines.push(`${v} = ${input ?? "pl.DataFrame()"}.head(${node.data.n})`);
         break;
       case "output":
         lines.push(`${v} = ${input ?? "pl.DataFrame()"}`);
         break;
+    }
+    if (node.type !== "output" && !isLogicKind(node.type)) {
+      const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+      lines.push(`${v}_active = ${deps.length ? deps.join(" and ") : "True"}`);
     }
   }
 

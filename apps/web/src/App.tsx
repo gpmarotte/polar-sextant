@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Accordion,
   Alert,
   AppShell,
   Badge,
@@ -44,6 +45,10 @@ import {
   IconFlag,
   IconGitMerge,
   IconListNumbers,
+  IconLogicAnd,
+  IconLogicNot,
+  IconLogicOr,
+  IconLogicXor,
   IconSum,
 } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
@@ -78,19 +83,19 @@ const ACCEPT = [
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
-const PALETTE_KINDS: FlowNodeKind[] = [
-  "source",
-  "filter",
-  "split",
-  "select",
-  "withColumn",
-  "sort",
-  "groupBy",
-  "join",
-  "union",
-  "limit",
-  "output",
+/** Palette categories, rendered as collapsible Accordion sections. */
+const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
+  { id: "io", label: "Input & output", kinds: ["source", "output"] },
+  {
+    id: "transform",
+    label: "Transform",
+    kinds: ["filter", "split", "select", "withColumn", "sort", "groupBy", "limit"],
+  },
+  { id: "combine", label: "Combine", kinds: ["join", "union"] },
+  { id: "logic", label: "Logic & control", kinds: ["and", "or", "xor", "not"] },
 ];
+
+const PALETTE_KINDS: FlowNodeKind[] = PALETTE_CATEGORIES.flatMap((c) => c.kinds);
 
 const nodeTypes = { flowNode: FlowNodeCard };
 
@@ -105,6 +110,10 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   join: IconGitMerge,
   union: IconArrowMerge,
   split: IconArrowsSplit,
+  and: IconLogicAnd,
+  or: IconLogicOr,
+  xor: IconLogicXor,
+  not: IconLogicNot,
   limit: IconListNumbers,
   output: IconFlag,
 };
@@ -674,21 +683,69 @@ export function App() {
       const result = await runFlowRequest(serializedFlow, nodeId, 1000);
       setLastRun(result);
       setRunError(null);
+      const signals = result.signals ?? {};
+      const voidSourcesByNode = new Map<string, string[]>();
+      for (const e of edges) {
+        if (e.targetHandle === "voidIn") {
+          voidSourcesByNode.set(e.target, [...(voidSourcesByNode.get(e.target) ?? []), e.source]);
+        }
+      }
       setNodes((prev) =>
-        prev.map((n) => ({
-          ...n,
-          data: { ...n.data, schema: result.nodeSchemas[n.id], hasError: false },
-        })),
+        prev.map((n) => {
+          const sources = voidSourcesByNode.get(n.id) ?? [];
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              schema: result.nodeSchemas[n.id],
+              hasError: false,
+              signalOut: signals[n.id],
+              signalIn: sources.length ? sources.every((s) => signals[s] === true) : undefined,
+            },
+          };
+        }),
+      );
+      setEdges((prev) =>
+        prev.map((e) => {
+          if (e.targetHandle !== "voidIn") return e;
+          const active = signals[e.source] !== false;
+          return {
+            ...e,
+            style: {
+              ...e.style,
+              stroke: active ? "#2f9e44" : "#868e96",
+              strokeDasharray: active ? undefined : "6 4",
+            },
+          };
+        }),
       );
       setResultsTab("preview");
     } catch (err) {
       const runErr = err as RunError;
       const message = err instanceof Error ? err.message : "Run failed";
       setRunError({ message, nodeId: runErr.nodeId });
+      // Drop the previous successful result: it describes the old graph,
+      // and the Preview/Schema tabs must not keep showing stale data
+      // (e.g. after rewiring a node to dependency-only, preview errors).
+      setLastRun(null);
       setNodes((prev) =>
-        prev.map((n) =>
-          n.id === runErr.nodeId ? { ...n, data: { ...n.data, hasError: true } } : n,
-        ),
+        prev.map((n) => ({
+          ...n,
+          data: {
+            ...n.data,
+            schema: undefined,
+            hasError: n.id === runErr.nodeId,
+            signalIn: undefined,
+            signalOut: undefined,
+          },
+        })),
+      );
+      setEdges((prev) =>
+        prev.map((e) => {
+          if (e.targetHandle !== "voidIn") return e;
+          const { style: _drop, ...rest } = e;
+          return rest;
+        }),
       );
       if (runErr.nodeId) setSelectedId(runErr.nodeId);
       setResultsTab("errors");
@@ -722,7 +779,6 @@ export function App() {
             )}
           </Group>
           <Group>
-            <Badge variant="light">Phase 6 · Export + persistence</Badge>
             <Button
               variant="default"
               loading={saving}
@@ -819,29 +875,48 @@ export function App() {
 
             <Divider />
             <Text fw={600}>Add node</Text>
-            <Stack gap="xs">
-              {PALETTE_KINDS.map((kind) => {
-                const disabled =
-                  (kind === "source" && uploads.length === 0) || (kind === "output" && hasOutput);
-                const Icon = KIND_ICONS[kind];
-                return (
-                  <Button
-                    key={kind}
-                    variant="light"
-                    color={KIND_META[kind].color}
-                    justify="flex-start"
-                    leftSection={<Icon size={16} stroke={1.75} />}
-                    disabled={disabled}
-                    draggable={!disabled}
-                    onDragStart={(e) => onPaletteDragStart(e, kind)}
-                    style={{ cursor: disabled ? undefined : "grab" }}
-                    onClick={() => addNode(kind)}
-                  >
-                    {KIND_META[kind].label}
-                  </Button>
-                );
-              })}
-            </Stack>
+            <Accordion multiple defaultValue={["io", "transform", "logic"]}>
+              {PALETTE_CATEGORIES.map((category) => (
+                <Accordion.Item key={category.id} value={category.id}>
+                  <Accordion.Control>
+                    <Group justify="space-between" pr="xs">
+                      <Text size="sm" fw={600}>
+                        {category.label}
+                      </Text>
+                      <Badge size="xs" variant="light" color="gray">
+                        {category.kinds.length}
+                      </Badge>
+                    </Group>
+                  </Accordion.Control>
+                  <Accordion.Panel>
+                    <Stack gap="xs">
+                      {category.kinds.map((kind) => {
+                        const disabled =
+                          (kind === "source" && uploads.length === 0) ||
+                          (kind === "output" && hasOutput);
+                        const Icon = KIND_ICONS[kind];
+                        return (
+                          <Button
+                            key={kind}
+                            variant="light"
+                            color={KIND_META[kind].color}
+                            justify="flex-start"
+                            leftSection={<Icon size={16} stroke={1.75} />}
+                            disabled={disabled}
+                            draggable={!disabled}
+                            onDragStart={(e) => onPaletteDragStart(e, kind)}
+                            style={{ cursor: disabled ? undefined : "grab" }}
+                            onClick={() => addNode(kind)}
+                          >
+                            {KIND_META[kind].label}
+                          </Button>
+                        );
+                      })}
+                    </Stack>
+                  </Accordion.Panel>
+                </Accordion.Item>
+              ))}
+            </Accordion>
 
             <Divider />
             <Text size="xs" c="dimmed">
