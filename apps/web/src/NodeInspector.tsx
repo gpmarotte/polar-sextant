@@ -123,29 +123,43 @@ interface ConditionDraft {
   valueText: string;
 }
 
-function FilterForm({
-  initial,
-  columnNames,
-  onApply,
-}: {
-  initial: DataOf<"filter">;
-  columnNames: string[];
-  onApply: (data: Record<string, unknown>) => void;
-}) {
-  const [conditions, setConditions] = useState<ConditionDraft[]>(
-    initial.conditions.map((c) => ({
-      column: c.column,
-      op: c.op,
-      valueText: valueToText(c.value),
-    })),
-  );
+function conditionsToDrafts(conditions: FilterCondition[]): ConditionDraft[] {
+  return conditions.map((c) => ({
+    column: c.column,
+    op: c.op,
+    valueText: valueToText(c.value),
+  }));
+}
 
+function draftsToConditions(drafts: ConditionDraft[]): FilterCondition[] {
+  return drafts.map((c) => {
+    if (c.op === "isNull" || c.op === "notNull") return { column: c.column, op: c.op };
+    if (c.op === "in") {
+      return {
+        column: c.column,
+        op: c.op,
+        value: c.valueText.split(",").map((part) => parseLiteral(part)).filter((v) => v !== ""),
+      };
+    }
+    return { column: c.column, op: c.op, value: parseLiteral(c.valueText) };
+  });
+}
+
+function ConditionsEditor({
+  drafts,
+  onChange,
+  columnNames,
+}: {
+  drafts: ConditionDraft[];
+  onChange: (drafts: ConditionDraft[]) => void;
+  columnNames: string[];
+}) {
   const update = (index: number, patch: Partial<ConditionDraft>) =>
-    setConditions((prev) => prev.map((c, i) => (i === index ? { ...c, ...patch } : c)));
+    onChange(drafts.map((c, i) => (i === index ? { ...c, ...patch } : c)));
 
   return (
     <Stack gap="sm">
-      {conditions.map((condition, i) => (
+      {drafts.map((condition, i) => (
         <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
           <ColumnPicker
             value={condition.column}
@@ -167,37 +181,65 @@ function FilterForm({
           />
           <RemoveButton
             label="Remove condition"
-            onClick={() => setConditions((prev) => prev.filter((_, j) => j !== i))}
+            onClick={() => onChange(drafts.filter((_, j) => j !== i))}
           />
         </Group>
       ))}
       <Button
         variant="light"
         onClick={() =>
-          setConditions((prev) => [
-            ...prev,
+          onChange([
+            ...drafts,
             { column: columnNames[0] ?? "", op: "eq", valueText: "" },
           ])
         }
       >
         + Add condition (AND)
       </Button>
-      <ApplyButton
-        onClick={() => {
-          const built: FilterCondition[] = conditions.map((c) => {
-            if (c.op === "isNull" || c.op === "notNull") return { column: c.column, op: c.op };
-            if (c.op === "in") {
-              return {
-                column: c.column,
-                op: c.op,
-                value: c.valueText.split(",").map((part) => parseLiteral(part)).filter((v) => v !== ""),
-              };
-            }
-            return { column: c.column, op: c.op, value: parseLiteral(c.valueText) };
-          });
-          onApply({ conditions: built });
-        }}
-      />
+    </Stack>
+  );
+}
+
+function FilterForm({
+  initial,
+  columnNames,
+  onApply,
+}: {
+  initial: DataOf<"filter">;
+  columnNames: string[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
+    conditionsToDrafts(initial.conditions),
+  );
+  return (
+    <Stack gap="sm">
+      <ConditionsEditor drafts={drafts} onChange={setDrafts} columnNames={columnNames} />
+      <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
+    </Stack>
+  );
+}
+
+function SplitForm({
+  initial,
+  columnNames,
+  onApply,
+}: {
+  initial: DataOf<"split">;
+  columnNames: string[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
+    conditionsToDrafts(initial.conditions),
+  );
+  return (
+    <Stack gap="sm">
+      <Text size="xs" c="dimmed">
+        Rows matching all conditions go to the <b>matching</b> output (top
+        right handle); the rest go to <b>rest</b> (bottom right handle).
+      </Text>
+      <ConditionsEditor drafts={drafts} onChange={setDrafts} columnNames={columnNames} />
+      <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
     </Stack>
   );
 }
@@ -791,6 +833,15 @@ export function NodeInspector({
       )}
       {kind === "withColumn" && (
         <WithColumnForm initial={flowData as DataOf<"withColumn">} columnNames={columnNames} onApply={apply} />
+      )}
+      {kind === "split" && (
+        <SplitForm initial={flowData as DataOf<"split">} columnNames={columnNames} onApply={apply} />
+      )}
+      {kind === "union" && (
+        <Text size="sm" c="dimmed">
+          Concatenates both table inputs (left = main, lower-left = right).
+          Schemas must match. Chain unions for more than two inputs.
+        </Text>
       )}
       {kind === "sort" && (
         <SortForm initial={flowData as DataOf<"sort">} columnNames={columnNames} onApply={apply} />

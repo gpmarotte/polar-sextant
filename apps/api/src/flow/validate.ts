@@ -1,17 +1,24 @@
+import { PORTS, defaultSourcePort } from "@polar-sextant/flow";
 import type { Flow, FlowEdge, FlowNode, OutputNode } from "@polar-sextant/flow";
 import { FlowError } from "./errors.js";
+
+/** An edge with both handles resolved to concrete port ids. */
+export interface ResolvedEdge extends FlowEdge {
+  sourceHandle: string;
+  targetHandle: string;
+}
 
 export interface ValidatedFlow {
   flow: Flow;
   nodeById: Map<string, FlowNode>;
   /** Incoming edges per node id (target = key), in flow order. */
   incoming: Map<string, FlowEdge[]>;
+  /** All edges with handles resolved against `PORTS`. */
+  edges: ResolvedEdge[];
   /** Node ids in topological execution order. */
   topoOrder: string[];
   outputId: string;
 }
-
-const handleOf = (edge: FlowEdge): "main" | "right" => edge.targetHandle ?? "main";
 
 function duplicates(values: string[]): string | undefined {
   const seen = new Set<string>();
@@ -24,8 +31,9 @@ function duplicates(values: string[]): string | undefined {
 
 /**
  * Structural graph validation beyond the zod schema: unique ids, edge
- * endpoints, per-kind arity, exactly one output, acyclicity, every node
- * connected upstream of the output, and known source files.
+ * endpoints, port existence + type compatibility + per-port arity (from
+ * `PORTS`), exactly one output, acyclicity, every node connected upstream
+ * of the output, and known source files.
  *
  * `sourceExists` resolves `source` node fileIds (upload registry in prod).
  * Column-level checks that need a frame are left to execution, where they
@@ -55,65 +63,104 @@ export function validateFlow(
   const incoming = new Map<string, FlowEdge[]>(
     flow.nodes.map((n) => [n.id, [] as FlowEdge[]]),
   );
+  const incomingPortCounts = new Map<string, number>();
+  const resolvedEdges: ResolvedEdge[] = [];
   const seenEdges = new Set<string>();
   for (const edge of flow.edges) {
-    if (!nodeById.has(edge.source)) {
+    const sourceNode = nodeById.get(edge.source);
+    if (!sourceNode) {
       throw new FlowError(400, `Edge references unknown source node "${edge.source}".`, edge.source);
     }
-    if (!nodeById.has(edge.target)) {
+    const targetNode = nodeById.get(edge.target);
+    if (!targetNode) {
       throw new FlowError(400, `Edge references unknown target node "${edge.target}".`, edge.target);
     }
-    const key = `${edge.source}->${edge.target}#${handleOf(edge)}`;
+    if (targetNode.type === "source") {
+      throw new FlowError(400, `Source node "${targetNode.id}" must not have incoming edges.`, targetNode.id);
+    }
+
+    const sourcePortId = edge.sourceHandle ?? defaultSourcePort(sourceNode.type)?.id;
+    if (!sourcePortId) {
+      throw new FlowError(
+        400,
+        `Node "${sourceNode.id}" (${sourceNode.type}) has no default output port; specify sourceHandle.`,
+        sourceNode.id,
+      );
+    }
+    const sourcePort = PORTS[sourceNode.type].outputs.find((p) => p.id === sourcePortId);
+    if (!sourcePort) {
+      throw new FlowError(
+        400,
+        `Node "${sourceNode.id}" (${sourceNode.type}) has no output port "${sourcePortId}".`,
+        sourceNode.id,
+      );
+    }
+
+    const targetPortId = edge.targetHandle ?? "main";
+    const targetPort = PORTS[targetNode.type].inputs.find((p) => p.id === targetPortId);
+    if (!targetPort) {
+      throw new FlowError(
+        400,
+        `Node "${targetNode.id}" (${targetNode.type}) has no input port "${targetPortId}".`,
+        targetNode.id,
+      );
+    }
+    if (sourcePort.type !== targetPort.type) {
+      throw new FlowError(
+        400,
+        `Cannot connect ${sourcePort.type} output "${sourcePortId}" of node "${sourceNode.id}" to ${targetPort.type} input "${targetPortId}" of node "${targetNode.id}": port types must match.`,
+        targetNode.id,
+      );
+    }
+
+    const key = `${edge.source}#${sourcePortId}->${edge.target}#${targetPortId}`;
     if (seenEdges.has(key)) {
       throw new FlowError(400, `Duplicate edge ${edge.source} -> ${edge.target}.`, edge.target);
     }
     seenEdges.add(key);
-    incoming.get(edge.target)!.push(edge);
+
+    const resolved: ResolvedEdge = {
+      ...edge,
+      sourceHandle: sourcePortId,
+      targetHandle: targetPortId,
+    };
+    resolvedEdges.push(resolved);
+    incoming.get(edge.target)!.push(resolved);
+    const portKey = `${edge.target}#${targetPortId}`;
+    incomingPortCounts.set(portKey, (incomingPortCounts.get(portKey) ?? 0) + 1);
   }
 
   for (const node of flow.nodes) {
-    const edges = incoming.get(node.id)!;
-    const mains = edges.filter((e) => handleOf(e) === "main");
-    const rights = edges.filter((e) => handleOf(e) === "right");
+    if (node.type === "source" && !sourceExists(node.data.fileId)) {
+      throw new FlowError(
+        400,
+        `Source node "${node.id}" references unknown file "${node.data.fileId}" (upload it again).`,
+        node.id,
+      );
+    }
 
-    switch (node.type) {
-      case "source": {
-        if (edges.length > 0) {
-          throw new FlowError(400, `Source node "${node.id}" must not have incoming edges.`, node.id);
-        }
-        if (!sourceExists(node.data.fileId)) {
-          throw new FlowError(
-            400,
-            `Source node "${node.id}" references unknown file "${node.data.fileId}" (upload it again).`,
-            node.id,
-          );
-        }
-        break;
+    for (const port of PORTS[node.type].inputs) {
+      const count = incomingPortCounts.get(`${node.id}#${port.id}`) ?? 0;
+      if (port.required && count !== 1) {
+        throw new FlowError(
+          400,
+          `Node "${node.id}" (${node.type}) needs exactly one incoming edge on input "${port.id}", found ${count}.`,
+          node.id,
+        );
       }
-      case "output": {
-        if (mains.length !== 1 || rights.length > 0) {
-          throw new FlowError(400, `Output node "${node.id}" needs exactly one incoming edge.`, node.id);
-        }
-        break;
+      if (!port.required && port.type !== "void" && count > 1) {
+        throw new FlowError(
+          400,
+          `Node "${node.id}" (${node.type}) input "${port.id}" accepts at most one incoming edge, found ${count}.`,
+          node.id,
+        );
       }
-      case "join": {
-        if (mains.length !== 1 || rights.length !== 1) {
-          throw new FlowError(
-            400,
-            `Join node "${node.id}" needs exactly two inputs (main and right), found ${edges.length}.`,
-            node.id,
-          );
-        }
-        const dupKey = duplicates(node.data.on);
-        if (dupKey) {
-          throw new FlowError(400, `Join node "${node.id}" repeats join key "${dupKey}".`, node.id);
-        }
-        break;
-      }
-      default: {
-        if (mains.length !== 1 || rights.length > 0) {
-          throw new FlowError(400, `Node "${node.id}" (${node.type}) needs exactly one incoming edge.`, node.id);
-        }
+    }
+
+    if (node.type === "join") {
+      const dupKey = duplicates(node.data.on);
+      if (dupKey) {
+        throw new FlowError(400, `Join node "${node.id}" repeats join key "${dupKey}".`, node.id);
       }
     }
 
@@ -165,7 +212,7 @@ export function validateFlow(
   // Kahn topological sort (stable in flow-declared order).
   const indegree = new Map(flow.nodes.map((n) => [n.id, incoming.get(n.id)!.length]));
   const outgoing = new Map<string, string[]>(flow.nodes.map((n) => [n.id, [] as string[]]));
-  for (const edge of flow.edges) outgoing.get(edge.source)!.push(edge.target);
+  for (const edge of resolvedEdges) outgoing.get(edge.source)!.push(edge.target);
 
   const orderIndex = new Map(flow.nodes.map((n, i) => [n.id, i]));
   const ready = flow.nodes.filter((n) => indegree.get(n.id) === 0).map((n) => n.id);
@@ -210,5 +257,5 @@ export function validateFlow(
     );
   }
 
-  return { flow, nodeById, incoming, topoOrder, outputId };
+  return { flow, nodeById, incoming, edges: resolvedEdges, topoOrder, outputId };
 }

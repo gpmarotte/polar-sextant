@@ -137,16 +137,23 @@ function aggregationExpr(agg: { column?: string; fn: AggFn; alias: string }): Ex
 }
 
 interface BuiltFrames {
+  /** Frames keyed by `${nodeId}#${outputPortId}` (table ports only). */
   frames: Map<string, LazyFrame>;
   nodeSchemas: Record<string, ColumnSchema[]>;
 }
 
+function predicateOf(conditions: FilterCondition[]): Expr {
+  return conditions.map(conditionExpr).reduce((acc, e) => acc.and(e));
+}
+
 /**
  * Build (and eagerly validate) lazy frames for the given target node's
- * ancestors. Each node's plan is validated with a `limit(0).collect()` as
- * it is built: nodejs-polars has no `collectSchema()`, so this is also how
- * per-node schemas (with dtypes) are obtained — and it attributes plan
- * errors (unknown column, type mismatch…) to the node that caused them.
+ * ancestors. Each produced output frame is validated with a
+ * `limit(0).collect()` as it is built: nodejs-polars has no
+ * `collectSchema()`, so this is also how per-node schemas (with dtypes)
+ * are obtained — and it attributes plan errors (unknown column, type
+ * mismatch…) to the node that caused them. Void edges contribute their
+ * source nodes to the ancestor set (built/validated) but carry no frame.
  */
 async function buildFrames(
   validated: ValidatedFlow,
@@ -169,80 +176,100 @@ async function buildFrames(
 
   const frames = new Map<string, LazyFrame>();
   const nodeSchemas: Record<string, ColumnSchema[]> = {};
-  const inputOf = (nodeId: string): LazyFrame => frames.get(nodeId)!;
+  const frameOfPort = (nodeId: string, portId: string): LazyFrame =>
+    frames.get(`${nodeId}#${portId}`)!;
 
   for (const nodeId of topoOrder) {
     if (!ancestors.has(nodeId)) continue;
     const node = nodeById.get(nodeId)!;
     const edges = incoming.get(nodeId)!;
-    const mainInputId = edges.find((e) => (e.targetHandle ?? "main") === "main")?.source;
-    const rightInputId = edges.find((e) => e.targetHandle === "right")?.source;
+    const mainEdge = edges.find((e) => (e.targetHandle ?? "main") === "main");
+    const rightEdge = edges.find((e) => e.targetHandle === "right");
+    const mainInput = (): LazyFrame => frameOfPort(mainEdge!.source, mainEdge!.sourceHandle ?? "out");
+    const rightInput = (): LazyFrame => frameOfPort(rightEdge!.source, rightEdge!.sourceHandle ?? "out");
 
     try {
-      let lf: LazyFrame;
+      const produced: Array<[string, LazyFrame]> = [];
       switch (node.type) {
         case "source": {
           const resolved = resolveSource(node.data.fileId, node.id);
           const df = await readFrame(resolved.path, resolved.format);
-          lf = df.lazy();
+          produced.push(["out", df.lazy()]);
           break;
         }
-        case "filter": {
-          const exprs = node.data.conditions.map(conditionExpr);
-          const predicate = exprs.reduce((acc, e) => acc.and(e));
-          lf = inputOf(mainInputId!).filter(predicate);
+        case "filter":
+          produced.push(["out", mainInput().filter(predicateOf(node.data.conditions))]);
+          break;
+        case "split": {
+          const predicate = predicateOf(node.data.conditions);
+          produced.push(["matching", mainInput().filter(predicate)]);
+          produced.push(["rest", mainInput().filter(predicate.not())]);
           break;
         }
         case "select":
-          lf = inputOf(mainInputId!).select(
-            node.data.columns.map((c) =>
-              c.alias ? pl.col(c.name).alias(c.alias) : pl.col(c.name),
+          produced.push([
+            "out",
+            mainInput().select(
+              node.data.columns.map((c) =>
+                c.alias ? pl.col(c.name).alias(c.alias) : pl.col(c.name),
+              ),
             ),
-          );
+          ]);
           break;
         case "withColumn":
-          lf = inputOf(mainInputId!).withColumns(
-            ...node.data.columns.map(derivedExpr),
-          );
+          produced.push([
+            "out",
+            mainInput().withColumns(...node.data.columns.map(derivedExpr)),
+          ]);
           break;
         case "sort":
-          lf = inputOf(mainInputId!).sort({
-            by: node.data.by.map((k) => k.column),
-            descending: node.data.by.map((k) => k.descending),
-          });
+          produced.push([
+            "out",
+            mainInput().sort({
+              by: node.data.by.map((k) => k.column),
+              descending: node.data.by.map((k) => k.descending),
+            }),
+          ]);
           break;
         case "groupBy":
-          lf = inputOf(mainInputId!)
-            .groupBy(node.data.keys)
-            .agg(...node.data.aggregations.map(aggregationExpr));
+          produced.push([
+            "out",
+            mainInput()
+              .groupBy(node.data.keys)
+              .agg(...node.data.aggregations.map(aggregationExpr)),
+          ]);
           break;
         case "join":
           // nodejs-polars' `on` join overload lacks "right"; a right join is
           // a left join with the frames swapped (column order follows the
           // right frame in that case).
-          lf =
+          produced.push([
+            "out",
             node.data.how === "right"
-              ? inputOf(rightInputId!).join(inputOf(mainInputId!), {
-                  on: node.data.on,
-                  how: "left",
-                })
-              : inputOf(mainInputId!).join(inputOf(rightInputId!), {
-                  on: node.data.on,
-                  how: node.data.how,
-                });
+              ? rightInput().join(mainInput(), { on: node.data.on, how: "left" })
+              : mainInput().join(rightInput(), { on: node.data.on, how: node.data.how }),
+          ]);
           break;
+        case "union": {
+          const combined = pl.concat([await mainInput().collect(), await rightInput().collect()]);
+          produced.push(["out", combined.lazy()]);
+          break;
+        }
         case "limit":
-          lf = inputOf(mainInputId!).limit(node.data.n);
+          produced.push(["out", mainInput().limit(node.data.n)]);
           break;
         case "output":
-          lf = inputOf(mainInputId!);
           break;
       }
 
-      // Validate this node's plan eagerly and capture its schema.
-      const schemaDf = await lf.limit(0).collect();
-      nodeSchemas[nodeId] = frameSchema(schemaDf);
-      frames.set(nodeId, lf);
+      // Validate each produced frame eagerly; capture the primary schema.
+      let primarySchema: ColumnSchema[] | undefined;
+      for (const [portId, lf] of produced) {
+        const schemaDf = await lf.limit(0).collect();
+        if (!primarySchema) primarySchema = frameSchema(schemaDf);
+        frames.set(`${nodeId}#${portId}`, lf);
+      }
+      if (primarySchema) nodeSchemas[nodeId] = primarySchema;
     } catch (err) {
       if (err instanceof FlowError) throw err;
       throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
@@ -250,6 +277,22 @@ async function buildFrames(
   }
 
   return { frames, nodeSchemas };
+}
+
+/** The frame to preview/collect for a node: its `out` (or `matching`) port, resolving output pass-through. */
+function frameForPreview(
+  validated: ValidatedFlow,
+  frames: Map<string, LazyFrame>,
+  nodeId: string,
+): LazyFrame {
+  const node = validated.nodeById.get(nodeId)!;
+  if (node.type === "output") {
+    const mainEdge = validated.edges.find(
+      (e) => e.target === nodeId && e.targetHandle === "main",
+    )!;
+    return frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!;
+  }
+  return frames.get(`${nodeId}#out`) ?? frames.get(`${nodeId}#matching`)!;
 }
 
 export async function executeValidatedFlow(
@@ -266,7 +309,7 @@ export async function executeValidatedFlow(
   }
 
   const { frames, nodeSchemas } = await buildFrames(validated, resolveSource, previewedNodeId);
-  const previewedLf = frames.get(previewedNodeId)!;
+  const previewedLf = frameForPreview(validated, frames, previewedNodeId);
   const limit = clampPreviewLimit(options.previewLimit);
 
   let collected: Frame;
@@ -325,7 +368,7 @@ export async function collectFlowFrame(
   const validated = validateFlow(flow, sourceExists);
   const { frames } = await buildFrames(validated, resolveSource, validated.outputId);
   try {
-    return await frames.get(validated.outputId)!.collect();
+    return await frameForPreview(validated, frames, validated.outputId).collect();
   } catch (err) {
     throw new FlowError(
       422,

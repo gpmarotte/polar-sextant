@@ -34,7 +34,9 @@ import type {
   RunResponse,
 } from "@polar-sextant/flow";
 import {
+  IconArrowMerge,
   IconArrowsSort,
+  IconArrowsSplit,
   IconColumnInsertRight,
   IconColumns3,
   IconFileUpload,
@@ -45,7 +47,7 @@ import {
   IconSum,
 } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
-import { FlowFileSchema, FlowSchema } from "@polar-sextant/flow";
+import { FlowFileSchema, FlowSchema, PORTS, defaultSourcePort } from "@polar-sextant/flow";
 import {
   checkApiHealth,
   deleteSavedFlow,
@@ -79,11 +81,13 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const PALETTE_KINDS: FlowNodeKind[] = [
   "source",
   "filter",
+  "split",
   "select",
   "withColumn",
   "sort",
   "groupBy",
   "join",
+  "union",
   "limit",
   "output",
 ];
@@ -99,6 +103,8 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   sort: IconArrowsSort,
   groupBy: IconSum,
   join: IconGitMerge,
+  union: IconArrowMerge,
+  split: IconArrowsSplit,
   limit: IconListNumbers,
   output: IconFlag,
 };
@@ -264,7 +270,7 @@ export function App() {
     const id = makeNodeId(kind, existing);
     const count = nodes.length;
     const label =
-      opts?.fileLabel ?? (kind === "source" ? uploads[0]?.fileName : undefined);
+      opts?.fileLabel ?? (kind === "source" ? uploads.at(-1)?.fileName : undefined);
     const node: GraphNode = {
       id,
       type: "flowNode",
@@ -343,17 +349,22 @@ export function App() {
   }
 
   const isValidConnection = useCallback((connection: Connection | Edge) => {
-    const { source, target, targetHandle } = connection;
+    const { source, target, sourceHandle, targetHandle } = connection;
     if (!source || !target || source === target) return false;
     const sourceNode = nodesRef.current.find((n) => n.id === source);
     const targetNode = nodesRef.current.find((n) => n.id === target);
     if (!sourceNode || !targetNode) return false;
-    if (targetNode.data.kind === "source") return false;
-    if (sourceNode.data.kind === "output") return false;
-    const handle = targetHandle ?? "main";
-    if (handle === "right" && targetNode.data.kind !== "join") return false;
+    const sourcePort = PORTS[sourceNode.data.kind].outputs.find(
+      (p) => p.id === (sourceHandle ?? defaultSourcePort(sourceNode.data.kind)?.id),
+    );
+    const targetPort = PORTS[targetNode.data.kind].inputs.find(
+      (p) => p.id === (targetHandle ?? "main"),
+    );
+    if (!sourcePort || !targetPort) return false;
+    if (sourcePort.type !== targetPort.type) return false;
+    if (targetPort.type === "void") return true; // dependencies may fan in
     const occupied = edgesRef.current.some(
-      (e) => e.target === target && (e.targetHandle ?? "main") === handle,
+      (e) => e.target === target && (e.targetHandle ?? "main") === targetPort.id,
     );
     return !occupied;
   }, []);
@@ -419,7 +430,8 @@ export function App() {
       edges: edges.map((e) => ({
         source: e.source,
         target: e.target,
-        ...(e.targetHandle ? { targetHandle: e.targetHandle as "main" | "right" } : {}),
+        ...(e.sourceHandle ? { sourceHandle: e.sourceHandle } : {}),
+        ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}),
       })),
     };
   }
@@ -510,6 +522,7 @@ export function App() {
         id: `e-${e.source}-${e.target}-${e.targetHandle ?? "main"}`,
         source: e.source,
         target: e.target,
+        ...(e.sourceHandle ? { sourceHandle: e.sourceHandle } : {}),
         ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}),
       })),
     );

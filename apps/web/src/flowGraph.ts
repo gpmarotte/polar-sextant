@@ -30,6 +30,8 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   sort: { label: "Sort", color: "violet" },
   groupBy: { label: "Group by", color: "grape" },
   join: { label: "Join", color: "cyan" },
+  union: { label: "Union", color: "lime" },
+  split: { label: "Split", color: "yellow" },
   limit: { label: "Limit", color: "gray" },
   output: { label: "Output", color: "green" },
 };
@@ -47,7 +49,9 @@ export function defaultFlowData(
   kind: FlowNodeKind,
   uploads: FileInfo[],
 ): Record<string, unknown> {
-  const firstFile = uploads[0];
+  // Defaults follow the most recently uploaded file, not uploads[0]
+  // (after a restart the list is rebuilt from disk in arbitrary order).
+  const firstFile = uploads[uploads.length - 1];
   const firstCol = firstFile?.schema[0]?.name ?? "value";
   const firstNumericCol =
     firstFile?.schema.find((c) => /Int|UInt|Float|Decimal/i.test(c.dtype))?.name ?? firstCol;
@@ -83,6 +87,12 @@ export function defaultFlowData(
       } satisfies DataOf<"groupBy">;
     case "join":
       return { on: [firstCol], how: "left" } satisfies DataOf<"join">;
+    case "union":
+      return {} satisfies DataOf<"union">;
+    case "split":
+      return {
+        conditions: [{ column: firstCol, op: "eq", value: "" }],
+      } satisfies DataOf<"split">;
     case "limit":
       return { n: 100 } satisfies DataOf<"limit">;
     case "output":
@@ -170,6 +180,15 @@ export function summarizeFlowData(
     case "join": {
       const joinData = data as DataOf<"join">;
       return `${joinData.how} on ${(joinData.on ?? []).join(", ")}`;
+    }
+    case "union":
+      return "vertical concat";
+    case "split": {
+      const conditions = (data as DataOf<"split">).conditions ?? [];
+      const text = conditions
+        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${valueText(c.value)}` : ""}`)
+        .join("  AND  ");
+      return `matching: ${text}`;
     }
     case "limit":
       return `${(data as DataOf<"limit">).n ?? 0} rows`;

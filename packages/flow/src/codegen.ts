@@ -74,15 +74,16 @@ function varNames(flow: Flow): Map<string, string> {
   return names;
 }
 
-function inputsOf(flow: Flow, nodeId: string): { main?: string; right?: string } {
-  let main: string | undefined;
-  let right: string | undefined;
-  for (const edge of flow.edges) {
-    if (edge.target !== nodeId) continue;
-    if (edge.targetHandle === "right" && right === undefined) right = edge.source;
-    else if (main === undefined) main = edge.source;
-  }
-  return { main, right };
+/** Variable holding a specific output port of a node (`rest` gets its own variable). */
+function portVar(names: Map<string, string>, nodeId: string, portId?: string): string {
+  const base = names.get(nodeId) ?? "df";
+  return portId === "rest" ? `${base}_rest` : base;
+}
+
+function voidDependencies(flow: Flow, nodeId: string): string[] {
+  return flow.edges
+    .filter((e) => e.target === nodeId && e.targetHandle === "voidIn")
+    .map((e) => e.source);
 }
 
 function tsLiteral(value: unknown): string {
@@ -236,9 +237,18 @@ export function generateTypeScriptCode(
     const node = byId.get(nodeId);
     if (!node) continue;
     const v = names.get(nodeId)!;
-    const { main, right } = inputsOf(flow, nodeId);
-    const input = main ? names.get(main)! : null;
+    const mainEdge = flow.edges.find(
+      (e) => e.target === nodeId && (e.targetHandle ?? "main") === "main",
+    );
+    const rightEdge = flow.edges.find(
+      (e) => e.target === nodeId && e.targetHandle === "right",
+    );
+    const input = mainEdge ? portVar(names, mainEdge.source, mainEdge.sourceHandle) : null;
+    const rightVarResolved = rightEdge
+      ? portVar(names, rightEdge.source, rightEdge.sourceHandle)
+      : null;
     body.push(`// ${node.id} (${node.type})`);
+    for (const dep of voidDependencies(flow, nodeId)) body.push(`// depends on: ${dep}`);
     switch (node.type) {
       case "source": {
         const info = sourceInfo.get(node.data.fileId);
@@ -298,7 +308,7 @@ export function generateTypeScriptCode(
         );
         break;
       case "join": {
-        const rightVar = right ? names.get(right)! : "pl.DataFrame({}).lazy()";
+        const rightVar = rightVarResolved ?? "pl.DataFrame({}).lazy()";
         const mainVar = input ?? "pl.DataFrame({}).lazy()";
         if (node.data.how === "right") {
           body.push("// right join: frames swapped (mirrors the server engine)");
@@ -310,6 +320,19 @@ export function generateTypeScriptCode(
             `const ${v} = ${mainVar}.join(${rightVar}, { on: [${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how: ${JSON.stringify(node.data.how)} });`,
           );
         }
+        break;
+      }
+      case "union":
+        body.push(
+          `const ${v} = pl.concat([await ${input ?? "pl.DataFrame({}).lazy()"}.collect(), await ${rightVarResolved ?? "pl.DataFrame({}).lazy()"}.collect()]).lazy();`,
+        );
+        break;
+      case "split": {
+        const predicate = node.data.conditions
+          .map(tsCondition)
+          .reduce((acc, e) => `${acc}.and(${e})`);
+        body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.filter(${predicate});`);
+        body.push(`const ${v}_rest = ${input ?? "pl.DataFrame({}).lazy()"}.filter(${predicate}.not());`);
         break;
       }
       case "limit":
@@ -349,9 +372,18 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
     const node = byId.get(nodeId);
     if (!node) continue;
     const v = names.get(nodeId)!;
-    const { main, right } = inputsOf(flow, nodeId);
-    const input = main ? names.get(main)! : null;
+    const mainEdge = flow.edges.find(
+      (e) => e.target === nodeId && (e.targetHandle ?? "main") === "main",
+    );
+    const rightEdge = flow.edges.find(
+      (e) => e.target === nodeId && e.targetHandle === "right",
+    );
+    const input = mainEdge ? portVar(names, mainEdge.source, mainEdge.sourceHandle) : null;
+    const rightVarResolved = rightEdge
+      ? portVar(names, rightEdge.source, rightEdge.sourceHandle)
+      : null;
     lines.push(`# ${node.id} (${node.type})`);
+    for (const dep of voidDependencies(flow, nodeId)) lines.push(`# depends on: ${dep}`);
     switch (node.type) {
       case "source": {
         const info = sourceInfo.get(node.data.fileId);
@@ -408,9 +440,20 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         break;
       case "join":
         lines.push(
-          `${v} = ${input ?? "pl.DataFrame()"}.join(${right ? names.get(right)! : "pl.DataFrame()"}, on=[${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how=${JSON.stringify(node.data.how)})`,
+          `${v} = ${input ?? "pl.DataFrame()"}.join(${rightVarResolved ?? "pl.DataFrame()"}, on=[${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how=${JSON.stringify(node.data.how)})`,
         );
         break;
+      case "union":
+        lines.push(
+          `${v} = pl.concat([${input ?? "pl.DataFrame()"}, ${rightVarResolved ?? "pl.DataFrame()"}])`,
+        );
+        break;
+      case "split": {
+        const predicate = node.data.conditions.map(pyCondition).join(" & ");
+        lines.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${predicate})`);
+        lines.push(`${v}_rest = ${input ?? "pl.DataFrame()"}.filter(~(${predicate}))`);
+        break;
+      }
       case "limit":
         lines.push(`${v} = ${input ?? "pl.DataFrame()"}.head(${node.data.n})`);
         break;

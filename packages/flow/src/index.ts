@@ -5,8 +5,10 @@
  * so the graph editor and the executor always agree on the contract.
  *
  * MVP node catalog: source / filter / select / withColumn / sort /
- * groupBy / join / limit / output. `withColumn` expressions are a small
- * closed set (column, literal, binary arithmetic, cast) — no arbitrary code.
+ * groupBy / join / union / split / limit / output. `withColumn` expressions
+ * are a small closed set (column, literal, binary arithmetic, cast) — no
+ * arbitrary code. Nodes connect through typed ports (see `PORTS` below):
+ * table/series/scalar data ports plus void dependency ports.
  */
 import { z } from "zod";
 
@@ -50,9 +52,61 @@ export const FLOW_NODE_KINDS = [
   "sort",
   "groupBy",
   "join",
+  "union",
+  "split",
   "limit",
   "output",
 ] as const;
+
+export type PortType = "table" | "series" | "scalar" | "void";
+
+export interface PortDef {
+  id: string;
+  type: PortType;
+  /** Input ports only: exactly one incoming edge required when true. */
+  required?: boolean;
+}
+
+const tableIn = (id: string, required = true): PortDef => ({ id, type: "table", required });
+const tableOut = (id: string): PortDef => ({ id, type: "table" });
+const voidIn: PortDef = { id: "voidIn", type: "void" };
+const voidOut: PortDef = { id: "voidOut", type: "void" };
+
+/**
+ * Typed ports per node kind — the single source of truth for handle
+ * rendering (web), connection validation (API), and engine wiring.
+ * Data ports of the same type connect; `void` ports carry ordering
+ * dependencies only. Legacy edges without `sourceHandle` resolve to the
+ * node's `out` port.
+ */
+export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[] }> = {
+  source: { inputs: [], outputs: [tableOut("out"), voidOut] },
+  filter: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  select: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  withColumn: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  sort: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  groupBy: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  join: {
+    inputs: [tableIn("main"), tableIn("right"), voidIn],
+    outputs: [tableOut("out"), voidOut],
+  },
+  union: {
+    inputs: [tableIn("main"), tableIn("right"), voidIn],
+    outputs: [tableOut("out"), voidOut],
+  },
+  split: {
+    inputs: [tableIn("main"), voidIn],
+    outputs: [tableOut("matching"), tableOut("rest"), voidOut],
+  },
+  limit: { inputs: [tableIn("main"), voidIn], outputs: [tableOut("out"), voidOut] },
+  output: { inputs: [tableIn("main"), voidIn], outputs: [] },
+};
+
+/** The output port an edge without `sourceHandle` intends (or undefined if ambiguous/absent). */
+export function defaultSourcePort(kind: FlowNodeKind): PortDef | undefined {
+  const outputs = PORTS[kind].outputs;
+  return outputs.find((p) => p.id === "out");
+}
 
 export type FlowNodeKind = (typeof FLOW_NODE_KINDS)[number];
 
@@ -189,6 +243,16 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     ...nodeBase,
+    type: z.literal("union"),
+    data: z.object({}).default({}),
+  }),
+  z.object({
+    ...nodeBase,
+    type: z.literal("split"),
+    data: z.object({ conditions: z.array(FilterConditionSchema).min(1) }),
+  }),
+  z.object({
+    ...nodeBase,
     type: z.literal("limit"),
     data: z.object({ n: z.number().int().positive().max(10_000_000) }),
   }),
@@ -202,14 +266,18 @@ export type WithColumnNode = Extract<FlowNode, { type: "withColumn" }>;
 export type SortNode = Extract<FlowNode, { type: "sort" }>;
 export type GroupByNode = Extract<FlowNode, { type: "groupBy" }>;
 export type JoinNode = Extract<FlowNode, { type: "join" }>;
+export type UnionNode = Extract<FlowNode, { type: "union" }>;
+export type SplitNode = Extract<FlowNode, { type: "split" }>;
 export type LimitNode = Extract<FlowNode, { type: "limit" }>;
 export type OutputNode = Extract<FlowNode, { type: "output" }>;
 
 export const FlowEdgeSchema = z.object({
   source: id,
   target: id,
-  /** Which input of the target node this edge feeds. Only meaningful for `join`. */
-  targetHandle: z.enum(["main", "right"]).optional(),
+  /** Which output port of the source node this edge leaves (default: its `out` port). */
+  sourceHandle: z.string().min(1).optional(),
+  /** Which input port of the target node this edge feeds (default: `main`). */
+  targetHandle: z.string().min(1).optional(),
 });
 export type FlowEdge = z.infer<typeof FlowEdgeSchema>;
 
