@@ -41,19 +41,28 @@ import {
   IconArrowMerge,
   IconArrowsSort,
   IconArrowsSplit,
+  IconCode,
   IconColumnInsertRight,
   IconColumns3,
   IconDatabase,
   IconDatabaseImport,
+  IconDeviceFloppy,
+  IconFileExport,
+  IconFileImport,
   IconFileUpload,
   IconFilter,
   IconFlag,
+  IconFolderOpen,
   IconGitMerge,
+  IconLayoutBottombar,
   IconListNumbers,
   IconLogicAnd,
   IconLogicNot,
   IconLogicOr,
   IconLogicXor,
+  IconPencil,
+  IconPlayerPlayFilled,
+  IconSettings,
   IconSql,
   IconSum,
 } from "@tabler/icons-react";
@@ -965,15 +974,17 @@ export function App() {
       resize={resize}
     >
       <AppShell.Header>
-        <Group h="100%" px="md" justify="space-between">
-          <Group gap="sm">
+        <Group h="100%" px="md" wrap="nowrap">
+          <Group gap="sm" wrap="nowrap">
             <Title order={4}>Polar Sextant</Title>
             <TextInput
               aria-label="Flow name"
+              placeholder="Flow name"
               value={flowName}
               onChange={(e) => setFlowName(e.currentTarget.value)}
-              w={170}
+              w={180}
               size="xs"
+              leftSection={<IconPencil size={14} stroke={1.75} />}
             />
             {savedId && (
               <Badge color={isDirty ? "yellow" : "green"} variant="light">
@@ -981,21 +992,43 @@ export function App() {
               </Badge>
             )}
           </Group>
-          <Group>
+          <Divider orientation="vertical" style={{ height: 20 }} />
+          <Group gap="xs" wrap="nowrap">
+            <Button
+              leftSection={<IconPlayerPlayFilled size={16} />}
+              onClick={() => void execute()}
+              loading={running}
+              disabled={!hasNodes}
+            >
+              Run flow
+            </Button>
             <Button
               variant="default"
+              leftSection={<IconDeviceFloppy size={16} stroke={1.75} />}
               loading={saving}
               onClick={() => void saveCurrentFlow()}
             >
               Save flow
             </Button>
-            <Button variant="default" onClick={() => setLibraryOpen(true)}>
+            <Button
+              variant="default"
+              leftSection={<IconFolderOpen size={16} stroke={1.75} />}
+              onClick={() => setLibraryOpen(true)}
+            >
               Saved flows
             </Button>
-            <Button variant="default" onClick={exportFlowFile}>
+            <Button
+              variant="default"
+              leftSection={<IconFileExport size={16} stroke={1.75} />}
+              onClick={exportFlowFile}
+            >
               Export flow
             </Button>
-            <Button variant="default" onClick={() => importRef.current?.click()}>
+            <Button
+              variant="default"
+              leftSection={<IconFileImport size={16} stroke={1.75} />}
+              onClick={() => importRef.current?.click()}
+            >
               Import flow
             </Button>
             <input
@@ -1009,11 +1042,18 @@ export function App() {
                 if (file) void importFlowFile(file);
               }}
             />
-            <Button variant="default" onClick={() => setShowResults((v) => !v)}>
+            <Divider orientation="vertical" style={{ height: 20 }} />
+            <Button
+              variant={showResults ? "filled" : "default"}
+              color={showResults ? "blue" : undefined}
+              leftSection={<IconLayoutBottombar size={16} stroke={1.75} />}
+              onClick={() => setShowResults((v) => !v)}
+            >
               {showResults ? "Hide results" : "Show results"}
             </Button>
             <Button
               variant="default"
+              leftSection={<IconCode size={16} stroke={1.75} />}
               onClick={() => {
                 setShowResults(true);
                 setResultsTab("code");
@@ -1021,13 +1061,15 @@ export function App() {
             >
               Export code
             </Button>
-            <Button variant="default" onClick={() => setSettingsOpen(true)}>
-              Settings
-            </Button>
-            <Button onClick={() => void execute()} loading={running} disabled={!hasNodes}>
-              Run flow
-            </Button>
           </Group>
+          <Button
+            variant="default"
+            ml="auto"
+            leftSection={<IconSettings size={16} stroke={1.75} />}
+            onClick={() => setSettingsOpen(true)}
+          >
+            Settings
+          </Button>
         </Group>
       </AppShell.Header>
 
