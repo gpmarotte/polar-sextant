@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   Badge,
@@ -59,6 +59,51 @@ export function ResultPreview({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [globalFilter, setGlobalFilter] = useState<any>("");
   const [showValues, setShowValues] = useState(true);
+  const cardsRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [rootHeight, setRootHeight] = useState<number | null>(null);
+
+  // The results panel is resizable (splitter): track its inner height so
+  // the facet cards + grid can shrink to fit it instead of scrolling the
+  // whole preview. The root is a flex child with a definite height, so
+  // observing it does not feed back into the allocation below.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const update = () => setRootHeight(el.clientHeight);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Vertical budget: facet card list (max 158) + grid viewport shrink into
+  // the measured height; schema row keeps a single-line reserve.
+  const SCHEMA_RESERVE = 26;
+  const TOTAL_GAPS = 16;
+  const CARD_CHROME = 52;
+  const GRID_CHROME = 102;
+  let listMaxHeight = 158;
+  let gridViewport: number | undefined;
+  if (rootHeight !== null) {
+    const budget = Math.max(0, rootHeight - SCHEMA_RESERVE - TOTAL_GAPS);
+    gridViewport = 24 + Math.min(10, payload.rows.length) * 24;
+    let excess =
+      (showValues ? CARD_CHROME + listMaxHeight : 0) + GRID_CHROME + gridViewport - budget;
+    if (excess > 0) {
+      const shrink = Math.min(excess, listMaxHeight - 48);
+      listMaxHeight -= shrink;
+      excess -= shrink;
+    }
+    if (excess > 0) {
+      const shrink = Math.min(excess, gridViewport - 72);
+      gridViewport -= shrink;
+      excess -= shrink;
+    }
+    if (excess > 0) {
+      listMaxHeight = Math.max(24, listMaxHeight - excess);
+    }
+  }
 
   const facetKinds = payload.schema.map((column) => facetKindFor(column, payload.rows));
   const columns = payload.schema.map((column, index) => {
@@ -90,14 +135,25 @@ export function ResultPreview({
   });
 
   return (
-    <div>
+    <div
+      ref={rootRef}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        minHeight: 0,
+        overflowY: "auto",
+        gap: 8,
+      }}
+    >
       {showValues && (
         <div
+          ref={cardsRef}
           style={{
             display: "flex",
             gap: 8,
+            flexShrink: 0,
             overflowX: "auto",
-            marginBottom: 8,
             paddingBottom: 4,
             fontFamily: "var(--mantine-font-family-monospace)",
           }}
@@ -112,6 +168,7 @@ export function ResultPreview({
               rows={payload.rows}
               previewTotalRows={payload.totalRows}
               store={store}
+              listMaxHeight={listMaxHeight}
             />
           ))}
         </div>
@@ -119,13 +176,21 @@ export function ResultPreview({
       <DataGrid
         store={store}
         highlightOnHover
-        minHeight={96}
+        height={gridViewport}
         estimateRowHeight={24}
+        // Grid -> cards horizontal scroll sync: mirror the table viewport's
+        // x offset onto the facet cards strip above it.
+        scrollAreaProps={{
+          onScrollPositionChange: ({ x }) => {
+            if (cardsRef.current) cardsRef.current.scrollLeft = x;
+          },
+        }}
         // `xs` is the smallest named DataGrid size; these `--dg-*` overrides
         // take the preview one step below it for a denser table. User style
         // wins over the size vars the grid generates for itself.
         style={
           {
+            flexShrink: 0,
             fontFamily: "var(--mantine-font-family-monospace)",
             "--dg-font-size": "11px",
             "--dg-row-height": "24px",
@@ -180,12 +245,16 @@ export function ResultPreview({
         <DataGrid.Footer statusFormat="long" />
       </DataGrid>
 
-      <Group gap="xs" mt="sm">
-        <Text size="sm" c="dimmed">
+      <Group
+        gap="xs"
+        wrap="nowrap"
+        style={{ flexShrink: 0, overflowX: "auto", paddingBottom: 2 }}
+      >
+        <Text size="sm" c="dimmed" style={{ flexShrink: 0 }}>
           Schema:
         </Text>
         {payload.schema.map((column) => (
-          <Badge key={column.name} variant="light" color="gray">
+          <Badge key={column.name} variant="light" color="gray" style={{ flexShrink: 0 }}>
             {column.name}: {column.dtype}
           </Badge>
         ))}
@@ -624,6 +693,7 @@ function ColumnFacetCard({
   rows,
   previewTotalRows,
   store,
+  listMaxHeight,
 }: {
   label: string;
   columnId: string;
@@ -632,6 +702,7 @@ function ColumnFacetCard({
   rows: Row[];
   previewTotalRows?: number;
   store: FacetStore;
+  listMaxHeight: number;
 }) {
   const currentValue = store.getColumnFilterValue(columnId);
   const entries = buildFacetEntries({ kind, dtype, columnId, rows, store });
@@ -665,7 +736,7 @@ function ColumnFacetCard({
             preview rows
             {truncated ? ` of ${formatCount(previewTotalRows)}` : ""}
           </Text>
-          <div style={{ maxHeight: 158, overflowY: "auto", marginTop: 4 }}>
+          <div style={{ maxHeight: listMaxHeight, overflowY: "auto", marginTop: 4 }}>
             {entries.length === 0 ? (
               <Text size="xs" c="dimmed" p="xs">
                 No values

@@ -1317,13 +1317,20 @@ export function App() {
               <Tabs.Panel value="preview" style={{ flex: 1, minHeight: 0 }}>
                 <Stack h="100%" gap={0}>
                   {lastRun ? (
-                    <ScrollArea style={{ flex: 1, minHeight: 0 }} p="sm">
+                    <div
+                      style={{
+                        flex: 1,
+                        minHeight: 0,
+                        overflow: "hidden",
+                        padding: "var(--mantine-spacing-sm)",
+                      }}
+                    >
                       <ResultPreview
                         payload={lastRun.preview}
                         exporting={exporting}
                         onExport={(format) => void downloadResult(format)}
                       />
-                    </ScrollArea>
+                    </div>
                   ) : (
                     <Text p="md" c="dimmed">
                       Run the flow (or preview a node) to see its result here.

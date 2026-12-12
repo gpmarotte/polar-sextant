@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Box, Button, Group, ScrollArea, SegmentedControl, Stack } from "@mantine/core";
+import { Box, Button, Group, SegmentedControl, Stack } from "@mantine/core";
 import type { CodegenSourceInfo, DbConnectionInfo, FileInfo, Flow } from "@polar-sextant/flow";
 import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
 
@@ -80,23 +80,24 @@ export function CodePanel({
           </Button>
         </Group>
       </Group>
-      <ScrollArea style={{ flex: 1, minHeight: 0 }}>
-        <Box
-          component="pre"
-          m={0}
-          p="md"
-          style={{
-            fontFamily: "var(--mantine-font-family-monospace)",
-            fontSize: 12,
-            lineHeight: 1.5,
-            background: "var(--mantine-color-gray-light)",
-            borderRadius: 8,
-            whiteSpace: "pre",
-          }}
-        >
-          <code>{code}</code>
-        </Box>
-      </ScrollArea>
+      <Box
+        component="pre"
+        m={0}
+        p="md"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflow: "auto",
+          fontFamily: "var(--mantine-font-family-monospace)",
+          fontSize: 12,
+          lineHeight: 1.5,
+          background: "var(--mantine-color-gray-light)",
+          borderRadius: 8,
+          whiteSpace: "pre",
+        }}
+      >
+        <code>{code}</code>
+      </Box>
     </Stack>
   );
 }
