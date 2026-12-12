@@ -7,6 +7,7 @@ import type {
   Expression,
   FileFormat,
   FilterCondition,
+  InsertColumn,
   Operand,
   RunResponse,
 } from "@polar-sextant/flow";
@@ -386,7 +387,17 @@ async function buildFrames(
           // frames map after the loop so inactive-signal `limit(0)`
           // suppression of the upstream frame is honored.
           const inputSchemaDf = await mainInput().limit(0).collect();
-          nodeSchemas[node.id] = frameSchema(inputSchemaDf);
+          const inputSchema = frameSchema(inputSchemaDf);
+          // The insert's recorded schema is the target table shape its
+          // preview shows (mapped columns renamed, in mapping order). A
+          // mapped source missing from the input is omitted here; the
+          // preview collect / write phase reports it as 422 for this node.
+          nodeSchemas[node.id] = node.data.columns
+            ? node.data.columns.flatMap((c) => {
+                const found = inputSchema.find((col) => col.name === c.source);
+                return found ? [{ ...found, name: c.target }] : [];
+              })
+            : inputSchema;
           pendingSideEffects.push({
             kind: "insert",
             nodeId: node.id,
@@ -449,6 +460,17 @@ async function buildFrames(
   return { frames, nodeSchemas, signals, pendingSideEffects };
 }
 
+/**
+ * The frame an `insert` would write: the configured source→target column
+ * mapping applied (subset + rename, in mapping order). Omitted mapping
+ * means identity over all input columns. A mapped source absent from the
+ * input fails at collect time, attributed to the insert by callers.
+ */
+function mappedInsertFrame(lf: LazyFrame, columns?: InsertColumn[]): LazyFrame {
+  if (!columns) return lf;
+  return lf.select(columns.map((c) => pl.col(c.source).alias(c.target)));
+}
+
 /** The frame to preview/collect for a node: its `out` (or `matching`) port, resolving output pass-through. */
 function frameForPreview(
   validated: ValidatedFlow,
@@ -464,12 +486,16 @@ function frameForPreview(
     return frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!;
   }
   if (node.type === "insert") {
-    // Previewing an insert shows the frame that *would* be written; the
-    // per-node preview path never executes the write itself.
+    // Previewing an insert shows the frame that *would* be written, with
+    // its column mapping applied (target names, unmapped columns dropped);
+    // the per-node preview path never executes the write itself.
     const mainEdge = validated.edges.find(
       (e) => e.target === nodeId && e.targetHandle === "main",
     )!;
-    return frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!;
+    return mappedInsertFrame(
+      frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!,
+      node.data.columns,
+    );
   }
   if (node.type === "executeSql") {
     // No data frame exists to preview (and previewing must not run it).

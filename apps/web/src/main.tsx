@@ -25,6 +25,8 @@ import { App } from "./App";
  * component sizes. This app targets desktop screens only.
  */
 const theme = createTheme({
+  fontFamilyMonospace:
+    "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
   fontSizes: {
     xs: "10px",
     sm: "11px",

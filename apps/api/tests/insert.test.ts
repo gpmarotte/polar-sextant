@@ -132,6 +132,60 @@ describe("insert node execution", () => {
     ]);
   });
 
+  it("per-node preview applies the column mapping (rename + mapping order), writes nothing", async () => {
+    const result = await runFlow(
+      sinkFlow({
+        columns: [
+          { source: "category", target: "cat" },
+          { source: "order_id", target: "id" },
+        ],
+      }),
+      stubSources(),
+      { nodeId: "ins" },
+    );
+    expect(insertCalls).toHaveLength(0);
+    expect(result.inserts).toBeUndefined();
+    expect(result.preview.rows).toEqual([
+      { cat: "fruit", id: 1 },
+      { cat: "veg", id: 2 },
+    ]);
+    expect(result.preview.schema.map((c) => c.name)).toEqual(["cat", "id"]);
+    expect(result.nodeSchemas["ins"]?.map((c) => c.name)).toEqual(["cat", "id"]);
+  });
+
+  it("per-node preview drops unmapped columns (subset mapping)", async () => {
+    const result = await runFlow(
+      sinkFlow({ columns: [{ source: "order_id", target: "id" }] }),
+      stubSources(),
+      { nodeId: "ins" },
+    );
+    expect(insertCalls).toHaveLength(0);
+    expect(result.preview.rows).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(result.preview.schema.map((c) => c.name)).toEqual(["id"]);
+  });
+
+  it("per-node preview mapping an absent source fails 422 for the insert, writes nothing", async () => {
+    await expect(
+      runFlow(sinkFlow({ columns: [{ source: "nope", target: "x" }] }), stubSources(), {
+        nodeId: "ins",
+      }),
+    ).rejects.toMatchObject({ status: 422, nodeId: "ins" });
+    expect(insertCalls).toHaveLength(0);
+  });
+
+  it("no-output full run previews the mapped frame and still writes the mapped rows", async () => {
+    const flow = flowOf(
+      [db(), ins("ins", { columns: [{ source: "order_id", target: "id" }] })],
+      [{ source: "db", target: "ins" }],
+    );
+    const result = await runFlow(flow, stubSources());
+    expect(result.previewedNodeId).toBe("ins");
+    expect(result.preview.rows).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(insertCalls).toHaveLength(1);
+    expect(insertCalls[0]?.targets).toEqual(["id"]);
+    expect(insertCalls[0]?.rows).toEqual([{ id: 1 }, { id: 2 }]);
+  });
+
   it("without an output node, a full run still executes the insert", async () => {
     const flow = flowOf(
       [db(), ins()],
@@ -154,6 +208,17 @@ describe("insert node execution", () => {
   it("download export collects the frame but writes nothing", async () => {
     const df = await collectFlowFrame(sinkFlow(), stubSources());
     expect(df.height).toBe(2);
+    expect(insertCalls).toHaveLength(0);
+  });
+
+  it("download export targeting the insert collects the mapped frame but writes nothing", async () => {
+    const flow = flowOf(
+      [db(), ins("ins", { columns: [{ source: "order_id", target: "id" }] })],
+      [{ source: "db", target: "ins" }],
+    );
+    const df = await collectFlowFrame(flow, stubSources());
+    expect(df.columns).toEqual(["id"]);
+    expect(df.toRecords()).toEqual([{ id: 1 }, { id: 2 }]);
     expect(insertCalls).toHaveLength(0);
   });
 

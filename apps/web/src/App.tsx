@@ -9,7 +9,6 @@ import {
   Group,
   Modal,
   ScrollArea,
-  Select,
   Splitter,
   Stack,
   Tabs,
@@ -218,7 +217,6 @@ export function App() {
   const [running, setRunning] = useState(false);
   const [showResults, setShowResults] = useState(false);
   const [resultsTab, setResultsTab] = useState<string>("preview");
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
 
   // Bottom results panel splitter: canvas pane is flexible, results pane is
@@ -862,10 +860,10 @@ export function App() {
     }
   }
 
-  async function downloadResult() {
+  async function downloadResult(format: ExportFormat) {
     setExporting(true);
     try {
-      const { blob, filename } = await exportFlowRequest(serializedFlow, exportFormat);
+      const { blob, filename } = await exportFlowRequest(serializedFlow, format);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -1318,41 +1316,17 @@ export function App() {
 
               <Tabs.Panel value="preview" style={{ flex: 1, minHeight: 0 }}>
                 <Stack h="100%" gap={0}>
-                  <Group px="sm" pt="sm" justify="space-between">
-                    <Select
-                      aria-label="Export format"
-                      w={170}
-                      size="xs"
-                      data={[
-                        { value: "csv", label: "CSV" },
-                        { value: "json", label: "JSON" },
-                        { value: "ndjson", label: "NDJSON" },
-                        { value: "parquet", label: "Parquet" },
-                      ]}
-                      value={exportFormat}
-                      onChange={(v) => setExportFormat((v as ExportFormat) ?? "csv")}
-                    />
-                    <Button
-                      size="xs"
-                      variant="light"
-                      loading={exporting}
-                      disabled={!hasNodes}
-                      onClick={() => void downloadResult()}
-                    >
-                      Download result
-                    </Button>
-                  </Group>
                   {lastRun ? (
                     <ScrollArea style={{ flex: 1, minHeight: 0 }} p="sm">
                       <ResultPreview
                         payload={lastRun.preview}
-                        fileName={`preview-${lastRun.previewedNodeId}`}
+                        exporting={exporting}
+                        onExport={(format) => void downloadResult(format)}
                       />
                     </ScrollArea>
                   ) : (
                     <Text p="md" c="dimmed">
                       Run the flow (or preview a node) to see its result here.
-                      Download exports the full result regardless.
                     </Text>
                   )}
                 </Stack>

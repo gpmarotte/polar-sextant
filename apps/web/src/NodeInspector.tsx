@@ -996,7 +996,8 @@ function DbInsertForm({
       <Alert color="yellow" variant="light">
         Terminal sink: <b>running the flow</b> appends these rows to the table
         in one transaction. Previewing this node shows the rows that would be
-        inserted and writes nothing. Picking a table (or leaving the table
+        inserted — with the column mapping below applied — and writes
+        nothing. Picking a table (or leaving the table
         field) saves it immediately.
         {typeof lastInserted === "number" && (
           <>

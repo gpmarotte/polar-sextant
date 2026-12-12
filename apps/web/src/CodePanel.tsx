@@ -86,7 +86,7 @@ export function CodePanel({
           m={0}
           p="md"
           style={{
-            fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+            fontFamily: "var(--mantine-font-family-monospace)",
             fontSize: 12,
             lineHeight: 1.5,
             background: "var(--mantine-color-gray-light)",
