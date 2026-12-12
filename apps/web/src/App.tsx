@@ -1047,7 +1047,7 @@ export function App() {
               leftSection={<IconLayoutBottombar size={16} stroke={1.75} />}
               onClick={() => setShowResults((v) => !v)}
             >
-              {showResults ? "Hide results" : "Show results"}
+              {showResults ? "Hide preview" : "Show preview"}
             </Button>
             <Button
               variant="default"

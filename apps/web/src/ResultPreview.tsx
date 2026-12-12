@@ -58,7 +58,7 @@ export function ResultPreview({
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [globalFilter, setGlobalFilter] = useState<any>("");
-  const [showValues, setShowValues] = useState(true);
+  const [showValues, setShowValues] = useState(false);
   const cardsRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const [rootHeight, setRootHeight] = useState<number | null>(null);
