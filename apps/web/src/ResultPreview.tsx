@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import {
-  Badge,
   Button,
   Group,
   Menu,
@@ -88,6 +87,13 @@ export function ResultPreview({
   // be subtracted from the budget — a hardcoded guess leaves dead space (or
   // overflow) below the grid. Null until first measured.
   const [gridChrome, setGridChrome] = useState<number | null>(null);
+  // Measured cards-strip chrome: strip height minus the card list height it
+  // was rendered with (card padding/header + strip paddingBottom + the
+  // strip's own horizontal scrollbar, whose thickness varies by OS). The
+  // hardcoded CARD_CHROME guess underestimated this, so strip + gaps + grid
+  // exceeded the root height by a few px and a vertical scrollbar appeared
+  // whenever the Values cards were visible. Null until first measured.
+  const [stripChrome, setStripChrome] = useState<number | null>(null);
 
   // The results panel is resizable (splitter): track its inner height so
   // the facet cards + grid can shrink to fit it instead of scrolling the
@@ -104,22 +110,23 @@ export function ResultPreview({
   }, []);
 
   // Vertical budget: facet card list (max 158) + grid viewport shrink into
-  // the measured height; schema row keeps a single-line reserve. The grid's
-  // `height` prop sizes only its scroll viewport, so its chrome (toolbar +
-  // footer + frame) is measured rather than guessed — see gridChrome below.
-  const SCHEMA_RESERVE = 26;
-  const CARD_CHROME = 52;
+  // the measured height. The grid's `height` prop sizes only its scroll
+  // viewport, so its chrome (toolbar + footer + frame) is measured rather
+  // than guessed — see gridChrome below.
+  const CARD_CHROME_FALLBACK = 52;
+  const stripChromeHeight = stripChrome ?? CARD_CHROME_FALLBACK;
   const GRID_CHROME_FALLBACK = 102;
   const gridChromeHeight = gridChrome ?? GRID_CHROME_FALLBACK;
-  // Root gap is 8px; with the cards strip there are two gaps, without it one.
-  const totalGaps = showValues ? 16 : 8;
+  // Root gap is 8px between the cards strip and the grid; the strip is
+  // display:none while hidden, so then there is no gap at all.
+  const totalGaps = showValues ? 8 : 0;
   let listMaxHeight = 158;
   let gridViewport: number | undefined;
   if (rootHeight !== null) {
-    const budget = Math.max(0, rootHeight - SCHEMA_RESERVE - totalGaps);
+    const budget = Math.max(0, rootHeight - totalGaps);
     gridViewport = 24 + Math.min(10, payload.rows.length) * 24;
     if (showValues) {
-      let excess = CARD_CHROME + listMaxHeight + gridChromeHeight + gridViewport - budget;
+      let excess = stripChromeHeight + listMaxHeight + gridChromeHeight + gridViewport - budget;
       if (excess > 0) {
         const shrink = Math.min(excess, listMaxHeight - 48);
         listMaxHeight -= shrink;
@@ -152,6 +159,9 @@ export function ResultPreview({
   // independent of the viewport height, so this converges after one pass and
   // stays stable across resize ticks (the functional update bails when the
   // value is unchanged, so it doesn't feed back into the allocation above).
+  // The cards-strip chrome is measured inside FacetCardsStrip (which
+  // re-renders on its own as entries land, without re-rendering this
+  // parent) and reported up via handleStripChromeMeasured below.
   useLayoutEffect(() => {
     const wrap = gridWrapRef.current;
     if (!wrap || gridViewport === undefined) return;
@@ -208,6 +218,12 @@ export function ResultPreview({
     storeRef.current.setColumnFilter(columnId, value);
   }, []);
 
+  // Stable callback for FacetCardsStrip's strip-chrome measurements; bails
+  // out when unchanged so measurement doesn't feed back into allocation.
+  const handleStripChromeMeasured = useCallback((measured: number) => {
+    setStripChrome((prev) => (prev === null || Math.abs(prev - measured) > 0.5 ? measured : prev));
+  }, []);
+
   // Grid -> cards horizontal scroll sync: mirror the table viewport's x
   // offset onto the facet cards strip above it. Memoized so the prop object
   // keeps its identity across facet-slice commits.
@@ -240,6 +256,7 @@ export function ResultPreview({
         globalFilter={globalFilter}
         storeRef={storeRef}
         onSetColumnFilter={setColumnFilter}
+        onStripChromeMeasured={handleStripChromeMeasured}
         listMaxHeight={listMaxHeight}
         cardsRef={cardsRef}
       />
@@ -298,21 +315,6 @@ export function ResultPreview({
           <DataGrid.Footer statusFormat="long" />
         </DataGrid>
       </div>
-
-      <Group
-        gap="xs"
-        wrap="nowrap"
-        style={{ flexShrink: 0, overflowX: "auto", paddingBottom: 2 }}
-      >
-        <Text size="sm" c="dimmed" style={{ flexShrink: 0 }}>
-          Schema:
-        </Text>
-        {payload.schema.map((column) => (
-          <Badge key={column.name} variant="light" color="gray" style={{ flexShrink: 0 }}>
-            {column.name}: {column.dtype}
-          </Badge>
-        ))}
-      </Group>
     </div>
   );
 }
@@ -774,6 +776,7 @@ function FacetCardsStrip({
   globalFilter,
   storeRef,
   onSetColumnFilter,
+  onStripChromeMeasured,
   listMaxHeight,
   cardsRef,
 }: {
@@ -784,6 +787,7 @@ function FacetCardsStrip({
   globalFilter: unknown;
   storeRef: { current: FacetStore };
   onSetColumnFilter: (columnId: string, value: unknown) => void;
+  onStripChromeMeasured: (chrome: number) => void;
   listMaxHeight: number;
   cardsRef: RefObject<HTMLDivElement | null>;
 }) {
@@ -794,6 +798,18 @@ function FacetCardsStrip({
   const facetStateRef = useRef(facetState);
   facetStateRef.current = facetState;
   const facetScheduledRef = useRef<{ payload: PreviewPayload; sig: string } | null>(null);
+
+  // Report the strip's actual chrome (strip height minus the list height it
+  // was rendered with) after every strip render: skeleton cards, real
+  // cards, and headers with a Clear button all have different heights, and
+  // this subtree re-renders on its own as entries land — the parent's
+  // layout effects don't run then. The parent bails out when unchanged.
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const el = cardsRef.current;
+    if (!el) return;
+    onStripChromeMeasured(el.offsetHeight - listMaxHeight);
+  });
 
   useEffect(() => {
     if (!visible) return;
@@ -894,8 +910,6 @@ function FacetCardsStrip({
             key={column.name}
             label={column.name}
             columnId={column.name}
-            rows={payload.rows}
-            previewTotalRows={payload.totalRows}
             filterValue={columnFilters.find((f) => f.id === column.name)?.value}
             entries={entries}
             onSetColumnFilter={onSetColumnFilter}
@@ -960,8 +974,6 @@ const ColumnFacetCardSkeleton = memo(function ColumnFacetCardSkeleton({
 const ColumnFacetCard = memo(function ColumnFacetCard({
   label,
   columnId,
-  rows,
-  previewTotalRows,
   filterValue,
   entries,
   onSetColumnFilter,
@@ -969,8 +981,6 @@ const ColumnFacetCard = memo(function ColumnFacetCard({
 }: {
   label: string;
   columnId: string;
-  rows: Row[];
-  previewTotalRows?: number;
   /** Current column filter value (undefined = no active filter). */
   filterValue: unknown;
   /** Facet entries computed by the scheduler (stable until filters/data change). */
@@ -979,7 +989,6 @@ const ColumnFacetCard = memo(function ColumnFacetCard({
   listMaxHeight: number;
 }) {
   const maxTotal = Math.max(1, ...entries.map((e) => e.total));
-  const truncated = previewTotalRows !== undefined && previewTotalRows > rows.length;
   // Serialize the active filter once per render instead of once per entry.
   const currentJson = filterValue === undefined ? undefined : JSON.stringify(filterValue);
 
@@ -1005,9 +1014,7 @@ const ColumnFacetCard = memo(function ColumnFacetCard({
             )}
           </Group>
           <Text size="xs" c="dimmed">
-            {entries.length} value{entries.length === 1 ? "" : "s"} · {formatCount(rows.length)}{" "}
-            preview rows
-            {truncated ? ` of ${formatCount(previewTotalRows)}` : ""}
+            {formatCount(entries.length)} value{entries.length === 1 ? "" : "s"}
           </Text>
           <div style={{ maxHeight: listMaxHeight, overflowY: "auto", marginTop: 4 }}>
             {entries.length === 0 ? (
