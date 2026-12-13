@@ -66,7 +66,14 @@ import {
   IconSum,
 } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
-import { FlowFileSchema, FlowSchema, PORTS, defaultSourcePort } from "@polar-sextant/flow";
+import {
+  DEFAULT_PREVIEW_ROWS,
+  FlowFileSchema,
+  FlowSchema,
+  MAX_PREVIEW_ROWS,
+  PORTS,
+  defaultSourcePort,
+} from "@polar-sextant/flow";
 import {
   checkApiHealth,
   createConnectionRequest,
@@ -190,6 +197,23 @@ function readStoredInspectorWidth(): number {
   );
 }
 
+/** localStorage key for the default preview row limit (0 = no limit). */
+const DEFAULT_PREVIEW_ROWS_STORAGE_KEY = "polar-sextant:default-preview-rows";
+
+function readStoredDefaultPreviewRows(): number {
+  try {
+    const raw = localStorage.getItem(DEFAULT_PREVIEW_ROWS_STORAGE_KEY);
+    if (raw === null) return DEFAULT_PREVIEW_ROWS;
+    if (raw.trim() === "") return 0;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return DEFAULT_PREVIEW_ROWS;
+    return Math.min(Math.floor(n), MAX_PREVIEW_ROWS);
+  } catch {
+    // localStorage unavailable — fall through to the default limit.
+    return DEFAULT_PREVIEW_ROWS;
+  }
+}
+
 /** Bottom-pane height (index 1) from splitter sizes, or null when collapsed. */
 function resultsHeightFromSizes(sizes: SplitterPaneSize[]): number | null {
   const height = Number.parseFloat(String(sizes[1] ?? ""));
@@ -291,6 +315,16 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Default preview rows setting (Settings dialog): 0 = no limit.
+  const [defaultPreviewRows, setDefaultPreviewRows] = useState(readStoredDefaultPreviewRows);
+  const handleDefaultPreviewRowsChange = (value: number) => {
+    setDefaultPreviewRows(value);
+    try {
+      localStorage.setItem(DEFAULT_PREVIEW_ROWS_STORAGE_KEY, String(value));
+    } catch {
+      // Persistence is best-effort; the in-memory setting still applies.
+    }
+  };
   const [savedFlows, setSavedFlows] = useState<
     Array<{ id: string; name: string; updatedAt: string }>
   >([]);
@@ -882,7 +916,7 @@ export function App() {
     setShowResults(true);
     setResultsTab("preview");
     try {
-      const result = await runFlowRequest(serializedFlow, nodeId, 1000);
+      const result = await runFlowRequest(serializedFlow, nodeId, defaultPreviewRows);
       setLastRun(result);
       setRunError(null);
       const signals = result.signals ?? {};
@@ -1388,7 +1422,12 @@ export function App() {
         </Splitter>
       </AppShell.Main>
 
-      <SettingsModal opened={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsModal
+        opened={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        defaultPreviewRows={defaultPreviewRows}
+        onDefaultPreviewRowsChange={handleDefaultPreviewRowsChange}
+      />
 
       <Modal
         opened={libraryOpen}

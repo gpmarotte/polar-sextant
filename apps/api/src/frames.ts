@@ -6,11 +6,11 @@ import type {
   FileFormat,
   PreviewPayload,
 } from "@polar-sextant/flow";
-import { MAX_PREVIEW_ROWS } from "@polar-sextant/flow";
+import { DEFAULT_PREVIEW_ROWS, MAX_PREVIEW_ROWS } from "@polar-sextant/flow";
 
 export type Frame = ReturnType<typeof pl.readCSV>;
 
-export const DEFAULT_PREVIEW_LIMIT = 1000;
+export const DEFAULT_PREVIEW_LIMIT = DEFAULT_PREVIEW_ROWS;
 
 export async function readFrame(path: string, format: FileFormat): Promise<Frame> {
   switch (format) {
@@ -176,6 +176,10 @@ export function serializeFrame(df: Frame, format: ExportFormat): Buffer {
 
 export function clampPreviewLimit(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(n) || n <= 0) return DEFAULT_PREVIEW_LIMIT;
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_PREVIEW_LIMIT;
+  // 0 (or an empty string, which Number() also maps to 0) means "no limit":
+  // return everything up to the hard cap. Absent/invalid values fall back to
+  // the default above (Number(undefined) is NaN).
+  if (n === 0) return MAX_PREVIEW_ROWS;
   return Math.min(Math.floor(n), MAX_PREVIEW_ROWS);
 }

@@ -11,6 +11,7 @@ import type {
   SavedFlowInput,
   UploadedFile,
 } from "@polar-sextant/flow";
+import { DEFAULT_PREVIEW_ROWS } from "@polar-sextant/flow";
 
 const API_HINT = "Is the API server running? Start it with `npm run dev:api`.";
 
@@ -56,7 +57,8 @@ export class RunError extends Error {
 export async function runFlowRequest(
   flow: Flow,
   nodeId?: string,
-  previewLimit = 1000,
+  /** Rows per preview; 0 = no limit (server caps at MAX_PREVIEW_ROWS). */
+  previewLimit = DEFAULT_PREVIEW_ROWS,
 ): Promise<RunResponse> {
   let res: Response;
   try {

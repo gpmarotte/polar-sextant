@@ -420,12 +420,15 @@ export const FlowFileSchema = z.object({
 });
 export type FlowFile = z.infer<typeof FlowFileSchema>;
 
+/** Default rows returned per preview when the client sends no limit. */
+export const DEFAULT_PREVIEW_ROWS = 1000;
+/** Hard cap on preview rows; a limit of 0 ("no limit") returns up to this many. */
 export const MAX_PREVIEW_ROWS = 5000;
 
 export const RunRequestSchema = z.object({
   flow: FlowSchema,
-  /** Max rows returned in the preview (default 1000, max 5000). */
-  previewLimit: z.number().int().positive().max(MAX_PREVIEW_ROWS).optional(),
+  /** Max rows returned in the preview (default 1000; 0 = no limit, capped at MAX_PREVIEW_ROWS). */
+  previewLimit: z.number().int().min(0).max(MAX_PREVIEW_ROWS).optional(),
   /** Preview this node's frame instead of the flow output (on-demand inspect). */
   nodeId: id.optional(),
 });
