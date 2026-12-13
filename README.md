@@ -106,3 +106,11 @@ npm run smoke:api
 
 Uploads fail if only the web server is running (the API on port 3001 does
 the Polars parsing); the UI shows an “API server offline” banner in that case.
+
+## Build
+
+# 1. Build the optimized bundle (tsc + vite build -> apps/web/dist)
+npm run build:web
+
+# 2. Serve it locally (production preview)
+npm run preview --workspace=@polar-sextant/web

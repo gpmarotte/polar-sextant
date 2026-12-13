@@ -8,7 +8,6 @@ import {
   NumberFormatter,
   Paper,
   Text,
-  Tooltip,
   UnstyledButton,
 } from "@mantine/core";
 import { DataGrid, useDataGrid } from "@mantine/data-grid";
@@ -102,6 +101,12 @@ export function ResultPreview({
     }
     if (excess > 0) {
       listMaxHeight = Math.max(24, listMaxHeight - excess);
+    }
+    if (excess < 0) {
+      // Surplus space (e.g. Values cards hidden, or a tall panel): grow
+      // the grid viewport to fill the panel instead of leaving dead
+      // space below the schema row.
+      gridViewport -= excess;
     }
   }
 
@@ -746,14 +751,15 @@ function ColumnFacetCard({
                 const isActive =
                   currentValue !== undefined &&
                   JSON.stringify(currentValue) === JSON.stringify(entry.value);
+                // Faceted counts exclude this column's own filter, which
+                // would paint every row blue after a selection. While this
+                // column has an active filter, only the selected row keeps
+                // its blue bar; the rest show gray (total) only.
+                const effectiveFiltered =
+                  currentValue === undefined || isActive ? entry.filtered : 0;
                 return (
-                  <Tooltip
-                    key={entry.key}
-                    label={`${formatCount(entry.filtered)} filtered · ${formatCount(entry.total)} total`}
-                    openDelay={400}
-                    withinPortal
-                  >
                     <UnstyledButton
+                      key={entry.key}
                       type="button"
                       onClick={() => selectEntry(entry)}
                       style={{
@@ -782,7 +788,7 @@ function ColumnFacetCard({
                           top: 0,
                           bottom: 0,
                           left: 0,
-                          width: `${(entry.filtered / maxTotal) * 100}%`,
+                          width: `${(effectiveFiltered / maxTotal) * 100}%`,
                           background: "var(--mantine-color-blue-light)",
                         }}
                       />
@@ -813,7 +819,6 @@ function ColumnFacetCard({
                         )}
                       </span>
                     </UnstyledButton>
-                  </Tooltip>
                 );
               })
             )}
