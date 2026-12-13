@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
 import {
   Badge,
   Button,
@@ -7,6 +7,7 @@ import {
   Menu,
   NumberFormatter,
   Paper,
+  Skeleton,
   Text,
   UnstyledButton,
 } from "@mantine/core";
@@ -18,6 +19,26 @@ import type { ExportFormat, PreviewPayload } from "@polar-sextant/flow";
 type Row = Record<string, unknown>;
 
 const NUMERIC_DTYPE = /Int|UInt|Float|Decimal/i;
+
+/** Max main-thread busy time per facet-computation slice before yielding. */
+const SLICE_BUDGET_MS = 8;
+const EMPTY_FACET_ENTRIES: Record<string, FacetEntry[]> = {};
+
+/**
+ * DataGrid compact styling. `xs` is the smallest named DataGrid size; these
+ * `--dg-*` overrides take the preview one step below it for a denser table.
+ * Module-level (stable identity): a fresh style object per render would
+ * churn the grid on every facet-slice commit.
+ */
+const PREVIEW_GRID_STYLE = {
+  fontFamily: "var(--mantine-font-family-monospace)",
+  "--dg-font-size": "11px",
+  "--dg-row-height": "24px",
+  "--dg-header-height": "24px",
+  "--dg-cell-padding-x": "6px",
+  "--dg-cell-padding-y": "2px",
+  "--dg-icon-size": "12px",
+} as CSSProperties;
 
 /**
  * Formats offered by the toolbar Export menu. These are the server export
@@ -60,7 +81,13 @@ export function ResultPreview({
   const [showValues, setShowValues] = useState(false);
   const cardsRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const gridWrapRef = useRef<HTMLDivElement>(null);
   const [rootHeight, setRootHeight] = useState<number | null>(null);
+  // Measured grid chrome (toolbar + footer + frame around the scroll
+  // viewport). The `height` prop sizes only the viewport, so the chrome must
+  // be subtracted from the budget — a hardcoded guess leaves dead space (or
+  // overflow) below the grid. Null until first measured.
+  const [gridChrome, setGridChrome] = useState<number | null>(null);
 
   // The results panel is resizable (splitter): track its inner height so
   // the facet cards + grid can shrink to fit it instead of scrolling the
@@ -77,51 +104,84 @@ export function ResultPreview({
   }, []);
 
   // Vertical budget: facet card list (max 158) + grid viewport shrink into
-  // the measured height; schema row keeps a single-line reserve.
+  // the measured height; schema row keeps a single-line reserve. The grid's
+  // `height` prop sizes only its scroll viewport, so its chrome (toolbar +
+  // footer + frame) is measured rather than guessed — see gridChrome below.
   const SCHEMA_RESERVE = 26;
-  const TOTAL_GAPS = 16;
   const CARD_CHROME = 52;
-  const GRID_CHROME = 102;
+  const GRID_CHROME_FALLBACK = 102;
+  const gridChromeHeight = gridChrome ?? GRID_CHROME_FALLBACK;
+  // Root gap is 8px; with the cards strip there are two gaps, without it one.
+  const totalGaps = showValues ? 16 : 8;
   let listMaxHeight = 158;
   let gridViewport: number | undefined;
   if (rootHeight !== null) {
-    const budget = Math.max(0, rootHeight - SCHEMA_RESERVE - TOTAL_GAPS);
+    const budget = Math.max(0, rootHeight - SCHEMA_RESERVE - totalGaps);
     gridViewport = 24 + Math.min(10, payload.rows.length) * 24;
-    let excess =
-      (showValues ? CARD_CHROME + listMaxHeight : 0) + GRID_CHROME + gridViewport - budget;
-    if (excess > 0) {
-      const shrink = Math.min(excess, listMaxHeight - 48);
-      listMaxHeight -= shrink;
-      excess -= shrink;
-    }
-    if (excess > 0) {
-      const shrink = Math.min(excess, gridViewport - 72);
-      gridViewport -= shrink;
-      excess -= shrink;
-    }
-    if (excess > 0) {
-      listMaxHeight = Math.max(24, listMaxHeight - excess);
-    }
-    if (excess < 0) {
-      // Surplus space (e.g. Values cards hidden, or a tall panel): grow
-      // the grid viewport to fill the panel instead of leaving dead
-      // space below the schema row.
-      gridViewport -= excess;
+    if (showValues) {
+      let excess = CARD_CHROME + listMaxHeight + gridChromeHeight + gridViewport - budget;
+      if (excess > 0) {
+        const shrink = Math.min(excess, listMaxHeight - 48);
+        listMaxHeight -= shrink;
+        excess -= shrink;
+      }
+      if (excess > 0) {
+        const shrink = Math.min(excess, gridViewport - 72);
+        gridViewport -= shrink;
+        excess -= shrink;
+      }
+      if (excess > 0) {
+        listMaxHeight = Math.max(24, listMaxHeight - excess);
+      }
+      if (excess < 0) {
+        // Surplus space (a tall panel): grow the grid viewport to fill it.
+        gridViewport -= excess;
+      }
+    } else {
+      // Cards hidden: the grid owns the whole budget. Size the viewport to
+      // fill it exactly (minus the grid's own chrome) so the content reaches
+      // the pane edges; keep a small floor so the header + a couple of rows
+      // stay usable on a very short pane. No card-list shrink here — the
+      // strip isn't rendered, so "shrinking" it would free no real space.
+      gridViewport = Math.max(72, budget - gridChromeHeight);
     }
   }
 
-  const facetKinds = payload.schema.map((column) => facetKindFor(column, payload.rows));
-  const columns = payload.schema.map((column, index) => {
-    const alignEnd = NUMERIC_DTYPE.test(column.dtype);
-    return {
-      accessorKey: column.name,
-      header: column.name,
-      enableSorting: true,
-      filterFn: FILTER_FNS[facetKinds[index]],
-      meta: alignEnd ? { align: "end" as const } : undefined,
-      cell: ({ getValue }: { getValue: () => unknown }) => formatCell(getValue()),
-    };
+  // Measure the grid chrome once it has a definite viewport height: total
+  // wrapper height minus the viewport height we asked for. Chrome is
+  // independent of the viewport height, so this converges after one pass and
+  // stays stable across resize ticks (the functional update bails when the
+  // value is unchanged, so it doesn't feed back into the allocation above).
+  useLayoutEffect(() => {
+    const wrap = gridWrapRef.current;
+    if (!wrap || gridViewport === undefined) return;
+    const measured = wrap.offsetHeight - gridViewport;
+    setGridChrome((prev) => (prev === null || Math.abs(prev - measured) > 0.5 ? measured : prev));
   });
+
+  // Memoized on the payload: a fresh `columns` array (with fresh `cell` /
+  // `filterFn` closures) on every render would rebuild the TanStack column
+  // instances and re-run `prepareColumns` on each resize tick. The payload is
+  // stable between runs, so these only recompute when the data/schema changes.
+  const facetKinds = useMemo(
+    () => payload.schema.map((column) => facetKindFor(column, payload.rows)),
+    [payload.schema, payload.rows],
+  );
+  const columns = useMemo(
+    () =>
+      payload.schema.map((column, index) => {
+        const alignEnd = NUMERIC_DTYPE.test(column.dtype);
+        return {
+          accessorKey: column.name,
+          header: column.name,
+          enableSorting: true,
+          filterFn: FILTER_FNS[facetKinds[index]],
+          meta: alignEnd ? { align: "end" as const } : undefined,
+          cell: ({ getValue }: { getValue: () => unknown }) => formatCell(getValue()),
+        };
+      }),
+    [payload.schema, facetKinds],
+  );
 
   const store = useDataGrid({
     data: payload.rows,
@@ -139,6 +199,27 @@ export function ResultPreview({
     onGlobalFilterChange: setGlobalFilter,
   });
 
+  // The store object (and its inline methods) are recreated every render, but
+  // the underlying table instance is stable. Expose a stable setter so the
+  // memoized facet cards don't re-render just because the store identity changed.
+  const storeRef = useRef(store);
+  storeRef.current = store;
+  const setColumnFilter = useCallback((columnId: string, value: unknown) => {
+    storeRef.current.setColumnFilter(columnId, value);
+  }, []);
+
+  // Grid -> cards horizontal scroll sync: mirror the table viewport's x
+  // offset onto the facet cards strip above it. Memoized so the prop object
+  // keeps its identity across facet-slice commits.
+  const gridScrollAreaProps = useMemo(
+    () => ({
+      onScrollPositionChange: ({ x }: { x: number }) => {
+        if (cardsRef.current) cardsRef.current.scrollLeft = x;
+      },
+    }),
+    [],
+  );
+
   return (
     <div
       ref={rootRef}
@@ -151,104 +232,72 @@ export function ResultPreview({
         gap: 8,
       }}
     >
-      {showValues && (
-        <div
-          ref={cardsRef}
-          style={{
-            display: "flex",
-            gap: 8,
-            flexShrink: 0,
-            overflowX: "auto",
-            paddingBottom: 4,
-            fontFamily: "var(--mantine-font-family-monospace)",
-          }}
+      <FacetCardsStrip
+        visible={showValues}
+        payload={payload}
+        facetKinds={facetKinds}
+        columnFilters={columnFilters}
+        globalFilter={globalFilter}
+        storeRef={storeRef}
+        onSetColumnFilter={setColumnFilter}
+        listMaxHeight={listMaxHeight}
+        cardsRef={cardsRef}
+      />
+      {/* Measurement wrapper: its height minus the viewport height we pass
+          to the grid yields the grid chrome (see useLayoutEffect above). */}
+      <div ref={gridWrapRef} style={{ flexShrink: 0 }}>
+        <DataGrid
+          store={store}
+          highlightOnHover
+          height={gridViewport}
+          estimateRowHeight={24}
+          scrollAreaProps={gridScrollAreaProps}
+          style={PREVIEW_GRID_STYLE}
         >
-          {payload.schema.map((column, index) => (
-            <ColumnFacetCard
-              key={column.name}
-              label={column.name}
-              columnId={column.name}
-              kind={facetKinds[index]}
-              dtype={column.dtype}
-              rows={payload.rows}
-              previewTotalRows={payload.totalRows}
-              store={store}
-              listMaxHeight={listMaxHeight}
-            />
-          ))}
-        </div>
-      )}
-      <DataGrid
-        store={store}
-        highlightOnHover
-        height={gridViewport}
-        estimateRowHeight={24}
-        // Grid -> cards horizontal scroll sync: mirror the table viewport's
-        // x offset onto the facet cards strip above it.
-        scrollAreaProps={{
-          onScrollPositionChange: ({ x }) => {
-            if (cardsRef.current) cardsRef.current.scrollLeft = x;
-          },
-        }}
-        // `xs` is the smallest named DataGrid size; these `--dg-*` overrides
-        // take the preview one step below it for a denser table. User style
-        // wins over the size vars the grid generates for itself.
-        style={
-          {
-            flexShrink: 0,
-            fontFamily: "var(--mantine-font-family-monospace)",
-            "--dg-font-size": "11px",
-            "--dg-row-height": "24px",
-            "--dg-header-height": "24px",
-            "--dg-cell-padding-x": "6px",
-            "--dg-cell-padding-y": "2px",
-            "--dg-icon-size": "12px",
-          } as CSSProperties
-        }
-      >
-        <DataGrid.Toolbar>
-          <DataGrid.GlobalFilter placeholder="Filter preview…" />
-          <div style={{ flex: 1 }} />
-          <DataGrid.ColumnVisibilityToggle />
-          <Button
-            variant={showValues ? "light" : "default"}
-            color={showValues ? "blue" : undefined}
-            size="grid-toolbar"
-            leftSection={<IconListDetails size={16} />}
-            aria-pressed={showValues}
-            title="Toggle column values"
-            onClick={() => setShowValues((v) => !v)}
-          >
-            Values
-          </Button>
-          {onExport && (
-            <Menu withinPortal position="bottom-end">
-              <Menu.Target>
-                <Button
-                  variant="default"
-                  size="grid-toolbar"
-                  leftSection={<IconDownload size={16} />}
-                  loading={exporting}
-                >
-                  Export
-                </Button>
-              </Menu.Target>
-              <Menu.Dropdown>
-                {EXPORT_FORMATS.map((format) => (
-                  <Menu.Item
-                    key={format.value}
-                    disabled={exporting}
-                    onClick={() => onExport(format.value)}
+          <DataGrid.Toolbar>
+            <DataGrid.GlobalFilter placeholder="Filter preview…" />
+            <div style={{ flex: 1 }} />
+            <DataGrid.ColumnVisibilityToggle />
+            <Button
+              variant={showValues ? "light" : "default"}
+              color={showValues ? "blue" : undefined}
+              size="grid-toolbar"
+              leftSection={<IconListDetails size={16} />}
+              aria-pressed={showValues}
+              title="Toggle column values"
+              onClick={() => setShowValues((v) => !v)}
+            >
+              Values
+            </Button>
+            {onExport && (
+              <Menu withinPortal position="bottom-end">
+                <Menu.Target>
+                  <Button
+                    variant="default"
+                    size="grid-toolbar"
+                    leftSection={<IconDownload size={16} />}
+                    loading={exporting}
                   >
-                    {format.label}
-                  </Menu.Item>
-                ))}
-              </Menu.Dropdown>
-            </Menu>
-          )}
-        </DataGrid.Toolbar>
-        <DataGrid.Footer statusFormat="long" />
-      </DataGrid>
+                    Export
+                  </Button>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  {EXPORT_FORMATS.map((format) => (
+                    <Menu.Item
+                      key={format.value}
+                      disabled={exporting}
+                      onClick={() => onExport(format.value)}
+                    >
+                      {format.label}
+                    </Menu.Item>
+                  ))}
+                </Menu.Dropdown>
+              </Menu>
+            )}
+          </DataGrid.Toolbar>
+          <DataGrid.Footer statusFormat="long" />
+        </DataGrid>
+      </div>
 
       <Group
         gap="xs"
@@ -287,8 +336,6 @@ interface FacetEntry {
 
 interface FacetStore {
   table?: unknown;
-  getColumnFilterValue: (columnId: string) => unknown;
-  setColumnFilter: (columnId: string, value: unknown) => void;
 }
 
 type FilterRow = { getValue: (columnId: string) => unknown };
@@ -368,6 +415,23 @@ const FILTER_FNS: Record<
   },
 };
 
+/**
+ * Resolves once the browser is idle (or after a bounded wait), letting the
+ * facet scheduler paint skeletons / partially filled cards between slices
+ * instead of monopolizing the main thread.
+ */
+function yieldToIdle(): Promise<void> {
+  return new Promise((resolve) => {
+    const ric = (
+      window as unknown as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      }
+    ).requestIdleCallback;
+    if (ric) ric.call(window, () => resolve(), { timeout: 50 });
+    else setTimeout(resolve, 0);
+  });
+}
+
 /** Raw faceted value→count map from the underlying TanStack table (the Mantine store wrapper drops counts). */
 function rawFacetedMap(store: FacetStore, columnId: string): Map<unknown, number> | undefined {
   const table = store.table as
@@ -397,10 +461,9 @@ function buildFacetEntries(args: {
   dtype: string;
   columnId: string;
   rows: Row[];
-  store: FacetStore;
+  faceted: Map<unknown, number> | undefined;
 }): FacetEntry[] {
-  const { kind, dtype, columnId, rows, store } = args;
-  const faceted = rawFacetedMap(store, columnId);
+  const { kind, dtype, columnId, rows, faceted } = args;
 
   if (kind === "categorical") {
     const totals = new Map<string | null, number>();
@@ -690,34 +753,239 @@ function buildFacetEntries(args: {
   });
 }
 
-function ColumnFacetCard({
+/**
+ * The facet cards strip: owns the computed entries and the chunked
+ * scheduler that fills them. Kept as its own subtree (always mounted,
+ * `display: none` while hidden) so a slice commit re-renders only the
+ * strip — never the parent, whose DataGrid would otherwise re-render with
+ * every slice. Entries are computed here instead of synchronously during
+ * card render: showing the strip first paints skeleton cards, then columns
+ * are filled in short slices (~SLICE_BUDGET_MS each) separated by idle
+ * yields, so the compute never blocks the main thread. `source` ties the
+ * entries to the payload they were computed from — entries from a previous
+ * payload are ignored (skeletons), while entries from the same payload
+ * stay visible (stale) until a filter-driven recompute replaces them.
+ */
+function FacetCardsStrip({
+  visible,
+  payload,
+  facetKinds,
+  columnFilters,
+  globalFilter,
+  storeRef,
+  onSetColumnFilter,
+  listMaxHeight,
+  cardsRef,
+}: {
+  visible: boolean;
+  payload: PreviewPayload;
+  facetKinds: FacetKind[];
+  columnFilters: ColumnFiltersState;
+  globalFilter: unknown;
+  storeRef: { current: FacetStore };
+  onSetColumnFilter: (columnId: string, value: unknown) => void;
+  listMaxHeight: number;
+  cardsRef: RefObject<HTMLDivElement | null>;
+}) {
+  const [facetState, setFacetState] = useState<{
+    source: PreviewPayload;
+    entries: Record<string, FacetEntry[]>;
+  }>({ source: payload, entries: EMPTY_FACET_ENTRIES });
+  const facetStateRef = useRef(facetState);
+  facetStateRef.current = facetState;
+  const facetScheduledRef = useRef<{ payload: PreviewPayload; sig: string } | null>(null);
+
+  useEffect(() => {
+    if (!visible) return;
+    const sig = JSON.stringify([columnFilters, globalFilter]);
+    const scheduled = facetScheduledRef.current;
+    if (scheduled && scheduled.payload === payload && scheduled.sig === sig) return;
+    facetScheduledRef.current = { payload, sig };
+
+    let cancelled = false;
+    let finished = false;
+    const job = async () => {
+      // Let the skeleton commit paint before any compute starts.
+      await yieldToIdle();
+      if (cancelled) return;
+      const current = facetStateRef.current;
+      const sameSource =
+        current.source.rows === payload.rows && current.source.schema === payload.schema;
+      const baseEntries = sameSource ? current.entries : EMPTY_FACET_ENTRIES;
+      // No prior entries for this payload: reveal each card as soon as its
+      // slice lands. Recomputing after a filter change: accumulate locally
+      // and swap all cards atomically at the end, keeping the previous
+      // (stale) counts visible meanwhile instead of flashing skeletons.
+      const progressive = Object.keys(baseEntries).length === 0;
+      const nextEntries: Record<string, FacetEntry[]> = { ...baseEntries };
+      // Progressive commits are batched per slice (one setState per yield),
+      // not per column.
+      let sliceEntries: Record<string, FacetEntry[]> = {};
+      const flushSlice = () => {
+        if (Object.keys(sliceEntries).length === 0) return;
+        const toFlush = sliceEntries;
+        sliceEntries = {};
+        setFacetState((prev) => {
+          const base =
+            prev.source.rows === payload.rows && prev.source.schema === payload.schema
+              ? prev.entries
+              : EMPTY_FACET_ENTRIES;
+          return { source: payload, entries: { ...base, ...toFlush } };
+        });
+      };
+      let sliceStart = performance.now();
+      for (let i = 0; i < payload.schema.length; i++) {
+        if (cancelled) return;
+        const column = payload.schema[i];
+        const entries = buildFacetEntries({
+          kind: facetKinds[i],
+          dtype: column.dtype,
+          columnId: column.name,
+          rows: payload.rows,
+          faceted: rawFacetedMap(storeRef.current, column.name),
+        });
+        if (progressive) sliceEntries[column.name] = entries;
+        else nextEntries[column.name] = entries;
+        const last = i === payload.schema.length - 1;
+        if (last || performance.now() - sliceStart >= SLICE_BUDGET_MS) {
+          flushSlice();
+          if (!last) {
+            await yieldToIdle();
+            sliceStart = performance.now();
+          }
+        }
+      }
+      if (cancelled) return;
+      finished = true;
+      if (!progressive) setFacetState({ source: payload, entries: nextEntries });
+    };
+    void job();
+    return () => {
+      cancelled = true;
+      // An unfinished job must be reschedulable (e.g. Values toggled back on
+      // with the same payload/filters); a finished one stays cached.
+      if (!finished) facetScheduledRef.current = null;
+    };
+  }, [visible, payload, facetKinds, columnFilters, globalFilter, storeRef]);
+
+  const facetSourceMatches =
+    facetState.source.rows === payload.rows && facetState.source.schema === payload.schema;
+  const readyFacetEntries = facetSourceMatches ? facetState.entries : EMPTY_FACET_ENTRIES;
+  const valuesLoading = payload.schema.some((c) => readyFacetEntries[c.name] === undefined);
+
+  return (
+    <div
+      ref={cardsRef}
+      aria-busy={(visible && valuesLoading) || undefined}
+      aria-hidden={!visible || undefined}
+      style={{
+        display: visible ? "flex" : "none",
+        gap: 8,
+        flexShrink: 0,
+        overflowX: "auto",
+        paddingBottom: 4,
+        fontFamily: "var(--mantine-font-family-monospace)",
+      }}
+    >
+      {payload.schema.map((column) => {
+        const entries = readyFacetEntries[column.name];
+        return entries !== undefined ? (
+          <ColumnFacetCard
+            key={column.name}
+            label={column.name}
+            columnId={column.name}
+            rows={payload.rows}
+            previewTotalRows={payload.totalRows}
+            filterValue={columnFilters.find((f) => f.id === column.name)?.value}
+            entries={entries}
+            onSetColumnFilter={onSetColumnFilter}
+            listMaxHeight={listMaxHeight}
+          />
+        ) : (
+          <ColumnFacetCardSkeleton key={column.name} label={column.name} listMaxHeight={listMaxHeight} />
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * Placeholder shown while a column's facet entries are being computed by
+ * the scheduler in FacetCardsStrip. Mirrors ColumnFacetCard's geometry
+ * (260px Paper, header, subheader, `listMaxHeight` list) so swapping in the
+ * real card causes no layout shift. The column label is real — it comes
+ * from the schema, which is known immediately; only the values are pending.
+ */
+const ColumnFacetCardSkeleton = memo(function ColumnFacetCardSkeleton({
+  label,
+  listMaxHeight,
+}: {
+  label: string;
+  listMaxHeight: number;
+}) {
+  return (
+    <Paper withBorder radius="sm" p="xs" style={{ flex: "0 0 260px", width: 260 }}>
+      <Text size="xs" fw={600} truncate>
+        {label}
+      </Text>
+      <div aria-hidden="true" style={{ marginTop: 6 }}>
+        <Skeleton height="0.75rem" width="55%" radius={4} />
+      </div>
+      <div
+        aria-hidden="true"
+        style={{
+          maxHeight: listMaxHeight,
+          overflow: "hidden",
+          marginTop: 8,
+          display: "flex",
+          flexDirection: "column",
+          gap: 4,
+        }}
+      >
+        {Array.from({ length: 8 }, (_, i) => (
+          <Skeleton key={i} height="1.05rem" radius={4} width={i % 3 === 2 ? "70%" : "100%"} />
+        ))}
+      </div>
+    </Paper>
+  );
+});
+
+/**
+ * Memoized: entries are computed by the scheduler in FacetCardsStrip (keeping
+ * their identity between renders), so during a panel resize only
+ * `listMaxHeight` changes and the card re-renders just to apply the new
+ * list height — no O(rows) facet scans happen here.
+ * `onSetColumnFilter` is a stable callback.
+ */
+const ColumnFacetCard = memo(function ColumnFacetCard({
   label,
   columnId,
-  kind,
-  dtype,
   rows,
   previewTotalRows,
-  store,
+  filterValue,
+  entries,
+  onSetColumnFilter,
   listMaxHeight,
 }: {
   label: string;
   columnId: string;
-  kind: FacetKind;
-  dtype: string;
   rows: Row[];
   previewTotalRows?: number;
-  store: FacetStore;
+  /** Current column filter value (undefined = no active filter). */
+  filterValue: unknown;
+  /** Facet entries computed by the scheduler (stable until filters/data change). */
+  entries: FacetEntry[];
+  onSetColumnFilter: (columnId: string, value: unknown) => void;
   listMaxHeight: number;
 }) {
-  const currentValue = store.getColumnFilterValue(columnId);
-  const entries = buildFacetEntries({ kind, dtype, columnId, rows, store });
   const maxTotal = Math.max(1, ...entries.map((e) => e.total));
   const truncated = previewTotalRows !== undefined && previewTotalRows > rows.length;
+  // Serialize the active filter once per render instead of once per entry.
+  const currentJson = filterValue === undefined ? undefined : JSON.stringify(filterValue);
 
   const selectEntry = (entry: FacetEntry) => {
-    const isActive =
-      currentValue !== undefined && JSON.stringify(currentValue) === JSON.stringify(entry.value);
-    store.setColumnFilter(columnId, isActive ? undefined : entry.value);
+    const isActive = currentJson !== undefined && currentJson === JSON.stringify(entry.value);
+    onSetColumnFilter(columnId, isActive ? undefined : entry.value);
   };
 
   return (
@@ -726,11 +994,11 @@ function ColumnFacetCard({
             <Text size="xs" fw={600} truncate>
               {label}
             </Text>
-            {currentValue !== undefined && (
+            {filterValue !== undefined && (
               <Button
                 size="xs"
                 variant="subtle"
-                onClick={() => store.setColumnFilter(columnId, undefined)}
+                onClick={() => onSetColumnFilter(columnId, undefined)}
               >
                 Clear
               </Button>
@@ -749,14 +1017,13 @@ function ColumnFacetCard({
             ) : (
               entries.map((entry) => {
                 const isActive =
-                  currentValue !== undefined &&
-                  JSON.stringify(currentValue) === JSON.stringify(entry.value);
+                  currentJson !== undefined && currentJson === JSON.stringify(entry.value);
                 // Faceted counts exclude this column's own filter, which
                 // would paint every row blue after a selection. While this
                 // column has an active filter, only the selected row keeps
                 // its blue bar; the rest show gray (total) only.
                 const effectiveFiltered =
-                  currentValue === undefined || isActive ? entry.filtered : 0;
+                  filterValue === undefined || isActive ? entry.filtered : 0;
                 return (
                     <UnstyledButton
                       key={entry.key}
@@ -825,7 +1092,7 @@ function ColumnFacetCard({
           </div>
     </Paper>
   );
-}
+});
 
 function formatCell(value: unknown): ReactNode {
   if (value === null || value === undefined) {
