@@ -147,6 +147,10 @@ const id = z.string().min(1);
 export const FilterOpSchema = z.enum([
   "eq",
   "neq",
+  "contains",
+  "notContains",
+  "startsWith",
+  "endsWith",
   "gt",
   "gte",
   "lt",
@@ -157,7 +161,19 @@ export const FilterOpSchema = z.enum([
 ]);
 export type FilterOp = z.infer<typeof FilterOpSchema>;
 
-const VALUE_OPS: ReadonlySet<string> = new Set(["eq", "neq", "gt", "gte", "lt", "lte", "in"]);
+const VALUE_OPS: ReadonlySet<string> = new Set([
+  "eq",
+  "neq",
+  "contains",
+  "notContains",
+  "startsWith",
+  "endsWith",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "in",
+]);
 
 export const FilterConditionSchema = z
   .object({

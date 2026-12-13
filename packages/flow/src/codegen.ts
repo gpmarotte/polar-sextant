@@ -168,6 +168,14 @@ function tsCondition(condition: FilterCondition): string {
       return `${column}.eq(pl.lit(${tsLiteral(condition.value)}))`;
     case "neq":
       return `${column}.neq(pl.lit(${tsLiteral(condition.value)}))`;
+    case "contains":
+      return `${column}.str.contains(${tsLiteral(String(condition.value))}, true)`;
+    case "notContains":
+      return `${column}.str.contains(${tsLiteral(String(condition.value))}, true).not()`;
+    case "startsWith":
+      return `${column}.str.startsWith(${tsLiteral(String(condition.value))})`;
+    case "endsWith":
+      return `${column}.str.endsWith(${tsLiteral(String(condition.value))})`;
     case "gt":
       return `${column}.gt(pl.lit(${tsLiteral(condition.value)}))`;
     case "gte":
@@ -194,6 +202,14 @@ function pyCondition(condition: { column: string; op: string; value?: unknown })
       return `(${column} == ${pyLiteral(condition.value)})`;
     case "neq":
       return `(${column} != ${pyLiteral(condition.value)})`;
+    case "contains":
+      return `${column}.str.contains(${pyLiteral(String(condition.value))}, literal=True)`;
+    case "notContains":
+      return `~${column}.str.contains(${pyLiteral(String(condition.value))}, literal=True)`;
+    case "startsWith":
+      return `${column}.str.starts_with(${pyLiteral(String(condition.value))})`;
+    case "endsWith":
+      return `${column}.str.ends_with(${pyLiteral(String(condition.value))})`;
     case "gt":
       return `(${column} > ${pyLiteral(condition.value)})`;
     case "gte":

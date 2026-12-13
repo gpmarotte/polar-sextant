@@ -19,6 +19,7 @@ import type {
   AggFn,
   BinaryOp,
   CastDtype,
+  ColumnSchema,
   DbConnectionInfo,
   DerivedColumn,
   FilterCondition,
@@ -40,6 +41,8 @@ export interface NodeInspectorProps {
   connections: DbConnectionInfo[];
   /** Column names available at this node's input (for pickers). */
   columnNames: string[];
+  /** Input columns with dtypes (drives which filter operators are offered). */
+  inputSchema: ColumnSchema[];
   onApply: (nodeId: string, flowData: Record<string, unknown>) => void;
   onPreview: (nodeId: string) => void;
   onDelete: (nodeId: string) => void;
@@ -117,14 +120,74 @@ function ColumnPicker({
 const OP_OPTIONS: Array<{ value: FilterOp; label: string }> = [
   { value: "eq", label: "= equals" },
   { value: "neq", label: "≠ not equals" },
+  { value: "contains", label: "contains" },
+  { value: "notContains", label: "doesn't contain" },
+  { value: "startsWith", label: "starts with" },
+  { value: "endsWith", label: "ends with" },
   { value: "gt", label: "> greater than" },
-  { value: "gte", label: "≥ ≥" },
+  { value: "gte", label: "≥ greater or equal than" },
   { value: "lt", label: "< less than" },
-  { value: "lte", label: "≤ ≤" },
+  { value: "lte", label: "≤ less or equal than" },
   { value: "in", label: "in (list)" },
   { value: "isNull", label: "is null" },
   { value: "notNull", label: "is not null" },
 ];
+
+type ColumnCategory = "string" | "numeric" | "temporal" | "boolean" | "other";
+
+function columnCategory(dtype: string | undefined): ColumnCategory {
+  if (!dtype) return "other";
+  if (/^(String|Utf8)$/i.test(dtype)) return "string";
+  if (/Bool/.test(dtype)) return "boolean";
+  if (/Date|Time/.test(dtype)) return "temporal";
+  if (/Int|UInt|Float|Decimal/.test(dtype)) return "numeric";
+  return "other";
+}
+
+const COMPARISON_OPS: FilterOp[] = [
+  "eq",
+  "neq",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "in",
+  "isNull",
+  "notNull",
+];
+
+const OPS_BY_CATEGORY: Record<ColumnCategory, FilterOp[]> = {
+  string: [
+    "eq",
+    "neq",
+    "contains",
+    "notContains",
+    "startsWith",
+    "endsWith",
+    "gt",
+    "gte",
+    "lt",
+    "lte",
+    "in",
+    "isNull",
+    "notNull",
+  ],
+  numeric: COMPARISON_OPS,
+  temporal: COMPARISON_OPS,
+  boolean: ["eq", "neq", "isNull", "notNull"],
+  other: COMPARISON_OPS,
+};
+
+/**
+ * Operators offered for a column, by its dtype. Null when the column's
+ * dtype is unknown (no schema yet) — callers then offer every operator and
+ * keep whatever op is already saved.
+ */
+function opsForColumn(schema: ColumnSchema[], column: string): FilterOp[] | null {
+  const entry = schema.find((c) => c.name === column);
+  if (!entry) return null;
+  return OPS_BY_CATEGORY[columnCategory(entry.dtype)];
+}
 
 interface ConditionDraft {
   column: string;
@@ -132,12 +195,19 @@ interface ConditionDraft {
   valueText: string;
 }
 
-function conditionsToDrafts(conditions: FilterCondition[]): ConditionDraft[] {
-  return conditions.map((c) => ({
-    column: c.column,
-    op: c.op,
-    valueText: valueToText(c.value),
-  }));
+function conditionsToDrafts(
+  conditions: FilterCondition[],
+  schema: ColumnSchema[] = [],
+): ConditionDraft[] {
+  return conditions.map((c) => {
+    const allowed = opsForColumn(schema, c.column);
+    return {
+      column: c.column,
+      // Fall back to eq when the saved op doesn't apply to the column type.
+      op: allowed === null || allowed.includes(c.op) ? c.op : "eq",
+      valueText: valueToText(c.value),
+    };
+  });
 }
 
 function draftsToConditions(drafts: ConditionDraft[]): FilterCondition[] {
@@ -158,42 +228,57 @@ function ConditionsEditor({
   drafts,
   onChange,
   columnNames,
+  inputSchema,
 }: {
   drafts: ConditionDraft[];
   onChange: (drafts: ConditionDraft[]) => void;
   columnNames: string[];
+  inputSchema: ColumnSchema[];
 }) {
   const update = (index: number, patch: Partial<ConditionDraft>) =>
     onChange(drafts.map((c, i) => (i === index ? { ...c, ...patch } : c)));
 
   return (
     <Stack gap="sm">
-      {drafts.map((condition, i) => (
-        <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
-          <ColumnPicker
-            value={condition.column}
-            options={columnNames}
-            onChange={(v) => update(i, { column: v })}
-          />
-          <Select
-            w={130}
-            data={OP_OPTIONS}
-            value={condition.op}
-            onChange={(v) => update(i, { op: (v as FilterOp) ?? "eq" })}
-          />
-          <TextInput
-            style={{ flex: 1 }}
-            placeholder={condition.op === "in" ? "a, b, c" : "value"}
-            disabled={condition.op === "isNull" || condition.op === "notNull"}
-            value={condition.valueText}
-            onChange={(e) => update(i, { valueText: e.currentTarget.value })}
-          />
-          <RemoveButton
-            label="Remove condition"
-            onClick={() => onChange(drafts.filter((_, j) => j !== i))}
-          />
-        </Group>
-      ))}
+      {drafts.map((condition, i) => {
+        const allowedOps = opsForColumn(inputSchema, condition.column);
+        const effectiveOp =
+          allowedOps && !allowedOps.includes(condition.op) ? "eq" : condition.op;
+        return (
+          <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
+            <ColumnPicker
+              value={condition.column}
+              options={columnNames}
+              onChange={(v) => {
+                const allowed = opsForColumn(inputSchema, v);
+                update(i, {
+                  column: v,
+                  op: allowed === null || allowed.includes(condition.op) ? condition.op : "eq",
+                });
+              }}
+            />
+            <Select
+              w={130}
+              data={
+                allowedOps ? OP_OPTIONS.filter((o) => allowedOps.includes(o.value)) : OP_OPTIONS
+              }
+              value={effectiveOp}
+              onChange={(v) => update(i, { op: (v as FilterOp) ?? "eq" })}
+            />
+            <TextInput
+              style={{ flex: 1 }}
+              placeholder={effectiveOp === "in" ? "a, b, c" : "value"}
+              disabled={effectiveOp === "isNull" || effectiveOp === "notNull"}
+              value={condition.valueText}
+              onChange={(e) => update(i, { valueText: e.currentTarget.value })}
+            />
+            <RemoveButton
+              label="Remove condition"
+              onClick={() => onChange(drafts.filter((_, j) => j !== i))}
+            />
+          </Group>
+        );
+      })}
       <Button
         variant="light"
         onClick={() =>
@@ -212,18 +297,25 @@ function ConditionsEditor({
 function FilterForm({
   initial,
   columnNames,
+  inputSchema,
   onApply,
 }: {
   initial: DataOf<"filter">;
   columnNames: string[];
+  inputSchema: ColumnSchema[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
-    conditionsToDrafts(initial.conditions),
+    conditionsToDrafts(initial.conditions, inputSchema),
   );
   return (
     <Stack gap="sm">
-      <ConditionsEditor drafts={drafts} onChange={setDrafts} columnNames={columnNames} />
+      <ConditionsEditor
+        drafts={drafts}
+        onChange={setDrafts}
+        columnNames={columnNames}
+        inputSchema={inputSchema}
+      />
       <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
     </Stack>
   );
@@ -232,14 +324,16 @@ function FilterForm({
 function SplitForm({
   initial,
   columnNames,
+  inputSchema,
   onApply,
 }: {
   initial: DataOf<"split">;
   columnNames: string[];
+  inputSchema: ColumnSchema[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
-    conditionsToDrafts(initial.conditions),
+    conditionsToDrafts(initial.conditions, inputSchema),
   );
   return (
     <Stack gap="sm">
@@ -248,7 +342,12 @@ function SplitForm({
         table handle on the right); the rest go to <b>rest</b> (bottom table
         handle on the right).
       </Text>
-      <ConditionsEditor drafts={drafts} onChange={setDrafts} columnNames={columnNames} />
+      <ConditionsEditor
+        drafts={drafts}
+        onChange={setDrafts}
+        columnNames={columnNames}
+        inputSchema={inputSchema}
+      />
       <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
     </Stack>
   );
@@ -1202,6 +1301,7 @@ export function NodeInspector({
   uploads,
   connections,
   columnNames,
+  inputSchema,
   onApply,
   onPreview,
   onDelete,
@@ -1249,7 +1349,12 @@ export function NodeInspector({
         />
       )}
       {kind === "filter" && (
-        <FilterForm initial={flowData as DataOf<"filter">} columnNames={columnNames} onApply={apply} />
+        <FilterForm
+          initial={flowData as DataOf<"filter">}
+          columnNames={columnNames}
+          inputSchema={inputSchema}
+          onApply={apply}
+        />
       )}
       {kind === "select" && (
         <SelectForm initial={flowData as DataOf<"select">} columnNames={columnNames} onApply={apply} />
@@ -1258,7 +1363,12 @@ export function NodeInspector({
         <WithColumnForm initial={flowData as DataOf<"withColumn">} columnNames={columnNames} onApply={apply} />
       )}
       {kind === "split" && (
-        <SplitForm initial={flowData as DataOf<"split">} columnNames={columnNames} onApply={apply} />
+        <SplitForm
+          initial={flowData as DataOf<"split">}
+          columnNames={columnNames}
+          inputSchema={inputSchema}
+          onApply={apply}
+        />
       )}
       {kind === "union" && (
         <Text size="sm" c="dimmed">

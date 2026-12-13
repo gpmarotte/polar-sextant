@@ -165,6 +165,10 @@ export function defaultFlowData(
 const OP_SYMBOLS: Record<FilterCondition["op"], string> = {
   eq: "=",
   neq: "≠",
+  contains: "contains",
+  notContains: "doesn't contain",
+  startsWith: "starts with",
+  endsWith: "ends with",
   gt: ">",
   gte: "≥",
   lt: "<",

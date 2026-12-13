@@ -2,7 +2,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { Flow, FlowNode } from "@polar-sextant/flow";
+import type { FilterCondition, Flow, FlowNode } from "@polar-sextant/flow";
+import { FilterConditionSchema } from "@polar-sextant/flow";
 import { runFlow } from "../src/flow/engine.js";
 import type { FlowSources } from "../src/flow/engine.js";
 import { FlowError } from "../src/flow/errors.js";
@@ -68,6 +69,15 @@ const flowOf = (nodes: FlowNode[], flowEdges: Flow["edges"]): Flow => ({
   version: 1,
   nodes,
   edges: flowEdges,
+});
+
+describe("FilterConditionSchema string ops", () => {
+  it("requires a value for string ops and accepts them with one", () => {
+    for (const op of ["contains", "notContains", "startsWith", "endsWith"] as const) {
+      expect(FilterConditionSchema.safeParse({ column: "category", op }).success).toBe(false);
+      expect(FilterConditionSchema.safeParse({ column: "category", op, value: "ru" }).success).toBe(true);
+    }
+  });
 });
 
 describe("validateFlow", () => {
@@ -185,6 +195,28 @@ describe("runFlow", () => {
     );
     expect(result.totalRows).toBe(1);
     expect(result.truncated).toBe(false);
+  });
+
+  it("runs string filter ops with literal (non-regex) semantics", async () => {
+    const runIds = async (op: FilterCondition["op"], value: string) => {
+      const flow = flowOf(
+        [
+          src("s", "orders"),
+          { id: "f", type: "filter", data: { conditions: [{ column: "category", op, value }] } },
+          out(),
+        ],
+        edges(["s", "f"], ["f", "out"]),
+      );
+      const result = await runFlow(flow, sources);
+      return result.preview.rows.map((r) => r["order_id"]);
+    };
+
+    expect(await runIds("contains", "ru")).toEqual([1, 3]);
+    expect(await runIds("notContains", "ru")).toEqual([2, 4]);
+    expect(await runIds("startsWith", "fr")).toEqual([1, 3]);
+    expect(await runIds("endsWith", "ry")).toEqual([4]);
+    // Literal, not regex: ".*" appears in no category.
+    expect(await runIds("contains", ".*")).toEqual([]);
   });
 
   it("without an output node, a full run previews the last data node", async () => {

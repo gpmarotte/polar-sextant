@@ -133,6 +133,48 @@ describe("generatePythonCode", () => {
   });
 });
 
+describe("string filter ops codegen", () => {
+  const stringFlow: Flow = {
+    version: 1,
+    nodes: [
+      { id: "s", type: "source", data: { fileId: "orders-id" } },
+      {
+        id: "f",
+        type: "filter",
+        data: {
+          conditions: [
+            { column: "category", op: "contains", value: "ru" },
+            { column: "category", op: "notContains", value: "veg" },
+            { column: "name", op: "startsWith", value: "A" },
+            { column: "name", op: "endsWith", value: "e" },
+          ],
+        },
+      },
+      { id: "out", type: "output", data: {} },
+    ],
+    edges: [
+      { source: "s", target: "f" },
+      { source: "f", target: "out" },
+    ],
+  };
+
+  it("emits literal string ops in TypeScript", () => {
+    const ts = generateTypeScriptCode(stringFlow, sources);
+    expect(ts).toContain('.str.contains("ru", true)');
+    expect(ts).toContain('.str.contains("veg", true).not()');
+    expect(ts).toContain('.str.startsWith("A")');
+    expect(ts).toContain('.str.endsWith("e")');
+  });
+
+  it("emits literal string ops in Python", () => {
+    const py = generatePythonCode(stringFlow, sources);
+    expect(py).toContain('.str.contains("ru", literal=True)');
+    expect(py).toContain('~pl.col("category").str.contains("veg", literal=True)');
+    expect(py).toContain('.str.starts_with("A")');
+    expect(py).toContain('.str.ends_with("e")');
+  });
+});
+
 describe("withColumn codegen", () => {
   const wcFlow: Flow = {
     version: 1,

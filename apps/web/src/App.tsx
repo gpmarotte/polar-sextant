@@ -449,6 +449,17 @@ export function App() {
     [schemaOfNode],
   );
 
+  /** Input columns with dtypes (drives dtype-aware filter operators). */
+  const inputSchemaFor = useCallback(
+    (nodeId: string): ColumnSchema[] => {
+      const main = edgesRef.current.find(
+        (e) => e.target === nodeId && (e.targetHandle ?? "main") === "main",
+      );
+      return schemaOfNode(main?.source ?? nodeId);
+    },
+    [schemaOfNode],
+  );
+
   function addNode(
     kind: FlowNodeKind,
     opts?: { position?: { x: number; y: number }; fileLabel?: string },
@@ -1213,6 +1224,7 @@ export function App() {
               uploads={uploads}
               connections={connections}
               columnNames={inputColumnsFor(selectedNode.id)}
+              inputSchema={inputSchemaFor(selectedNode.id)}
               onApply={applyNodeData}
               onPreview={(id) => void execute(id)}
               onDelete={deleteNode}

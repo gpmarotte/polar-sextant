@@ -93,6 +93,15 @@ function conditionExpr(condition: FilterCondition): Expr {
       return column.eq(pl.lit(value));
     case "neq":
       return column.neq(pl.lit(value));
+    // String ops are literal (never regex): contains passes literal=true.
+    case "contains":
+      return column.str.contains(String(value), true);
+    case "notContains":
+      return column.str.contains(String(value), true).not();
+    case "startsWith":
+      return column.str.startsWith(String(value));
+    case "endsWith":
+      return column.str.endsWith(String(value));
     case "gt":
       return column.gt(pl.lit(value));
     case "gte":
