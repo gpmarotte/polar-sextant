@@ -8,6 +8,7 @@ import type {
   FlowNodeKind,
   FileInfo,
 } from "@polar-sextant/flow";
+import { normalizeFilterValue } from "@polar-sextant/flow";
 
 /** Human label for a database dialect. */
 export function connectionKindLabel(kind: DbKind): string {
@@ -103,7 +104,7 @@ export function defaultFlowData(
     }
     case "filter":
       return {
-        conditions: [{ column: firstCol, op: "eq", value: "" }],
+        conditions: [{ column: firstCol, op: "eq", value: { kind: "literal", value: "" } }],
       } satisfies DataOf<"filter">;
     case "select":
       return { columns: [{ name: firstCol }] } satisfies DataOf<"select">;
@@ -134,7 +135,7 @@ export function defaultFlowData(
       return {} satisfies DataOf<"union">;
     case "split":
       return {
-        conditions: [{ column: firstCol, op: "eq", value: "" }],
+        conditions: [{ column: firstCol, op: "eq", value: { kind: "literal", value: "" } }],
       } satisfies DataOf<"split">;
     case "and":
     case "or":
@@ -206,6 +207,13 @@ function valueText(value: unknown): string {
   return String(value);
 }
 
+/** Display text for a filter value: `$name` for params, the literal otherwise. */
+function filterValueText(value: unknown): string {
+  const normalized = normalizeFilterValue(value);
+  if (!normalized) return "";
+  return normalized.kind === "param" ? `$${normalized.name}` : valueText(normalized.value);
+}
+
 /** One-line human-readable summary of a node's configuration for its card. */
 export function summarizeFlowData(
   kind: FlowNodeKind,
@@ -228,7 +236,7 @@ export function summarizeFlowData(
     case "filter": {
       const conditions = (data as DataOf<"filter">).conditions ?? [];
       return conditions
-        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${valueText(c.value)}` : ""}`)
+        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${filterValueText(c.value)}` : ""}`)
         .join("  AND  ");
     }
     case "select": {
@@ -260,7 +268,7 @@ export function summarizeFlowData(
     case "split": {
       const conditions = (data as DataOf<"split">).conditions ?? [];
       const text = conditions
-        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${valueText(c.value)}` : ""}`)
+        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${filterValueText(c.value)}` : ""}`)
         .join("  AND  ");
       return `matching: ${text}`;
     }

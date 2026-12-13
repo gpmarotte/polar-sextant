@@ -34,6 +34,7 @@ import type {
   FileInfo,
   Flow,
   FlowNodeKind,
+  FlowParameter,
   RunResponse,
 } from "@polar-sextant/flow";
 import {
@@ -73,6 +74,8 @@ import {
   MAX_PREVIEW_ROWS,
   PORTS,
   defaultSourcePort,
+  extractSqlParameterRefs,
+  filterValueParamName,
 } from "@polar-sextant/flow";
 import {
   checkApiHealth,
@@ -94,6 +97,7 @@ import {
 } from "./api";
 import type { RunError } from "./api";
 import { CodePanel } from "./CodePanel";
+import { ParametersPanel } from "./ParametersPanel";
 import { SourcesVault } from "./SourcesVault";
 import { SettingsModal } from "./SettingsModal";
 import { FlowNodeCard } from "./FlowNodeCard";
@@ -232,6 +236,8 @@ export function App() {
 
   const [uploads, setUploads] = useState<FileInfo[]>([]);
   const [connections, setConnections] = useState<DbConnectionInfo[]>([]);
+  /** Flow-global parameters (`$name` refs in filter/split conditions). */
+  const [parameters, setParameters] = useState<FlowParameter[]>([]);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
@@ -532,6 +538,7 @@ export function App() {
   function clearGraph() {
     setNodes([]);
     setEdges([]);
+    setParameters([]);
     setSelectedId(null);
     setLastRun(null);
     setRunError(null);
@@ -642,6 +649,8 @@ export function App() {
   function buildFlow(): Flow {
     return {
       version: 1,
+      // Omitted when empty so legacy snapshots stay byte-identical.
+      ...(parameters.length > 0 ? { parameters } : {}),
       nodes: nodes.map((n) => ({
         id: n.id,
         type: n.data.kind,
@@ -656,7 +665,27 @@ export function App() {
     };
   }
 
-  const serializedFlow = useMemo<Flow>(() => buildFlow(), [nodes, edges]);
+  const serializedFlow = useMemo<Flow>(() => buildFlow(), [nodes, edges, parameters]);
+
+  /** Parameter names referenced by conditions or SQL templates (panel "in use"). */
+  const usedParameterNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const node of nodes) {
+      if (node.data.kind === "filter" || node.data.kind === "split") {
+        const conditions =
+          (node.data.flowData as { conditions?: Array<{ value?: unknown }> }).conditions ?? [];
+        for (const condition of conditions) {
+          const name = filterValueParamName(condition.value);
+          if (name !== undefined) names.add(name);
+        }
+      } else if (node.data.kind === "dbQuery" || node.data.kind === "executeSql") {
+        const data = node.data.flowData as { query?: string; sql?: string };
+        const text = node.data.kind === "dbQuery" ? (data.query ?? "") : (data.sql ?? "");
+        for (const name of extractSqlParameterRefs(text)) names.add(name);
+      }
+    }
+    return names;
+  }, [nodes]);
 
   const positions = useMemo(
     () => Object.fromEntries(nodes.map((n) => [n.id, n.position])),
@@ -741,11 +770,17 @@ export function App() {
         ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}),
       })),
     );
+    setParameters(input.flow.parameters ?? []);
     setFlowName(input.name);
     setSavedSnapshot(
       JSON.stringify({
         name: input.name,
-        flow: input.flow,
+        // buildFlow omits an empty parameters list — mirror that here so a
+        // freshly loaded flow doesn't read as dirty.
+        flow: {
+          ...input.flow,
+          parameters: input.flow.parameters?.length ? input.flow.parameters : undefined,
+        },
         positions:
           input.positions ??
           Object.fromEntries(loadedNodes.map((n) => [n.id, n.position])),
@@ -1157,6 +1192,13 @@ export function App() {
             />
 
             <Divider />
+            <ParametersPanel
+              parameters={parameters}
+              usedNames={usedParameterNames}
+              onChange={setParameters}
+            />
+
+            <Divider />
             <Text fw={600}>Add node</Text>
             <Accordion multiple defaultValue={["io", "transform", "logic"]}>
               {PALETTE_CATEGORIES.map((category) => (
@@ -1223,6 +1265,7 @@ export function App() {
               node={selectedNode}
               uploads={uploads}
               connections={connections}
+              parameters={parameters}
               columnNames={inputColumnsFor(selectedNode.id)}
               inputSchema={inputSchemaFor(selectedNode.id)}
               onApply={applyNodeData}

@@ -3,15 +3,22 @@ import type {
   AggFn,
   CastDtype,
   ColumnSchema,
+  DbKind,
   DerivedColumn,
   Expression,
   FileFormat,
   FilterCondition,
+  FlowParameter,
   InsertColumn,
   Operand,
   RunResponse,
 } from "@polar-sextant/flow";
-import { PORTS, isLogicKind } from "@polar-sextant/flow";
+import {
+  PORTS,
+  isLogicKind,
+  renderSqlTemplate,
+  resolveFilterValue,
+} from "@polar-sextant/flow";
 import type { LogicNodeKind } from "@polar-sextant/flow";
 import {
   clampPreviewLimit,
@@ -51,6 +58,8 @@ export interface FlowSources {
   executeSql(connectionId: string, sql: string): Promise<{ rowsAffected?: number }>;
   fileExists(fileId: string): boolean;
   connectionExists(connectionId: string): boolean;
+  /** Dialect of a vault connection, for `{{param}}` SQL rendering (default postgres). */
+  connectionKind?(connectionId: string): DbKind;
 }
 
 /**
@@ -85,9 +94,17 @@ function detail(err: unknown): string {
   return message.split("\n")[0].slice(0, 400);
 }
 
-function conditionExpr(condition: FilterCondition): Expr {
+function conditionExpr(
+  condition: FilterCondition,
+  params: ReadonlyMap<string, FlowParameter>,
+): Expr {
   const column = pl.col(condition.column);
-  const value = condition.value as string | number | boolean;
+  // Param refs resolve to their flow default (validated upstream);
+  // legacy bare literals pass through resolveFilterValue unchanged.
+  const value = resolveFilterValue(condition.value, params) as
+    | string
+    | number
+    | boolean;
   switch (condition.op) {
     case "eq":
       return column.eq(pl.lit(value));
@@ -111,7 +128,9 @@ function conditionExpr(condition: FilterCondition): Expr {
     case "lte":
       return column.ltEq(pl.lit(value));
     case "in":
-      return column.isIn(condition.value as unknown[]);
+      return column.isIn(
+        resolveFilterValue(condition.value, params) as unknown[],
+      );
     case "isNull":
       return column.isNull();
     case "notNull":
@@ -216,8 +235,13 @@ function logicSignal(kind: LogicNodeKind, inputs: boolean[]): boolean {
   }
 }
 
-function predicateOf(conditions: FilterCondition[]): Expr {
-  return conditions.map(conditionExpr).reduce((acc, e) => acc.and(e));
+function predicateOf(
+  conditions: FilterCondition[],
+  params: ReadonlyMap<string, FlowParameter>,
+): Expr {
+  return conditions
+    .map((c) => conditionExpr(c, params))
+    .reduce((acc, e) => acc.and(e));
 }
 
 /**
@@ -251,7 +275,7 @@ async function buildFrames(
   targetNodeId: string,
   runMode: boolean,
 ): Promise<BuiltFrames> {
-  const { nodeById, incoming, topoOrder } = validated;
+  const { nodeById, incoming, topoOrder, parameters } = validated;
 
   const ancestors = new Set<string>([targetNodeId]);
   const stack = [targetNodeId];
@@ -296,6 +320,8 @@ async function buildFrames(
       .map((e) => signals[e.source] ?? false);
   const frameOfPort = (nodeId: string, portId: string): LazyFrame =>
     frames.get(`${nodeId}#${portId}`)!;
+  const dialectFor = (connectionId: string): DbKind =>
+    sources.connectionKind?.(connectionId) ?? "postgres";
 
   for (const nodeId of topoOrder) {
     if (!ancestors.has(nodeId)) continue;
@@ -323,16 +349,19 @@ async function buildFrames(
         case "dbQuery": {
           const { rows, fields } = await sources.fetchRows(
             node.data.connectionId,
-            node.data.query,
+            renderSqlTemplate(node.data.query, parameters, dialectFor(node.data.connectionId)),
           );
           produced.push(["out", frameFromRows(rows, fields).lazy()]);
           break;
         }
         case "filter":
-          produced.push(["out", mainInput().filter(predicateOf(node.data.conditions))]);
+          produced.push([
+            "out",
+            mainInput().filter(predicateOf(node.data.conditions, parameters)),
+          ]);
           break;
         case "split": {
-          const predicate = predicateOf(node.data.conditions);
+          const predicate = predicateOf(node.data.conditions, parameters);
           produced.push(["matching", mainInput().filter(predicate)]);
           produced.push(["rest", mainInput().filter(predicate.not())]);
           break;
@@ -425,7 +454,11 @@ async function buildFrames(
             kind: "executeSql",
             nodeId: node.id,
             connectionId: node.data.connectionId,
-            sql: node.data.sql,
+            sql: renderSqlTemplate(
+              node.data.sql,
+              parameters,
+              dialectFor(node.data.connectionId),
+            ),
           });
           break;
         }

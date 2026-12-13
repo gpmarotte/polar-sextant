@@ -127,7 +127,7 @@ describe("executeSql node execution", () => {
       [
         db(),
         exec(),
-        { id: "f", type: "filter", data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] } },
+        { id: "f", type: "filter", data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] } },
         out(),
       ],
       [

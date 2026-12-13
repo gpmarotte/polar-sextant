@@ -73,7 +73,7 @@ describe("dbQuery source execution (stubbed fetcher)", () => {
     const filter: FlowNode = {
       id: "f",
       type: "filter",
-      data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+      data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
     };
     const flow = flowOf(
       [dbSource("db"), filter, out()],

@@ -89,8 +89,8 @@ describe("validateFlow", () => {
   });
 
   it("rejects a cycle", () => {
-    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
-    const f2: FlowNode = { id: "f2", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: { kind: "literal", value: 1 } }] } };
+    const f2: FlowNode = { id: "f2", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: { kind: "literal", value: 1 } }] } };
     const flow = flowOf(
       [src("s", "orders"), f1, f2, out()],
       edges(["s", "f1"], ["f1", "f2"], ["f2", "f1"], ["f2", "out"]),
@@ -124,8 +124,8 @@ describe("validateFlow", () => {
   });
 
   it("rejects nodes not connected to the output", () => {
-    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
-    const f2: FlowNode = { id: "f2", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: { kind: "literal", value: 1 } }] } };
+    const f2: FlowNode = { id: "f2", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: { kind: "literal", value: 1 } }] } };
     const flow = flowOf(
       [src("s", "orders"), f1, f2, out()],
       edges(["s", "f1"], ["s", "f2"], ["f2", "out"]),
@@ -150,7 +150,7 @@ describe("validateFlow", () => {
   });
 
   it("allows disconnected nodes when the flow has no output", () => {
-    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: 1 }] } };
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: { kind: "literal", value: 1 } }] } };
     const flow = flowOf([src("s", "orders"), f1], edges(["s", "f1"]));
     expect(() => validateFlow(flow, sources)).not.toThrow();
   });
@@ -166,8 +166,8 @@ describe("runFlow", () => {
           type: "filter",
           data: {
             conditions: [
-              { column: "category", op: "eq", value: "fruit" },
-              { column: "quantity", op: "gt", value: 1 },
+              { column: "category", op: "eq", value: { kind: "literal", value: "fruit" } },
+              { column: "quantity", op: "gt", value: { kind: "literal", value: 1 } },
             ],
           },
         },
@@ -202,7 +202,11 @@ describe("runFlow", () => {
       const flow = flowOf(
         [
           src("s", "orders"),
-          { id: "f", type: "filter", data: { conditions: [{ column: "category", op, value }] } },
+          {
+            id: "f",
+            type: "filter",
+            data: { conditions: [{ column: "category", op, value: { kind: "literal", value } }] },
+          },
           out(),
         ],
         edges(["s", "f"], ["f", "out"]),
@@ -226,7 +230,7 @@ describe("runFlow", () => {
         {
           id: "f",
           type: "filter",
-          data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+          data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
         },
       ],
       edges(["s", "f"]),
@@ -241,12 +245,12 @@ describe("runFlow", () => {
     const fruit: FlowNode = {
       id: "fruit",
       type: "filter",
-      data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+      data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
     };
     const veg: FlowNode = {
       id: "veg",
       type: "filter",
-      data: { conditions: [{ column: "category", op: "eq", value: "veg" }] },
+      data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "veg" } }] },
     };
     const flow = flowOf(
       [src("s", "orders"), fruit, veg, out("out1"), out("out2")],
@@ -268,7 +272,7 @@ describe("runFlow", () => {
         {
           id: "f",
           type: "filter",
-          data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+          data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
         },
         { id: "lim", type: "limit", data: { n: 1 } },
         out(),
@@ -349,7 +353,7 @@ describe("runFlow", () => {
         {
           id: "f",
           type: "filter",
-          data: { conditions: [{ column: "nope", op: "eq", value: 1 }] },
+          data: { conditions: [{ column: "nope", op: "eq", value: { kind: "literal", value: 1 } }] },
         },
         out(),
       ],

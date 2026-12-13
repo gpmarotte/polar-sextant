@@ -1,5 +1,16 @@
-import { PORTS, defaultSourcePort } from "@polar-sextant/flow";
-import type { Flow, FlowEdge, FlowNode, OutputNode } from "@polar-sextant/flow";
+import {
+  PORTS,
+  defaultSourcePort,
+  extractSqlParameterRefs,
+  filterValueParamName,
+} from "@polar-sextant/flow";
+import type {
+  Flow,
+  FlowEdge,
+  FlowNode,
+  FlowParameter,
+  OutputNode,
+} from "@polar-sextant/flow";
 import { FlowError } from "./errors.js";
 
 /** An edge with both handles resolved to concrete port ids. */
@@ -19,7 +30,19 @@ export interface ValidatedFlow {
   topoOrder: string[];
   /** First declared output node, when the flow has any (outputs are optional). */
   outputId?: string;
+  /** Flow-global parameters keyed by name (filter/split `$param` refs). */
+  parameters: Map<string, FlowParameter>;
 }
+
+/** Ops whose parameter must be a `string[]`/`number[]` list. */
+const LIST_PARAM_OPS: ReadonlySet<string> = new Set(["in"]);
+/** Ops whose parameter must be a scalar `string`. */
+const STRING_PARAM_OPS: ReadonlySet<string> = new Set([
+  "contains",
+  "notContains",
+  "startsWith",
+  "endsWith",
+]);
 
 function duplicates(values: string[]): string | undefined {
   const seen = new Set<string>();
@@ -48,6 +71,14 @@ export interface SourceChecks {
 }
 
 export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
+  const parameters = new Map<string, FlowParameter>();
+  for (const param of flow.parameters ?? []) {
+    if (parameters.has(param.name)) {
+      throw new FlowError(400, `Duplicate parameter "$${param.name}".`);
+    }
+    parameters.set(param.name, param);
+  }
+
   const nodeById = new Map<string, FlowNode>();
   for (const node of flow.nodes) {
     if (nodeById.has(node.id)) {
@@ -157,6 +188,63 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
         `Execute SQL node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
         node.id,
       );
+    }
+    if (node.type === "dbQuery" || node.type === "executeSql") {
+      const text = node.type === "dbQuery" ? node.data.query : node.data.sql;
+      const label = node.type === "dbQuery" ? "Source query" : "Execute SQL";
+      for (const name of extractSqlParameterRefs(text)) {
+        if (!parameters.has(name)) {
+          throw new FlowError(
+            400,
+            `${label} node "${node.id}" references unknown parameter "{{${name}}}" (define "$${name}" in the Parameters panel).`,
+            node.id,
+          );
+        }
+      }
+    }
+
+    if (node.type === "filter" || node.type === "split") {
+      for (const condition of node.data.conditions) {
+        const paramName = filterValueParamName(condition.value);
+        if (paramName === undefined) continue;
+        if (condition.op === "isNull" || condition.op === "notNull") {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (${node.type}) filter op "${condition.op}" on column "${condition.column}" does not take a parameter value.`,
+            node.id,
+          );
+        }
+        const param = parameters.get(paramName);
+        if (!param) {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (${node.type}) references unknown parameter "$${paramName}" (define it in the Parameters panel).`,
+            node.id,
+          );
+        }
+        const isList = param.type.endsWith("[]");
+        if (LIST_PARAM_OPS.has(condition.op) && !isList) {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (${node.type}) filter op "${condition.op}" on column "${condition.column}" requires a list parameter, but "$${paramName}" is "${param.type}".`,
+            node.id,
+          );
+        }
+        if (STRING_PARAM_OPS.has(condition.op) && param.type !== "string") {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (${node.type}) filter op "${condition.op}" on column "${condition.column}" requires a string parameter, but "$${paramName}" is "${param.type}".`,
+            node.id,
+          );
+        }
+        if (!LIST_PARAM_OPS.has(condition.op) && !STRING_PARAM_OPS.has(condition.op) && isList) {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (${node.type}) filter op "${condition.op}" on column "${condition.column}" requires a scalar parameter, but "$${paramName}" is "${param.type}".`,
+            node.id,
+          );
+        }
+      }
     }
 
     for (const port of PORTS[node.type].inputs) {
@@ -310,5 +398,5 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
     }
   }
 
-  return { flow, nodeById, incoming, edges: resolvedEdges, topoOrder, outputId };
+  return { flow, nodeById, incoming, edges: resolvedEdges, topoOrder, outputId, parameters };
 }

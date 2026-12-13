@@ -11,7 +11,9 @@
  * The logic kinds are pure control nodes over boolean `void` dependency
  * signals. `withColumn` expressions
  * are a small closed set (column, literal, binary arithmetic, cast) — no
- * arbitrary code. Nodes connect through typed ports (see `PORTS` below):
+ * arbitrary code. Filter/split condition values may instead reference a
+ * flow-global parameter (`Flow.parameters`, `$name` in the UI). Nodes
+ * connect through typed ports (see `PORTS` below):
  * table/series/scalar data ports plus void dependency ports.
  */
 import { z } from "zod";
@@ -175,12 +177,251 @@ const VALUE_OPS: ReadonlySet<string> = new Set([
   "in",
 ]);
 
+/**
+ * Flow-global parameters: named, typed values defined once on the flow
+ * (`Flow.parameters`) and referenced from filter/split conditions as
+ * `{ kind: "param", name }` (displayed `$name`), and in `dbQuery` /
+ * `executeSql` SQL text as `{{name}}` placeholders, instead of repeating
+ * a literal. The stored `defaultValue` is what runs/codegen use.
+ */
+export const ParameterNameSchema = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Parameter name must be a valid identifier")
+  .max(100);
+
+export const FlowParameterTypeSchema = z.enum([
+  "string",
+  "number",
+  "boolean",
+  "string[]",
+  "number[]",
+]);
+export type FlowParameterType = z.infer<typeof FlowParameterTypeSchema>;
+
+export type FlowParameterValue = string | number | boolean | string[] | number[];
+
+/** Whether a default value's shape matches its declared parameter type. */
+export function parameterValueMatchesType(
+  type: FlowParameterType,
+  value: unknown,
+): boolean {
+  switch (type) {
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "string[]":
+      return Array.isArray(value) && value.every((v) => typeof v === "string");
+    case "number[]":
+      return (
+        Array.isArray(value) &&
+        value.every((v) => typeof v === "number" && Number.isFinite(v))
+      );
+  }
+}
+
+export const FlowParameterSchema = z
+  .object({
+    name: ParameterNameSchema,
+    type: FlowParameterTypeSchema,
+    defaultValue: z.union([
+      z.string(),
+      z.number().finite(),
+      z.boolean(),
+      z.array(z.string()),
+      z.array(z.number().finite()),
+    ]),
+    description: z.string().max(500).optional(),
+  })
+  .superRefine((param, ctx) => {
+    if (!parameterValueMatchesType(param.type, param.defaultValue)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["defaultValue"],
+        message: `Default value does not match parameter type "${param.type}"`,
+      });
+    }
+  });
+export type FlowParameter = z.infer<typeof FlowParameterSchema>;
+
+export type FilterScalar = string | number | boolean | null;
+
+/**
+ * A filter condition's comparison value: either an inline literal (array
+ * for `in`) or a reference to a flow parameter (`$name` in the UI).
+ * Legacy flows stored the bare literal (`value: 42`, `value: ["a"]`);
+ * the schema below normalizes those to `{ kind: "literal", value }`, and
+ * the engine/codegen helpers accept the bare form defensively for
+ * programmatic callers that bypass zod.
+ */
+export type FilterValue =
+  | { kind: "literal"; value: FilterScalar | FilterScalar[] }
+  | { kind: "param"; name: string };
+
+const FilterScalarSchema = z.union([
+  z.string(),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+
+export const FilterValueSchema = z
+  .union([
+    z.discriminatedUnion("kind", [
+      z.object({
+        kind: z.literal("literal"),
+        value: z.union([FilterScalarSchema, z.array(FilterScalarSchema)]),
+      }),
+      z.object({ kind: z.literal("param"), name: ParameterNameSchema }),
+    ]),
+    z.union([FilterScalarSchema, z.array(FilterScalarSchema)]),
+  ])
+  .transform(
+    (v): FilterValue =>
+      typeof v === "object" && v !== null && !Array.isArray(v) && "kind" in v
+        ? (v as FilterValue)
+        : { kind: "literal", value: v as FilterScalar | FilterScalar[] },
+  );
+
+/** Normalize a legacy bare value or canonical ref to the canonical form. */
+export function normalizeFilterValue(value: unknown): FilterValue | undefined {
+  if (value === undefined) return undefined;
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as { kind?: unknown; value?: unknown; name?: unknown };
+    if (rec.kind === "param" && typeof rec.name === "string") {
+      return { kind: "param", name: rec.name };
+    }
+    if (rec.kind === "literal") {
+      return { kind: "literal", value: rec.value as FilterScalar | FilterScalar[] };
+    }
+  }
+  return { kind: "literal", value: value as FilterScalar | FilterScalar[] };
+}
+
+/** Parameter name referenced by a filter value, when it is a param ref. */
+export function filterValueParamName(value: unknown): string | undefined {
+  const normalized = normalizeFilterValue(value);
+  return normalized?.kind === "param" ? normalized.name : undefined;
+}
+
+/** Declared parameters of a flow keyed by name (later duplicates win). */
+export function flowParameterMap(
+  flow: { parameters?: readonly FlowParameter[] },
+): Map<string, FlowParameter> {
+  return new Map((flow.parameters ?? []).map((p) => [p.name, p]));
+}
+
+/** Resolve a filter value to its concrete literal (its default for params). */
+export function resolveFilterValue(
+  value: unknown,
+  params: ReadonlyMap<string, FlowParameter>,
+): unknown {
+  const normalized = normalizeFilterValue(value);
+  if (!normalized) return undefined;
+  return normalized.kind === "literal"
+    ? normalized.value
+    : params.get(normalized.name)?.defaultValue;
+}
+
+/**
+ * SQL text templates (`dbQuery.query`, `executeSql.sql`): a parameter is
+ * referenced inline as `{{name}}` (whitespace tolerated) in a value
+ * position, unquoted by the author — e.g.
+ * `WHERE price > {{minPrice}} AND category IN {{allowedCategories}}`.
+ * `renderSqlTemplate` substitutes each reference with a dialect-rendered
+ * literal of the parameter's default (strings single-quoted with quotes
+ * doubled; booleans `TRUE`/`FALSE` on Postgres, `1`/`0` on SQL Server;
+ * lists parenthesized for `IN`, `(NULL)` when empty). Substitution is
+ * naive text replacement: references inside string literals or comments
+ * are replaced too, and parameters are values only — never identifiers.
+ * Only well-formed `{{identifier}}` counts as a reference, so other
+ * braces (JSON literals in SQL) pass through untouched.
+ */
+function sqlParamRefPattern(): RegExp {
+  return /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+}
+
+/** Unique parameter names referenced by `{{name}}` placeholders, in order. */
+export function extractSqlParameterRefs(text: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(sqlParamRefPattern())) {
+    const name = match[1]!;
+    if (!seen.has(name)) {
+      seen.add(name);
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+function sqlStringLiteral(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function renderSqlParamValue(param: FlowParameter, dialect: DbKind): string {
+  const value = param.defaultValue;
+  switch (param.type) {
+    case "string":
+      return sqlStringLiteral(String(value));
+    case "number":
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        throw new Error(`Parameter "$${param.name}" is not a finite number.`);
+      }
+      return String(value);
+    case "boolean":
+      return dialect === "sqlserver" ? (value ? "1" : "0") : value ? "TRUE" : "FALSE";
+    case "string[]": {
+      const items = value as string[];
+      return items.length > 0
+        ? `(${items.map((item) => sqlStringLiteral(String(item))).join(", ")})`
+        : "(NULL)";
+    }
+    case "number[]": {
+      const items = value as number[];
+      for (const item of items) {
+        if (typeof item !== "number" || !Number.isFinite(item)) {
+          throw new Error(`Parameter "$${param.name}" contains a non-finite number.`);
+        }
+      }
+      return items.length > 0 ? `(${items.join(", ")})` : "(NULL)";
+    }
+  }
+}
+
+/**
+ * Resolve every `{{name}}` placeholder in SQL text to its parameter's
+ * default, rendered for the target dialect. Throws on an unknown name.
+ */
+export function renderSqlTemplate(
+  text: string,
+  params: ReadonlyMap<string, FlowParameter>,
+  dialect: DbKind = "postgres",
+): string {
+  return text.replace(sqlParamRefPattern(), (_match, name: string) => {
+    const param = params.get(name);
+    if (!param) {
+      throw new Error(
+        `Unknown parameter "{{${name}}}" in SQL template (define "$${name}" in the Parameters panel).`,
+      );
+    }
+    return renderSqlParamValue(param, dialect);
+  });
+}
+
 export const FilterConditionSchema = z
   .object({
     column: id,
     op: FilterOpSchema,
-    /** Literal to compare against; required for value ops, array for `in`. Ignored for isNull/notNull. */
-    value: z.unknown().optional(),
+    /**
+     * Value to compare against: an inline literal (array for `in`) or a
+     * `$param` reference. Required for value ops; ignored for
+     * isNull/notNull (a param ref there is rejected — see validateFlow).
+     * Legacy bare literals are normalized to `{ kind: "literal" }`.
+     */
+    value: FilterValueSchema.optional(),
   })
   .superRefine((condition, ctx) => {
     if (VALUE_OPS.has(condition.op) && condition.value === undefined) {
@@ -189,8 +430,21 @@ export const FilterConditionSchema = z
         message: `Filter op "${condition.op}" requires a value`,
       });
     }
-    if (condition.op === "in" && condition.value !== undefined && !Array.isArray(condition.value)) {
+    if (
+      condition.op === "in" &&
+      condition.value?.kind === "literal" &&
+      !Array.isArray(condition.value.value)
+    ) {
       ctx.addIssue({ code: "custom", message: 'Filter op "in" requires an array value' });
+    }
+    if (
+      (condition.op === "isNull" || condition.op === "notNull") &&
+      condition.value?.kind === "param"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Filter op "${condition.op}" does not take a parameter value`,
+      });
     }
   });
 export type FilterCondition = z.infer<typeof FilterConditionSchema>;
@@ -410,6 +664,8 @@ export type FlowEdge = z.infer<typeof FlowEdgeSchema>;
 /** A complete data flow as JSON — the unit the graph editor produces. */
 export const FlowSchema = z.object({
   version: z.literal(1).default(1),
+  /** Flow-global parameters referenced by filter/split conditions as `$name`. */
+  parameters: z.array(FlowParameterSchema).optional(),
   nodes: z.array(FlowNodeSchema),
   edges: z.array(FlowEdgeSchema),
 });

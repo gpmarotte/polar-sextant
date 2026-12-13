@@ -29,8 +29,8 @@ const flow: Flow = {
       type: "filter",
       data: {
         conditions: [
-          { column: "category", op: "eq", value: "fruit" },
-          { column: "quantity", op: "gt", value: 1 },
+          { column: "category", op: "eq", value: { kind: "literal", value: "fruit" } },
+          { column: "quantity", op: "gt", value: { kind: "literal", value: 1 } },
         ],
       },
     },
@@ -143,10 +143,10 @@ describe("string filter ops codegen", () => {
         type: "filter",
         data: {
           conditions: [
-            { column: "category", op: "contains", value: "ru" },
-            { column: "category", op: "notContains", value: "veg" },
-            { column: "name", op: "startsWith", value: "A" },
-            { column: "name", op: "endsWith", value: "e" },
+            { column: "category", op: "contains", value: { kind: "literal", value: "ru" } },
+            { column: "category", op: "notContains", value: { kind: "literal", value: "veg" } },
+            { column: "name", op: "startsWith", value: { kind: "literal", value: "A" } },
+            { column: "name", op: "endsWith", value: { kind: "literal", value: "e" } },
           ],
         },
       },

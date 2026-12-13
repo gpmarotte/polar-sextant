@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActionIcon,
   Alert,
@@ -27,8 +27,10 @@ import type {
   FlowNode,
   JoinHow,
   FileInfo,
+  FlowParameter,
   Operand,
 } from "@polar-sextant/flow";
+import { extractSqlParameterRefs, normalizeFilterValue } from "@polar-sextant/flow";
 import { IconRefresh } from "@tabler/icons-react";
 import { InsertTableSchema } from "@polar-sextant/flow";
 import { fetchConnectionColumns, fetchConnectionTables } from "./api";
@@ -39,6 +41,8 @@ export interface NodeInspectorProps {
   node: GraphNode;
   uploads: FileInfo[];
   connections: DbConnectionInfo[];
+  /** Flow-global parameters available as filter/split `$param` values. */
+  parameters: FlowParameter[];
   /** Column names available at this node's input (for pickers). */
   columnNames: string[];
   /** Input columns with dtypes (drives which filter operators are offered). */
@@ -192,7 +196,28 @@ function opsForColumn(schema: ColumnSchema[], column: string): FilterOp[] | null
 interface ConditionDraft {
   column: string;
   op: FilterOp;
+  /** Whether the comparison value is an inline literal or a `$param` ref. */
+  source: "literal" | "param";
+  paramName: string;
   valueText: string;
+}
+
+const STRING_ONLY_OPS: ReadonlySet<FilterOp> = new Set([
+  "contains",
+  "notContains",
+  "startsWith",
+  "endsWith",
+]);
+
+/** Parameters whose declared type fits a filter op (mirrors validateFlow). */
+function compatibleParameters(
+  parameters: FlowParameter[],
+  op: FilterOp,
+): FlowParameter[] {
+  if (op === "isNull" || op === "notNull") return [];
+  if (op === "in") return parameters.filter((p) => p.type.endsWith("[]"));
+  if (STRING_ONLY_OPS.has(op)) return parameters.filter((p) => p.type === "string");
+  return parameters.filter((p) => !p.type.endsWith("[]"));
 }
 
 function conditionsToDrafts(
@@ -201,11 +226,24 @@ function conditionsToDrafts(
 ): ConditionDraft[] {
   return conditions.map((c) => {
     const allowed = opsForColumn(schema, c.column);
+    const op = allowed === null || allowed.includes(c.op) ? c.op : "eq";
+    const normalized = normalizeFilterValue(c.value);
+    if (normalized?.kind === "param") {
+      return {
+        column: c.column,
+        op,
+        source: "param" as const,
+        paramName: normalized.name,
+        valueText: "",
+      };
+    }
     return {
       column: c.column,
       // Fall back to eq when the saved op doesn't apply to the column type.
-      op: allowed === null || allowed.includes(c.op) ? c.op : "eq",
-      valueText: valueToText(c.value),
+      op,
+      source: "literal" as const,
+      paramName: "",
+      valueText: valueToText(normalized?.value),
     };
   });
 }
@@ -213,14 +251,31 @@ function conditionsToDrafts(
 function draftsToConditions(drafts: ConditionDraft[]): FilterCondition[] {
   return drafts.map((c) => {
     if (c.op === "isNull" || c.op === "notNull") return { column: c.column, op: c.op };
+    if (c.source === "param" && c.paramName.trim()) {
+      return {
+        column: c.column,
+        op: c.op,
+        value: { kind: "param", name: c.paramName.trim() },
+      };
+    }
     if (c.op === "in") {
       return {
         column: c.column,
         op: c.op,
-        value: c.valueText.split(",").map((part) => parseLiteral(part)).filter((v) => v !== ""),
+        value: {
+          kind: "literal",
+          value: c.valueText
+            .split(",")
+            .map((part) => parseLiteral(part))
+            .filter((v) => v !== ""),
+        },
       };
     }
-    return { column: c.column, op: c.op, value: parseLiteral(c.valueText) };
+    return {
+      column: c.column,
+      op: c.op,
+      value: { kind: "literal", value: parseLiteral(c.valueText) },
+    };
   });
 }
 
@@ -229,11 +284,13 @@ function ConditionsEditor({
   onChange,
   columnNames,
   inputSchema,
+  parameters,
 }: {
   drafts: ConditionDraft[];
   onChange: (drafts: ConditionDraft[]) => void;
   columnNames: string[];
   inputSchema: ColumnSchema[];
+  parameters: FlowParameter[];
 }) {
   const update = (index: number, patch: Partial<ConditionDraft>) =>
     onChange(drafts.map((c, i) => (i === index ? { ...c, ...patch } : c)));
@@ -244,39 +301,102 @@ function ConditionsEditor({
         const allowedOps = opsForColumn(inputSchema, condition.column);
         const effectiveOp =
           allowedOps && !allowedOps.includes(condition.op) ? "eq" : condition.op;
+        const noValue = effectiveOp === "isNull" || effectiveOp === "notNull";
+        const compatible = compatibleParameters(parameters, effectiveOp);
+        const paramStillCompatible =
+          condition.source !== "param" ||
+          condition.paramName === "" ||
+          compatible.some((p) => p.name === condition.paramName);
         return (
-          <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
-            <ColumnPicker
-              value={condition.column}
-              options={columnNames}
-              onChange={(v) => {
-                const allowed = opsForColumn(inputSchema, v);
-                update(i, {
-                  column: v,
-                  op: allowed === null || allowed.includes(condition.op) ? condition.op : "eq",
-                });
-              }}
-            />
-            <Select
-              w={130}
-              data={
-                allowedOps ? OP_OPTIONS.filter((o) => allowedOps.includes(o.value)) : OP_OPTIONS
-              }
-              value={effectiveOp}
-              onChange={(v) => update(i, { op: (v as FilterOp) ?? "eq" })}
-            />
-            <TextInput
-              style={{ flex: 1 }}
-              placeholder={effectiveOp === "in" ? "a, b, c" : "value"}
-              disabled={effectiveOp === "isNull" || effectiveOp === "notNull"}
-              value={condition.valueText}
-              onChange={(e) => update(i, { valueText: e.currentTarget.value })}
-            />
-            <RemoveButton
-              label="Remove condition"
-              onClick={() => onChange(drafts.filter((_, j) => j !== i))}
-            />
-          </Group>
+          <Stack key={i} gap={4}>
+            <Group gap="xs" align="flex-end" wrap="nowrap">
+              <ColumnPicker
+                value={condition.column}
+                options={columnNames}
+                onChange={(v) => {
+                  const allowed = opsForColumn(inputSchema, v);
+                  update(i, {
+                    column: v,
+                    op: allowed === null || allowed.includes(condition.op) ? condition.op : "eq",
+                  });
+                }}
+              />
+              <Select
+                w={130}
+                aria-label="Operator"
+                data={
+                  allowedOps ? OP_OPTIONS.filter((o) => allowedOps.includes(o.value)) : OP_OPTIONS
+                }
+                value={effectiveOp}
+                onChange={(v) => {
+                  const op = (v as FilterOp) ?? "eq";
+                  const fits =
+                    condition.source !== "param" ||
+                    compatibleParameters(parameters, op).some(
+                      (p) => p.name === condition.paramName,
+                    );
+                  update(i, { op, ...(fits ? {} : { paramName: "" }) });
+                }}
+              />
+              <RemoveButton
+                label="Remove condition"
+                onClick={() => onChange(drafts.filter((_, j) => j !== i))}
+              />
+            </Group>
+            {!noValue && (
+              <Group gap="xs" align="flex-end" wrap="nowrap">
+                <Select
+                  w={105}
+                  aria-label="Value source"
+                  data={[
+                    { value: "literal", label: "Literal" },
+                    { value: "param", label: "Parameter" },
+                  ]}
+                  value={condition.source}
+                  onChange={(v) => {
+                    const source = (v as ConditionDraft["source"]) ?? "literal";
+                    update(i, {
+                      source,
+                      paramName:
+                        source === "param" && !paramStillCompatible
+                          ? (compatible[0]?.name ?? "")
+                          : condition.paramName,
+                    });
+                  }}
+                />
+                {condition.source === "param" ? (
+                  compatible.length > 0 ? (
+                    <Select
+                      style={{ flex: 1 }}
+                      aria-label="Parameter"
+                      searchable
+                      placeholder="Pick a parameter"
+                      data={compatible.map((p) => ({
+                        value: p.name,
+                        label: `$${p.name} · ${p.type}`,
+                      }))}
+                      value={condition.paramName || null}
+                      onChange={(v) => update(i, { paramName: v ?? "" })}
+                    />
+                  ) : (
+                    <Text size="xs" c="dimmed" style={{ flex: 1 }}>
+                      {parameters.length === 0
+                        ? "No parameters defined — add one in the Parameters panel."
+                        : `No ${effectiveOp === "in" ? "list" : effectiveOp === "contains" || STRING_ONLY_OPS.has(effectiveOp) ? "string" : "scalar"} parameter available for this operator.`}
+                    </Text>
+                  )
+                ) : (
+                  <TextInput
+                    style={{ flex: 1 }}
+                    aria-label="Value"
+                    placeholder={effectiveOp === "in" ? "a, b, c" : "value"}
+                    value={condition.valueText}
+                    onChange={(e) => update(i, { valueText: e.currentTarget.value })}
+                  />
+                )}
+              </Group>
+            )}
+          </Stack>
         );
       })}
       <Button
@@ -284,7 +404,13 @@ function ConditionsEditor({
         onClick={() =>
           onChange([
             ...drafts,
-            { column: columnNames[0] ?? "", op: "eq", valueText: "" },
+            {
+              column: columnNames[0] ?? "",
+              op: "eq",
+              source: "literal",
+              paramName: "",
+              valueText: "",
+            },
           ])
         }
       >
@@ -298,11 +424,13 @@ function FilterForm({
   initial,
   columnNames,
   inputSchema,
+  parameters,
   onApply,
 }: {
   initial: DataOf<"filter">;
   columnNames: string[];
   inputSchema: ColumnSchema[];
+  parameters: FlowParameter[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
@@ -315,6 +443,7 @@ function FilterForm({
         onChange={setDrafts}
         columnNames={columnNames}
         inputSchema={inputSchema}
+        parameters={parameters}
       />
       <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
     </Stack>
@@ -325,11 +454,13 @@ function SplitForm({
   initial,
   columnNames,
   inputSchema,
+  parameters,
   onApply,
 }: {
   initial: DataOf<"split">;
   columnNames: string[];
   inputSchema: ColumnSchema[];
+  parameters: FlowParameter[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
@@ -347,6 +478,7 @@ function SplitForm({
         onChange={setDrafts}
         columnNames={columnNames}
         inputSchema={inputSchema}
+        parameters={parameters}
       />
       <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
     </Stack>
@@ -915,17 +1047,90 @@ function SourceFileForm({
   );
 }
 
+/** Names referenced by `{{name}}` placeholders in SQL text with no matching parameter. */
+function undefinedSqlParams(text: string, parameters: FlowParameter[]): string[] {
+  const known = new Set(parameters.map((p) => p.name));
+  return extractSqlParameterRefs(text).filter((name) => !known.has(name));
+}
+
+/**
+ * Hint row under a SQL textarea: explains `{{name}}` placeholders and offers
+ * clickable chips that insert a placeholder at the textarea cursor.
+ */
+function SqlParameterHint({
+  parameters,
+  undefinedNames,
+  onInsert,
+}: {
+  parameters: FlowParameter[];
+  undefinedNames: string[];
+  onInsert: (name: string) => void;
+}) {
+  return (
+    <Stack gap={4}>
+      <Text size="xs" c="dimmed">
+        {"Use {{name}} to insert a parameter value (unquoted) — it is rendered per type when the SQL runs."}
+      </Text>
+      {parameters.length > 0 && (
+        <Group gap={4}>
+          {parameters.map((param) => (
+            <Button
+              key={param.name}
+              size="compact-xs"
+              variant="light"
+              color="grape"
+              onClick={() => onInsert(param.name)}
+            >
+              {`{{${param.name}}}`}
+            </Button>
+          ))}
+        </Group>
+      )}
+      {undefinedNames.length > 0 && (
+        <Text size="xs" c="red">
+          {`Unknown parameter(s): ${undefinedNames.map((n) => `{{${n}}}`).join(", ")} — define them in the Parameters panel.`}
+        </Text>
+      )}
+    </Stack>
+  );
+}
+
+/** Insert `{{name}}` at the textarea cursor, then restore focus/caret after it. */
+function insertSqlParam(
+  textarea: HTMLTextAreaElement | null,
+  text: string,
+  setText: (next: string) => void,
+  name: string,
+) {
+  const insertion = `{{${name}}}`;
+  if (!textarea) {
+    setText(text + insertion);
+    return;
+  }
+  const start = textarea.selectionStart ?? text.length;
+  const end = textarea.selectionEnd ?? start;
+  setText(text.slice(0, start) + insertion + text.slice(end));
+  requestAnimationFrame(() => {
+    textarea.focus();
+    const pos = start + insertion.length;
+    textarea.setSelectionRange(pos, pos);
+  });
+}
+
 function DbQueryForm({
   initial,
   connections,
+  parameters,
   onApply,
 }: {
   initial: DataOf<"dbQuery">;
   connections: DbConnectionInfo[];
+  parameters: FlowParameter[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
   const [query, setQuery] = useState(initial.query);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   if (connections.length === 0) {
     return (
       <Text size="sm">
@@ -947,11 +1152,17 @@ function DbQueryForm({
         onChange={(v) => setEntryKey(v ?? "")}
       />
       <Textarea
+        ref={textareaRef}
         label="SQL query"
         autosize
         minRows={3}
         value={query}
         onChange={(e) => setQuery(e.currentTarget.value)}
+      />
+      <SqlParameterHint
+        parameters={parameters}
+        undefinedNames={undefinedSqlParams(query, parameters)}
+        onInsert={(name) => insertSqlParam(textareaRef.current, query, setQuery, name)}
       />
       <ApplyButton
         onClick={() => onApply({ connectionId: entryKey.slice(3), query: query.trim() })}
@@ -1236,18 +1447,21 @@ function DbInsertForm({
 function DbExecuteForm({
   initial,
   connections,
+  parameters,
   lastExecuted,
   lastRowsAffected,
   onApply,
 }: {
   initial: DataOf<"executeSql">;
   connections: DbConnectionInfo[];
+  parameters: FlowParameter[];
   lastExecuted?: boolean;
   lastRowsAffected?: number;
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
   const [sql, setSql] = useState(initial.sql);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   if (connections.length === 0) {
     return (
       <Text size="sm">
@@ -1283,11 +1497,17 @@ function DbExecuteForm({
         onChange={(v) => setEntryKey(v ?? "")}
       />
       <Textarea
+        ref={textareaRef}
         label="SQL command"
         autosize
         minRows={4}
         value={sql}
         onChange={(e) => setSql(e.currentTarget.value)}
+      />
+      <SqlParameterHint
+        parameters={parameters}
+        undefinedNames={undefinedSqlParams(sql, parameters)}
+        onInsert={(name) => insertSqlParam(textareaRef.current, sql, setSql, name)}
       />
       <ApplyButton
         onClick={() => onApply({ connectionId: entryKey.slice(3), sql: sql.trim() })}
@@ -1300,6 +1520,7 @@ export function NodeInspector({
   node,
   uploads,
   connections,
+  parameters,
   columnNames,
   inputSchema,
   onApply,
@@ -1327,6 +1548,7 @@ export function NodeInspector({
         <DbQueryForm
           initial={flowData as DataOf<"dbQuery">}
           connections={connections}
+          parameters={parameters}
           onApply={apply}
         />
       )}
@@ -1343,6 +1565,7 @@ export function NodeInspector({
         <DbExecuteForm
           initial={flowData as DataOf<"executeSql">}
           connections={connections}
+          parameters={parameters}
           lastExecuted={node.data.lastExecuted}
           lastRowsAffected={node.data.lastRowsAffected}
           onApply={apply}
@@ -1353,6 +1576,7 @@ export function NodeInspector({
           initial={flowData as DataOf<"filter">}
           columnNames={columnNames}
           inputSchema={inputSchema}
+          parameters={parameters}
           onApply={apply}
         />
       )}
@@ -1367,6 +1591,7 @@ export function NodeInspector({
           initial={flowData as DataOf<"split">}
           columnNames={columnNames}
           inputSchema={inputSchema}
+          parameters={parameters}
           onApply={apply}
         />
       )}

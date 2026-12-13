@@ -15,6 +15,7 @@ import {
   deleteConnection,
   executeSql,
   fetchRows,
+  getConnection,
   initConnectionsDir,
   insertRows,
   listColumns,
@@ -110,6 +111,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     executeSql: (connectionId, sql) => executeSql(connectionId, sql),
     fileExists: (fileId) => getStoredFile(fileId) !== undefined,
     connectionExists: (id) => connectionExists(id),
+    connectionKind: (id) => getConnection(id)?.kind ?? "postgres",
   };
 
   app.get("/api/files", async () => listStoredFiles());

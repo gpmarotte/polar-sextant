@@ -6,7 +6,12 @@
  *   (right joins swap frames, exactly like the server engine).
  * - Python output is idiomatic eager Polars.
  */
-import { isLogicKind } from "./index.js";
+import {
+  extractSqlParameterRefs,
+  filterValueParamName,
+  isLogicKind,
+  normalizeFilterValue,
+} from "./index.js";
 import type {
   DbKind,
   DerivedColumn,
@@ -161,37 +166,151 @@ function pyLiteral(value: unknown): string {
   return JSON.stringify(value) ?? "None";
 }
 
+/** `PARAMS.<name>` for identifier-safe names, `PARAMS["<name>"]` otherwise. */
+function tsParamRef(name: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)
+    ? `PARAMS.${name}`
+    : `PARAMS[${JSON.stringify(name)}]`;
+}
+
+/**
+ * Render a filter value for embedding in an expression: param refs become
+ * `PARAMS.<name>` lookups (defaults live in the emitted header), literals
+ * (and legacy bare values) inline as before.
+ */
+function tsFilterValue(value: unknown): string {
+  const normalized = normalizeFilterValue(value);
+  if (normalized?.kind === "param") return tsParamRef(normalized.name);
+  return tsLiteral(normalized?.value);
+}
+
+function tsStringFilterValue(value: unknown): string {
+  const normalized = normalizeFilterValue(value);
+  if (normalized?.kind === "param") return `String(${tsParamRef(normalized.name)})`;
+  return tsLiteral(String(normalized?.value));
+}
+
+function pyFilterValue(value: unknown): string {
+  const normalized = normalizeFilterValue(value);
+  if (normalized?.kind === "param") return `PARAMS[${JSON.stringify(normalized.name)}]`;
+  return pyLiteral(normalized?.value);
+}
+
+function pyStringFilterValue(value: unknown): string {
+  const normalized = normalizeFilterValue(value);
+  if (normalized?.kind === "param") return `PARAMS[${JSON.stringify(normalized.name)}]`;
+  return pyLiteral(String(normalized?.value));
+}
+
+/**
+ * Parameter names referenced anywhere in this flow: filter/split
+ * condition param refs and `{{name}}` placeholders in dbQuery/executeSql
+ * SQL text.
+ */
+function referencedParameterNames(flow: Flow): Set<string> {
+  const names = new Set<string>();
+  for (const node of flow.nodes) {
+    if (node.type === "filter" || node.type === "split") {
+      for (const condition of node.data.conditions) {
+        const name = filterValueParamName(condition.value);
+        if (name !== undefined) names.add(name);
+      }
+    } else if (node.type === "dbQuery" || node.type === "executeSql") {
+      const text = node.type === "dbQuery" ? node.data.query : node.data.sql;
+      for (const name of extractSqlParameterRefs(text)) names.add(name);
+    }
+  }
+  return names;
+}
+
+/** Whether any dbQuery/executeSql SQL text contains `{{param}}` placeholders. */
+function flowHasSqlTemplates(flow: Flow): boolean {
+  return flow.nodes.some(
+    (node) =>
+      (node.type === "dbQuery" && extractSqlParameterRefs(node.data.query).length > 0) ||
+      (node.type === "executeSql" && extractSqlParameterRefs(node.data.sql).length > 0),
+  );
+}
+
+/** TS expression for a SQL text: render through the emitted helper when templated. */
+function tsSqlTemplateCall(text: string, dialect: DbKind): string {
+  return extractSqlParameterRefs(text).length > 0
+    ? `polarSextantRenderSql(${JSON.stringify(text)}, PARAMS, ${JSON.stringify(dialect)})`
+    : JSON.stringify(text);
+}
+
+/** Python expression for a SQL text: render through the emitted helper when templated. */
+function pySqlTemplateCall(text: string, dialect: DbKind): string {
+  return extractSqlParameterRefs(text).length > 0
+    ? `_render_sql(${JSON.stringify(text)}, PARAMS, ${JSON.stringify(dialect)})`
+    : JSON.stringify(text);
+}
+
+const TS_SQL_RENDER_HELPERS: string[] = [
+  "function polarSextantSqlString(value) { return `'${String(value).replaceAll(\"'\", \"''\")}'`; }",
+  "function polarSextantRenderSql(template, params, dialect) {",
+  '  return template.replace(/\\{\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\}\\}/g, (_match, name) => {',
+  "    const value = params[name];",
+  '    if (Array.isArray(value)) return value.length === 0 ? "(NULL)" : "(" + value.map((item) => typeof item === "string" ? polarSextantSqlString(item) : String(item)).join(", ") + ")";',
+  '    if (typeof value === "string") return polarSextantSqlString(value);',
+  '    if (typeof value === "boolean") return dialect === "sqlserver" ? (value ? "1" : "0") : (value ? "TRUE" : "FALSE");',
+  "    return String(value);",
+  "  });",
+  "}",
+];
+
+const PY_SQL_RENDER_HELPERS: string[] = [
+  "def _render_sql_string(value):",
+  "    return \"'\" + str(value).replace(\"'\", \"''\") + \"'\"",
+  "",
+  "def _render_sql(template, params, dialect):",
+  "    def _value(name):",
+  "        value = params[name]",
+  "        if isinstance(value, list):",
+  '            if not value:',
+  '                return "(NULL)"',
+  '            return "(" + ", ".join(_render_sql_string(v) if isinstance(v, str) else str(v) for v in value) + ")"',
+  "        if isinstance(value, str):",
+  "            return _render_sql_string(value)",
+  "        if isinstance(value, bool):",
+  '            return ("1" if value else "0") if dialect == "sqlserver" else ("TRUE" if value else "FALSE")',
+  "        return str(value)",
+  "",
+  '    return re.sub(r"\\{\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\}\\}", lambda m: _value(m.group(1)), template)',
+  "",
+];
+
 function tsCondition(condition: FilterCondition): string {
   const column = `pl.col(${JSON.stringify(condition.column)})`;
   switch (condition.op) {
     case "eq":
-      return `${column}.eq(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.eq(pl.lit(${tsFilterValue(condition.value)}))`;
     case "neq":
-      return `${column}.neq(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.neq(pl.lit(${tsFilterValue(condition.value)}))`;
     case "contains":
-      return `${column}.str.contains(${tsLiteral(String(condition.value))}, true)`;
+      return `${column}.str.contains(${tsStringFilterValue(condition.value)}, true)`;
     case "notContains":
-      return `${column}.str.contains(${tsLiteral(String(condition.value))}, true).not()`;
+      return `${column}.str.contains(${tsStringFilterValue(condition.value)}, true).not()`;
     case "startsWith":
-      return `${column}.str.startsWith(${tsLiteral(String(condition.value))})`;
+      return `${column}.str.startsWith(${tsStringFilterValue(condition.value)})`;
     case "endsWith":
-      return `${column}.str.endsWith(${tsLiteral(String(condition.value))})`;
+      return `${column}.str.endsWith(${tsStringFilterValue(condition.value)})`;
     case "gt":
-      return `${column}.gt(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.gt(pl.lit(${tsFilterValue(condition.value)}))`;
     case "gte":
-      return `${column}.gtEq(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.gtEq(pl.lit(${tsFilterValue(condition.value)}))`;
     case "lt":
-      return `${column}.lt(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.lt(pl.lit(${tsFilterValue(condition.value)}))`;
     case "lte":
-      return `${column}.ltEq(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.ltEq(pl.lit(${tsFilterValue(condition.value)}))`;
     case "in":
-      return `${column}.isIn(${tsLiteral(condition.value)})`;
+      return `${column}.isIn(${tsFilterValue(condition.value)})`;
     case "isNull":
       return `${column}.isNull()`;
     case "notNull":
       return `${column}.isNotNull()`;
     default:
-      return `${column}.eq(pl.lit(${tsLiteral(condition.value)}))`;
+      return `${column}.eq(pl.lit(${tsFilterValue(condition.value)}))`;
   }
 }
 
@@ -199,33 +318,33 @@ function pyCondition(condition: { column: string; op: string; value?: unknown })
   const column = `pl.col(${JSON.stringify(condition.column)})`;
   switch (condition.op) {
     case "eq":
-      return `(${column} == ${pyLiteral(condition.value)})`;
+      return `(${column} == ${pyFilterValue(condition.value)})`;
     case "neq":
-      return `(${column} != ${pyLiteral(condition.value)})`;
+      return `(${column} != ${pyFilterValue(condition.value)})`;
     case "contains":
-      return `${column}.str.contains(${pyLiteral(String(condition.value))}, literal=True)`;
+      return `${column}.str.contains(${pyStringFilterValue(condition.value)}, literal=True)`;
     case "notContains":
-      return `~${column}.str.contains(${pyLiteral(String(condition.value))}, literal=True)`;
+      return `~${column}.str.contains(${pyStringFilterValue(condition.value)}, literal=True)`;
     case "startsWith":
-      return `${column}.str.starts_with(${pyLiteral(String(condition.value))})`;
+      return `${column}.str.starts_with(${pyStringFilterValue(condition.value)})`;
     case "endsWith":
-      return `${column}.str.ends_with(${pyLiteral(String(condition.value))})`;
+      return `${column}.str.ends_with(${pyStringFilterValue(condition.value)})`;
     case "gt":
-      return `(${column} > ${pyLiteral(condition.value)})`;
+      return `(${column} > ${pyFilterValue(condition.value)})`;
     case "gte":
-      return `(${column} >= ${pyLiteral(condition.value)})`;
+      return `(${column} >= ${pyFilterValue(condition.value)})`;
     case "lt":
-      return `(${column} < ${pyLiteral(condition.value)})`;
+      return `(${column} < ${pyFilterValue(condition.value)})`;
     case "lte":
-      return `(${column} <= ${pyLiteral(condition.value)})`;
+      return `(${column} <= ${pyFilterValue(condition.value)})`;
     case "in":
-      return `${column}.is_in(${pyLiteral(condition.value)})`;
+      return `${column}.is_in(${pyFilterValue(condition.value)})`;
     case "isNull":
       return `${column}.is_null()`;
     case "notNull":
       return `${column}.is_not_null()`;
     default:
-      return `(${column} == ${pyLiteral(condition.value)})`;
+      return `(${column} == ${pyFilterValue(condition.value)})`;
   }
 }
 
@@ -355,13 +474,13 @@ export function generateTypeScriptCode(
           needsMssql = true;
           body.push(`// sqlserver connection "${label}" (POLAR_SEXTANT_MSSQL_* env vars)`);
           body.push(
-            `const ${v} = pl.readRecords((await mssqlPool.request().query(${JSON.stringify(node.data.query)})).recordset).lazy();`,
+            `const ${v} = pl.readRecords((await mssqlPool.request().query(${tsSqlTemplateCall(node.data.query, "sqlserver")})).recordset).lazy();`,
           );
         } else {
           needsPg = true;
           body.push(`// postgres connection "${label}" (POLAR_SEXTANT_DATABASE_URL)`);
           body.push(
-            `const ${v} = pl.readRecords((await pgClient.query(${JSON.stringify(node.data.query)})).rows).lazy();`,
+            `const ${v} = pl.readRecords((await pgClient.query(${tsSqlTemplateCall(node.data.query, "postgres")})).rows).lazy();`,
           );
         }
         break;
@@ -520,8 +639,8 @@ export function generateTypeScriptCode(
           `// execute SQL on "${label}" (${sqlserver ? "sqlserver" : "postgres"})`,
           `if (${v}_active) {`,
           sqlserver
-            ? `  await mssqlPool.request().query(${JSON.stringify(node.data.sql)});`
-            : `  await pgClient.query(${JSON.stringify(node.data.sql)});`,
+            ? `  await mssqlPool.request().query(${tsSqlTemplateCall(node.data.sql, "sqlserver")});`
+            : `  await pgClient.query(${tsSqlTemplateCall(node.data.sql, "postgres")});`,
           `}`,
         );
         break;
@@ -537,6 +656,17 @@ export function generateTypeScriptCode(
     body.push(...sideEffectBlock);
   }
 
+  if (referencedParameterNames(flow).size > 0 && (flow.parameters?.length ?? 0) > 0) {
+    body.unshift(
+      "// Flow parameters referenced as $name or {{name}} — edit a default here to re-run with new values.",
+      "const PARAMS = {",
+      ...(flow.parameters ?? []).map(
+        (p) => `  ${JSON.stringify(p.name)}: ${tsLiteral(p.defaultValue)},`,
+      ),
+      "} as const;",
+      "",
+    );
+  }
   if (needsPg) {
     body.unshift(
       "const pgClient = new Client({ connectionString: process.env.POLAR_SEXTANT_DATABASE_URL });",
@@ -580,6 +710,9 @@ export function generateTypeScriptCode(
     }
     body.unshift(...helpers);
   }
+  if (flowHasSqlTemplates(flow)) {
+    body.unshift(...TS_SQL_RENDER_HELPERS, "");
+  }
   const outputNode = flow.nodes.find((n) => n.type === "output");
   const order = topoOrder(flow);
   const resultNodeId = outputNode?.id ?? order[order.length - 1];
@@ -613,6 +746,23 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
     "",
   ];
   let needsOs = false;
+
+  if (referencedParameterNames(flow).size > 0 && (flow.parameters?.length ?? 0) > 0) {
+    lines.push(
+      "# Flow parameters referenced as $name or {{name}} — edit a default here to re-run with new values.",
+      "PARAMS = {",
+      ...(flow.parameters ?? []).map(
+        (p) => `    ${JSON.stringify(p.name)}: ${pyLiteral(p.defaultValue)},`,
+      ),
+      "}",
+      "",
+    );
+  }
+
+  const needsRe = flowHasSqlTemplates(flow);
+  if (needsRe) {
+    lines.push(...PY_SQL_RENDER_HELPERS);
+  }
 
   for (const nodeId of topoOrder(flow)) {
     const node = byId.get(nodeId);
@@ -661,7 +811,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         );
         lines.push(`# URI scheme: ${scheme}`);
         lines.push(
-          `${v} = pl.read_database_uri(query=${JSON.stringify(node.data.query)}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
+          `${v} = pl.read_database_uri(query=${pySqlTemplateCall(node.data.query, sqlserver ? "sqlserver" : "postgres")}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
         );
         break;
       }
@@ -762,7 +912,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
           `if ${v}_active:`,
           `    from sqlalchemy import create_engine, text`,
           `    with create_engine(os.environ["POLAR_SEXTANT_DATABASE_URL"]).connect() as ${v}_conn:`,
-          `        ${v}_conn.execute(text(${JSON.stringify(node.data.sql)}))`,
+          `        ${v}_conn.execute(text(${pySqlTemplateCall(node.data.sql, sqlserver ? "sqlserver" : "postgres")}))`,
           `        ${v}_conn.commit()`,
         );
         break;
@@ -787,5 +937,6 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
     lines.push("# (empty flow — connect a source node to generate code)");
   }
   if (needsOs) lines.splice(2, 0, "import os");
+  if (needsRe) lines.splice(2, 0, "import re");
   return lines.join("\n") + "\n";
 }

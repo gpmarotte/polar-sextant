@@ -67,7 +67,7 @@ const flowOf = (nodes: FlowNode[], edges: Flow["edges"]): Flow => ({ version: 1,
 const splitNode: FlowNode = {
   id: "sp",
   type: "split",
-  data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+  data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
 };
 
 describe("port validation", () => {
@@ -75,7 +75,7 @@ describe("port validation", () => {
     const filter: FlowNode = {
       id: "f",
       type: "filter",
-      data: { conditions: [{ column: "price", op: "gt", value: 0 }] },
+      data: { conditions: [{ column: "price", op: "gt", value: { kind: "literal", value: 0 } }] },
     };
     const flow = flowOf(
       [src("s", "orders"), src("s2", "orders"), filter, out()],
@@ -95,7 +95,7 @@ describe("port validation", () => {
     const filter: FlowNode = {
       id: "f",
       type: "filter",
-      data: { conditions: [{ column: "price", op: "gt", value: 0 }] },
+      data: { conditions: [{ column: "price", op: "gt", value: { kind: "literal", value: 0 } }] },
     };
     const flow = flowOf(
       [src("s", "orders"), filter, out()],
@@ -135,12 +135,12 @@ describe("port validation", () => {
     const a: FlowNode = {
       id: "a",
       type: "filter",
-      data: { conditions: [{ column: "price", op: "gt", value: 0 }] },
+      data: { conditions: [{ column: "price", op: "gt", value: { kind: "literal", value: 0 } }] },
     };
     const b: FlowNode = {
       id: "b",
       type: "filter",
-      data: { conditions: [{ column: "price", op: "gt", value: 0 }] },
+      data: { conditions: [{ column: "price", op: "gt", value: { kind: "literal", value: 0 } }] },
     };
     const flow = flowOf(
       [src("s", "orders"), a, b, out()],
@@ -227,7 +227,7 @@ describe("codegen for union/split/void", () => {
       {
         id: "sp",
         type: "split",
-        data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+        data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
       },
       { id: "u", type: "union", data: {} },
       { id: "out", type: "output", data: {} },

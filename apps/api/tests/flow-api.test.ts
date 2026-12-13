@@ -44,7 +44,7 @@ describe("POST /api/flows/run (integration)", () => {
             {
               id: "f",
               type: "filter",
-              data: { conditions: [{ column: "category", op: "eq", value: "fruit" }] },
+              data: { conditions: [{ column: "category", op: "eq", value: { kind: "literal", value: "fruit" } }] },
             },
             { id: "out", type: "output", data: {} },
           ],

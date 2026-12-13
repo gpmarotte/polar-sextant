@@ -61,7 +61,7 @@ const logic = (id: string, kind: "and" | "or" | "xor" | "not"): FlowNode => ({
 const filt = (id: string, column: string): FlowNode => ({
   id,
   type: "filter",
-  data: { conditions: [{ column, op: "gt", value: 0 }] },
+  data: { conditions: [{ column, op: "gt", value: { kind: "literal", value: 0 } }] },
 });
 const flowOf = (nodes: FlowNode[], edges: Flow["edges"]): Flow => ({ version: 1, nodes, edges });
 const dataEdge = (source: string, target: string) => ({ source, target });
@@ -363,12 +363,12 @@ describe("logic codegen", () => {
       {
         id: "f1",
         type: "filter",
-        data: { conditions: [{ column: "price", op: "gt", value: 0 }] },
+        data: { conditions: [{ column: "price", op: "gt", value: { kind: "literal", value: 0 } }] },
       },
       {
         id: "f2",
         type: "filter",
-        data: { conditions: [{ column: "quantity", op: "gt", value: 0 }] },
+        data: { conditions: [{ column: "quantity", op: "gt", value: { kind: "literal", value: 0 } }] },
       },
       { id: "a1", type: "and", data: {} },
       { id: "x1", type: "xor", data: {} },
