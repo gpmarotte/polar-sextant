@@ -1047,6 +1047,114 @@ function SourceFileForm({
   );
 }
 
+function ExcelSourceForm({
+  initial,
+  uploads,
+  onApply,
+}: {
+  initial: DataOf<"excelSource">;
+  uploads: FileInfo[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const excelUploads = uploads.filter((u) => u.format === "xlsx");
+  const [entryKey, setEntryKey] = useState(`file:${initial.fileId}`);
+  const [sheet, setSheet] = useState<string>(initial.sheet ?? "");
+  const [hasHeader, setHasHeader] = useState(initial.hasHeader ?? true);
+  const [skipRows, setSkipRows] = useState<number>(initial.skipRows ?? 0);
+  const [nRows, setNRrows] = useState<number | "">(initial.nRows ?? "");
+  const [dropEmptyRows, setDropEmptyRows] = useState(initial.dropEmptyRows ?? true);
+  const [dropEmptyCols, setDropEmptyCols] = useState(initial.dropEmptyCols ?? true);
+  if (excelUploads.length === 0) {
+    return (
+      <Text size="sm">
+        Upload an Excel (.xlsx) file in the Sources vault (left panel) first.
+      </Text>
+    );
+  }
+  const selectedId = entryKey.slice(5);
+  const selected = excelUploads.find((u) => u.fileId === selectedId);
+  const known = selected !== undefined;
+  const sheetNames = selected?.sheets ?? [];
+  return (
+    <Stack gap="sm">
+      <Select
+        label="File"
+        placeholder="Pick an uploaded Excel file"
+        data={excelUploads.map((u) => ({
+          value: `file:${u.fileId}`,
+          label: `${u.fileName} (${u.shape.rows}×${u.shape.columns})`,
+        }))}
+        value={known ? entryKey : null}
+        onChange={(v) => {
+          setEntryKey(v ?? "");
+          setSheet(""); // sheet names belong to the previously selected workbook
+        }}
+      />
+      {sheetNames.length > 0 ? (
+        <Select
+          label="Sheet"
+          placeholder="First sheet"
+          description="Leave empty for the first worksheet"
+          clearable
+          searchable
+          data={sheetNames}
+          value={sheet || null}
+          onChange={(v) => setSheet(v ?? "")}
+        />
+      ) : (
+        <TextInput
+          label="Sheet"
+          placeholder="First sheet"
+          description="Leave empty for the first worksheet"
+          value={sheet}
+          onChange={(e) => setSheet(e.currentTarget.value)}
+        />
+      )}
+      <Switch
+        label="First row is a header"
+        checked={hasHeader}
+        onChange={(e) => setHasHeader(e.currentTarget.checked)}
+      />
+      <NumberInput
+        label="Skip rows (before header)"
+        min={0}
+        value={skipRows}
+        onChange={(v) => setSkipRows(typeof v === "number" ? v : Number(v) || 0)}
+      />
+      <NumberInput
+        label="Max rows (optional)"
+        description="Leave empty to read all rows"
+        min={1}
+        value={nRows}
+        onChange={(v) => setNRrows(typeof v === "number" ? v : v === "" ? "" : Number(v) || "")}
+      />
+      <Switch
+        label="Drop empty rows"
+        checked={dropEmptyRows}
+        onChange={(e) => setDropEmptyRows(e.currentTarget.checked)}
+      />
+      <Switch
+        label="Drop empty columns"
+        checked={dropEmptyCols}
+        onChange={(e) => setDropEmptyCols(e.currentTarget.checked)}
+      />
+      <ApplyButton
+        onClick={() =>
+          onApply({
+            fileId: selectedId,
+            ...(sheet.trim() ? { sheet: sheet.trim() } : {}),
+            hasHeader,
+            skipRows,
+            ...(nRows !== "" ? { nRows } : {}),
+            dropEmptyRows,
+            dropEmptyCols,
+          })
+        }
+      />
+    </Stack>
+  );
+}
+
 /** Names referenced by `{{name}}` placeholders in SQL text with no matching parameter. */
 function undefinedSqlParams(text: string, parameters: FlowParameter[]): string[] {
   const known = new Set(parameters.map((p) => p.name));
@@ -1543,6 +1651,13 @@ export function NodeInspector({
 
       {kind === "source" && (
         <SourceFileForm initial={flowData as DataOf<"source">} uploads={uploads} onApply={apply} />
+      )}
+      {kind === "excelSource" && (
+        <ExcelSourceForm
+          initial={flowData as DataOf<"excelSource">}
+          uploads={uploads}
+          onApply={apply}
+        />
       )}
       {kind === "dbQuery" && (
         <DbQueryForm

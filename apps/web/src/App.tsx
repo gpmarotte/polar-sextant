@@ -49,6 +49,7 @@ import {
   IconDeviceFloppy,
   IconFileExport,
   IconFileImport,
+  IconFileSpreadsheet,
   IconFileUpload,
   IconFilter,
   IconFlag,
@@ -113,7 +114,7 @@ import {
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
-  { id: "io", label: "Input & output", kinds: ["source", "dbQuery", "insert", "executeSql", "output"] },
+  { id: "io", label: "Input & output", kinds: ["source", "excelSource", "dbQuery", "insert", "executeSql", "output"] },
   {
     id: "transform",
     label: "Transform",
@@ -139,6 +140,7 @@ const nodeTypes = { flowNode: FlowNodeCard };
 /** Representative Tabler icon per node kind, shown in the left palette. */
 const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   source: IconFileUpload,
+  excelSource: IconFileSpreadsheet,
   dbQuery: IconDatabase,
   insert: IconDatabaseImport,
   executeSql: IconSql,
@@ -414,6 +416,7 @@ export function App() {
 
   const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
   const hasNodes = nodes.length > 0;
+  const hasExcelUpload = uploads.some((u) => u.format === "xlsx");
 
   /** Output column names of a node (last run schema, else its source file), recursively. */
   const schemaOfNode = useCallback(
@@ -424,7 +427,7 @@ export function App() {
       if (fromRun) return fromRun;
       const node = nodesRef.current.find((n) => n.id === nodeId);
       if (!node) return [];
-      if (node.data.kind === "source") {
+      if (node.data.kind === "source" || node.data.kind === "excelSource") {
         const fileId = (node.data.flowData as { fileId?: string }).fileId;
         return fileId ? (uploadsById.get(fileId)?.schema ?? []) : [];
       }
@@ -477,7 +480,9 @@ export function App() {
       opts?.fileLabel ??
       (kind === "source"
         ? uploads.at(-1)?.fileName
-        : kind === "dbQuery"
+        : kind === "excelSource"
+          ? [...uploads].reverse().find((u) => u.format === "xlsx")?.fileName
+          : kind === "dbQuery"
           ? (connections[0]
               ? `${connectionKindLabel(connections[0].kind)} · ${connections[0].name}`
               : undefined)
@@ -521,6 +526,7 @@ export function App() {
       event.dataTransfer.getData("text/plain")) as FlowNodeKind;
     if (!PALETTE_KINDS.includes(kind)) return;
     if (kind === "source" && uploads.length === 0) return;
+    if (kind === "excelSource" && !hasExcelUpload) return;
     if ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0) return;
     const position = rfRef.current?.screenToFlowPosition({
       x: event.clientX,
@@ -550,7 +556,7 @@ export function App() {
         if (n.id !== nodeId) return n;
         const fd = flowData as { fileId?: string; connectionId?: string };
         const fileLabel =
-          n.data.kind === "source"
+          n.data.kind === "source" || n.data.kind === "excelSource"
             ? fd.fileId
               ? uploadsById.get(fd.fileId)?.fileName
               : n.data.fileLabel
@@ -614,18 +620,28 @@ export function App() {
 
       const alreadySource = nodes.some(
         (n) =>
-          n.data.kind === "source" &&
+          (n.data.kind === "source" || n.data.kind === "excelSource") &&
           String((n.data.flowData as { fileId?: string }).fileId) === result.fileId,
       );
       if (!alreadySource) {
+        const isExcel = result.format === "xlsx";
+        const nodeKind = isExcel ? "excelSource" : "source";
         const existing = new Set(nodes.map((n) => n.id));
-        const id = makeNodeId("source", existing);
-        const sourceCount = nodes.filter((n) => n.data.kind === "source").length;
+        const id = makeNodeId(nodeKind, existing);
+        const sourceCount = nodes.filter(
+          (n) => n.data.kind === "source" || n.data.kind === "excelSource",
+        ).length;
         const sourceNode: GraphNode = {
           id,
           type: "flowNode",
           position: { x: 40, y: 180 + sourceCount * 90 },
-          data: { kind: "source", flowData: { fileId: result.fileId }, fileLabel: result.fileName },
+          data: {
+            kind: nodeKind,
+            flowData: isExcel
+              ? defaultFlowData("excelSource", [...uploads, result], connections)
+              : { fileId: result.fileId },
+            fileLabel: result.fileName,
+          },
         };
         setNodes((prev) => [...prev.map((n) => ({ ...n, selected: false })), sourceNode]);
         setSelectedId(id);
@@ -805,7 +821,7 @@ export function App() {
   function exportFlowFile() {
     const name = flowName.trim() || "Untitled flow";
     const sources = nodes
-      .filter((n) => n.data.kind === "source")
+      .filter((n) => n.data.kind === "source" || n.data.kind === "excelSource")
       .map((n) => {
         const fileId = String((n.data.flowData as { fileId?: string }).fileId ?? "");
         const fileName = uploadsById.get(fileId)?.fileName;
@@ -885,11 +901,14 @@ export function App() {
       flow = {
         ...flow,
         nodes: flow.nodes.map((n) => {
-          if (n.type !== "source") return n;
+          if (n.type !== "source" && n.type !== "excelSource") return n;
           const currentFileId = n.data.fileId;
           const meta = sourcesMeta!.find((s) => s.fileId === currentFileId);
           const mapped = meta ? byFileName.get(meta.fileName) : undefined;
-          return mapped && mapped !== currentFileId ? { ...n, data: { fileId: mapped } } : n;
+          if (!mapped || mapped === currentFileId) return n;
+          return n.type === "source"
+            ? { ...n, data: { fileId: mapped } }
+            : { ...n, data: { ...n.data, fileId: mapped } };
         }),
       };
     }
@@ -1218,6 +1237,7 @@ export function App() {
                       {category.kinds.map((kind) => {
                         const disabled =
                           (kind === "source" && uploads.length === 0) ||
+                          (kind === "excelSource" && !hasExcelUpload) ||
                           ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0);
                         const Icon = KIND_ICONS[kind];
                         return (

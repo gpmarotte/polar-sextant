@@ -39,6 +39,7 @@ const ACCEPT = [
   "application/json",
   "text/x-ndjson",
   "application/vnd.apache.parquet",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/octet-stream",
 ];
 
@@ -49,6 +50,7 @@ const FILE_ICONS: Record<FileFormat, TablerIcon> = {
   json: IconJson,
   ndjson: IconFileCode2,
   parquet: IconFileSpreadsheet,
+  xlsx: IconFileSpreadsheet,
 };
 
 interface SourcesVaultProps {
@@ -298,7 +300,7 @@ export function SourcesVault({
             Drop a data file, or click to browse
           </Text>
           <Text size="xs" c="dimmed" ta="center">
-            CSV · JSON · NDJSON · Parquet — up to 50 MB
+            CSV · JSON · NDJSON · Parquet · Excel (.xlsx) — up to 50 MB
           </Text>
         </Stack>
       </Dropzone>

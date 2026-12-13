@@ -11,7 +11,13 @@ import type {
   UploadedFile,
 } from "@polar-sextant/flow";
 import { HttpError } from "./errors.js";
-import { clampPreviewLimit, frameSchema, previewFromRecords, readFrame } from "./frames.js";
+import {
+  clampPreviewLimit,
+  frameSchema,
+  previewFromRecords,
+  readExcelWorkbook,
+  readFrame,
+} from "./frames.js";
 
 export { HttpError } from "./errors.js";
 
@@ -27,6 +33,7 @@ const EXT_TO_FORMAT: Record<string, FileFormat> = {
   ".ndjson": "ndjson",
   ".jsonl": "ndjson",
   ".parquet": "parquet",
+  ".xlsx": "xlsx",
 };
 
 export interface StoredFile {
@@ -36,6 +43,8 @@ export interface StoredFile {
   path: string;
   schema: ColumnSchema[];
   shape: FrameShape;
+  /** Worksheet names, for `.xlsx` files. */
+  sheets?: string[];
 }
 
 /** In-memory registry for this process (MVP; files persist on disk). */
@@ -61,6 +70,7 @@ export function listStoredFiles(): FileInfo[] {
     format: f.format,
     schema: f.schema,
     shape: f.shape,
+    ...(f.sheets ? { sheets: f.sheets } : {}),
   }));
 }
 
@@ -85,7 +95,10 @@ export async function rebuildRegistry(): Promise<number> {
     if (registry.has(fileId)) continue;
     const path = join(dataDir, entry);
     try {
-      const df = await readFrame(path, format);
+      const { df, sheets } =
+        format === "xlsx"
+          ? await readExcelWorkbook(path).then((r) => ({ df: r.frame, sheets: r.sheets }))
+          : { df: await readFrame(path, format), sheets: undefined };
       registry.set(fileId, {
         fileId,
         fileName: entry,
@@ -93,6 +106,7 @@ export async function rebuildRegistry(): Promise<number> {
         path,
         schema: frameSchema(df),
         shape: { rows: df.height, columns: df.width },
+        ...(sheets ? { sheets } : {}),
       });
       restored++;
     } catch {
@@ -110,6 +124,7 @@ function toUploadedFile(stored: StoredFile, preview: PreviewPayload): UploadedFi
     schema: stored.schema,
     shape: stored.shape,
     preview,
+    ...(stored.sheets ? { sheets: stored.sheets } : {}),
   };
 }
 
@@ -127,7 +142,7 @@ export async function saveUpload(input: {
   if (!format) {
     throw new HttpError(
       415,
-      `Unsupported file type "${extname(originalName) || "(no extension)"}". Supported: .csv, .json, .ndjson, .parquet.`,
+      `Unsupported file type "${extname(originalName) || "(no extension)"}". Supported: .csv, .json, .ndjson, .parquet, .xlsx.`,
     );
   }
 
@@ -137,7 +152,10 @@ export async function saveUpload(input: {
   await writeFile(path, buffer);
 
   try {
-    const df = await readFrame(path, format);
+    const { df, sheets } =
+      format === "xlsx"
+        ? await readExcelWorkbook(path).then((r) => ({ df: r.frame, sheets: r.sheets }))
+        : { df: await readFrame(path, format), sheets: undefined };
     const schema = frameSchema(df);
     const shape: FrameShape = { rows: df.height, columns: df.width };
     const stored: StoredFile = {
@@ -147,6 +165,7 @@ export async function saveUpload(input: {
       path,
       schema,
       shape,
+      ...(sheets ? { sheets } : {}),
     };
     registry.set(fileId, stored);
 
@@ -182,6 +201,7 @@ export async function getFileInfo(fileId: string) {
     format: stored.format,
     schema: stored.schema,
     shape: stored.shape,
+    ...(stored.sheets ? { sheets: stored.sheets } : {}),
   };
 }
 

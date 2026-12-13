@@ -49,6 +49,7 @@ export type GraphNode = Node<GraphNodeData, "flowNode">;
 
 export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> = {
   source: { label: "Source file", color: "blue" },
+  excelSource: { label: "Excel source", color: "green" },
   dbQuery: { label: "Source query", color: "cyan" },
   filter: { label: "Filter", color: "orange" },
   select: { label: "Select", color: "teal" },
@@ -91,6 +92,16 @@ export function defaultFlowData(
   switch (kind) {
     case "source": {
       return { fileId: firstFile?.fileId ?? "" } satisfies DataOf<"source">;
+    }
+    case "excelSource": {
+      const excelFile = [...uploads].reverse().find((u) => u.format === "xlsx");
+      return {
+        fileId: excelFile?.fileId ?? "",
+        hasHeader: true,
+        skipRows: 0,
+        dropEmptyRows: true,
+        dropEmptyCols: true,
+      } satisfies DataOf<"excelSource">;
     }
     case "dbQuery": {
       const connection = connections[0];
@@ -225,6 +236,14 @@ export function summarizeFlowData(
     case "source": {
       const fileId = (data as DataOf<"source">).fileId;
       return uploadsById.get(fileId)?.fileName ?? (fileId ? fileId.slice(0, 8) + "…" : "(no file)");
+    }
+    case "excelSource": {
+      const excelData = data as DataOf<"excelSource">;
+      const fileId = excelData.fileId;
+      const fileName =
+        uploadsById.get(fileId)?.fileName ??
+        (fileId ? fileId.slice(0, 8) + "…" : "(no file)");
+      return excelData.sheet ? `${fileName} · ${excelData.sheet}` : fileName;
     }
     case "dbQuery": {
       const queryData = data as DataOf<"dbQuery">;

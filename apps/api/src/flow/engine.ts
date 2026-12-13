@@ -25,6 +25,7 @@ import {
   frameFromRows,
   frameSchema,
   previewFromRecords,
+  readExcelFrame,
   readFrame,
 } from "../frames.js";
 import type { DbFieldInfo, Frame } from "../frames.js";
@@ -343,6 +344,12 @@ async function buildFrames(
         case "source": {
           const resolved = sources.resolveFile(node.data.fileId, node.id);
           const df = await readFrame(resolved.path, resolved.format);
+          produced.push(["out", df.lazy()]);
+          break;
+        }
+        case "excelSource": {
+          const resolved = sources.resolveFile(node.data.fileId, node.id);
+          const df = await readExcelFrame(resolved.path, node.data);
           produced.push(["out", df.lazy()]);
           break;
         }

@@ -4,7 +4,8 @@
  * the web app. The API validates every run request against these schemas,
  * so the graph editor and the executor always agree on the contract.
  *
- * MVP node catalog: source (file) / dbQuery (database query) / filter /
+ * MVP node catalog: source (file) / excelSource (spreadsheet) / dbQuery
+ * (database query) / filter /
  * select / withColumn / sort / groupBy / join / union / split / and / or /
  * xor / not / limit / insert (terminal DB sink) / executeSql (void-only
  * SQL command) / output.
@@ -32,7 +33,7 @@ export interface PreviewPayload {
   totalRows?: number;
 }
 
-export type FileFormat = "csv" | "json" | "ndjson" | "parquet";
+export type FileFormat = "csv" | "json" | "ndjson" | "parquet" | "xlsx";
 
 export interface FrameShape {
   rows: number;
@@ -47,11 +48,14 @@ export interface UploadedFile {
   schema: ColumnSchema[];
   shape: FrameShape;
   preview: PreviewPayload;
+  /** Worksheet names, for `.xlsx` uploads (first sheet when absent). */
+  sheets?: string[];
 }
 
 /** Node kinds in the MVP flow catalog. */
 export const FLOW_NODE_KINDS = [
   "source",
+  "excelSource",
   "dbQuery",
   "filter",
   "select",
@@ -95,6 +99,7 @@ const voidOut: PortDef = { id: "voidOut", type: "void" };
  */
 export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[] }> = {
   source: { inputs: [], outputs: [voidOut, tableOut("out")] },
+  excelSource: { inputs: [], outputs: [voidOut, tableOut("out")] },
   dbQuery: { inputs: [], outputs: [voidOut, tableOut("out")] },
   filter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   select: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
@@ -516,6 +521,37 @@ const nodeBase = { id };
 export const SourceDataSchema = z.object({ fileId: id });
 export type SourceData = z.infer<typeof SourceDataSchema>;
 
+/**
+ * Read options shared by the `excelSource` node and the generic `source`
+ * node when it points at a spreadsheet (mirrors the main PyPolars
+ * `read_excel` knobs: sheet, header, row window, empty trimming).
+ */
+export interface ExcelReadOptions {
+  /** Worksheet by name; omit for the first sheet. */
+  sheet?: string;
+  /** First remaining row is the header (default true); false → `column_0…`. */
+  hasHeader?: boolean;
+  /** Rows to skip before the header/data (default 0). */
+  skipRows?: number;
+  /** Max data rows to read, after the header; omit for all. */
+  nRows?: number;
+  /** Drop rows that are entirely empty (default true). */
+  dropEmptyRows?: boolean;
+  /** Drop columns that are entirely empty (default true). */
+  dropEmptyCols?: boolean;
+}
+
+export const ExcelSourceDataSchema = z.object({
+  fileId: id,
+  sheet: z.string().trim().min(1).max(200).optional(),
+  hasHeader: z.boolean().default(true),
+  skipRows: z.number().int().min(0).max(1_000_000).default(0),
+  nRows: z.number().int().positive().max(10_000_000).optional(),
+  dropEmptyRows: z.boolean().default(true),
+  dropEmptyCols: z.boolean().default(true),
+});
+export type ExcelSourceData = z.infer<typeof ExcelSourceDataSchema>;
+
 export const DbQueryDataSchema = z.object({ connectionId: id, query: z.string().trim().min(1) });
 export type DbQueryData = z.infer<typeof DbQueryDataSchema>;
 
@@ -558,6 +594,7 @@ export type ExecuteSqlData = z.infer<typeof ExecuteSqlDataSchema>;
 
 export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({ ...nodeBase, type: z.literal("source"), data: SourceDataSchema }),
+  z.object({ ...nodeBase, type: z.literal("excelSource"), data: ExcelSourceDataSchema }),
   z.object({ ...nodeBase, type: z.literal("dbQuery"), data: DbQueryDataSchema }),
   z.object({
     ...nodeBase,
@@ -633,6 +670,7 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
 ]);
 export type FlowNode = z.infer<typeof FlowNodeSchema>;
 export type SourceNode = Extract<FlowNode, { type: "source" }>;
+export type ExcelSourceNode = Extract<FlowNode, { type: "excelSource" }>;
 export type DbQueryNode = Extract<FlowNode, { type: "dbQuery" }>;
 export type FilterNode = Extract<FlowNode, { type: "filter" }>;
 export type SelectNode = Extract<FlowNode, { type: "select" }>;
@@ -790,6 +828,8 @@ export interface FileInfo {
   format: FileFormat;
   schema: ColumnSchema[];
   shape: FrameShape;
+  /** Worksheet names, for `.xlsx` uploads (first sheet when absent). */
+  sheets?: string[];
 }
 
 export const ExportFormatSchema = z.enum(["csv", "json", "ndjson", "parquet"]);

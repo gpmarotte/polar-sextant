@@ -135,7 +135,7 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
         )}
       </Group>
       <Text size="sm" mt={4} lineClamp={3} style={{ wordBreak: "break-word" }}>
-        {(data.kind === "source" || data.kind === "dbQuery") && data.fileLabel
+        {(data.kind === "source" || data.kind === "excelSource" || data.kind === "dbQuery") && data.fileLabel
           ? data.fileLabel
           : summarizeFlowData(data.kind, data.flowData, EMPTY_UPLOADS)}
       </Text>

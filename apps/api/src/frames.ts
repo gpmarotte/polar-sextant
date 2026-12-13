@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
+import ExcelJS from "exceljs";
 import pl from "nodejs-polars";
 import type {
   ColumnSchema,
+  ExcelReadOptions,
   ExportFormat,
   FileFormat,
   PreviewPayload,
@@ -44,7 +46,133 @@ export async function readFrame(path: string, format: FileFormat): Promise<Frame
       if (records.length === 0) throw new Error("No NDJSON records found");
       return pl.readRecords(records);
     }
+    case "xlsx":
+      // nodejs-polars 0.26.2 has no Excel reader; parse via ExcelJS and
+      // bridge rows into readRecords (same pattern as NDJSON above).
+      return (await readExcelWorkbook(path)).frame;
   }
+}
+
+/** Flatten an ExcelJS cell value to a plain scalar (formula/hyperlink/rich-text aware). */
+function flattenExcelCell(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value;
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if ("result" in rec) return flattenExcelCell(rec.result); // formula cell
+    if (Array.isArray(rec.richText)) {
+      return rec.richText
+        .map((part) => String((part as { text?: unknown })?.text ?? ""))
+        .join("");
+    }
+    if (typeof rec.text === "string") return rec.text; // hyperlink cell
+    if ("error" in rec) return null; // error cell (#DIV/0!, …)
+    return String(value);
+  }
+  return value;
+}
+
+function isEmptyExcelCell(value: unknown): boolean {
+  return value === null || value === undefined || value === "";
+}
+
+export interface ExcelWorkbookRead {
+  frame: Frame;
+  sheets: string[];
+}
+
+/**
+ * Read one worksheet of an `.xlsx` workbook into a frame, applying the
+ * `excelSource` options (skip rows → drop empty rows/cols → header naming
+ * → row limit). Also returns every worksheet name for pickers.
+ */
+export async function readExcelWorkbook(
+  path: string,
+  options: ExcelReadOptions = {},
+): Promise<ExcelWorkbookRead> {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.readFile(path);
+  const sheets = workbook.worksheets.map((ws) => ws.name);
+  const worksheet = options.sheet
+    ? workbook.getWorksheet(options.sheet)
+    : workbook.worksheets[0];
+  if (!worksheet) {
+    throw new Error(
+      options.sheet
+        ? `Worksheet "${options.sheet}" not found. Available sheets: ${sheets.join(", ") || "(none)"}`
+        : "Workbook has no worksheets",
+    );
+  }
+
+  // Flatten every row (1-indexed sparse values), padded to a common width.
+  const rawRows: unknown[][] = [];
+  worksheet.eachRow({ includeEmpty: true }, (row) => {
+    const values = row.values as unknown[];
+    rawRows.push(values.slice(1).map((v) => flattenExcelCell(v)));
+  });
+  const width = rawRows.reduce((max, r) => Math.max(max, r.length), 0);
+  let rows = rawRows.map((r) =>
+    Array.from({ length: width }, (_, i) => (i < r.length ? (r[i] ?? null) : null)),
+  );
+
+  const skipRows = options.skipRows ?? 0;
+  if (skipRows > 0) rows = rows.slice(skipRows);
+
+  const dropEmptyRows = options.dropEmptyRows ?? true;
+  if (dropEmptyRows) {
+    rows = rows.filter((r) => r.some((c) => !isEmptyExcelCell(c)));
+  }
+
+  let keepCols = Array.from({ length: width }, (_, i) => i);
+  const dropEmptyCols = options.dropEmptyCols ?? true;
+  if (dropEmptyCols) {
+    keepCols = keepCols.filter((i) => rows.some((r) => !isEmptyExcelCell(r[i])));
+  }
+  rows = rows.map((r) => keepCols.map((i) => r[i] ?? null));
+
+  const hasHeader = options.hasHeader ?? true;
+  let names: string[];
+  let dataRows: unknown[][];
+  if (hasHeader) {
+    const headerRow = rows[0] ?? [];
+    const seen = new Map<string, number>();
+    names = keepCols.map((_, i) => {
+      const cell = headerRow[i];
+      const base =
+        cell === null || cell === undefined || String(cell) === ""
+          ? `column_${i}`
+          : String(cell);
+      const count = (seen.get(base) ?? 0) + 1;
+      seen.set(base, count);
+      return count === 1 ? base : `${base}_${count}`;
+    });
+    dataRows = rows.slice(1);
+  } else {
+    names = keepCols.map((_, i) => `column_${i}`);
+    dataRows = rows;
+  }
+  if (options.nRows !== undefined) dataRows = dataRows.slice(0, options.nRows);
+
+  if (names.length === 0 || (dataRows.length === 0 && !hasHeader)) {
+    throw new Error(`No data found in worksheet "${worksheet.name}"`);
+  }
+
+  const records = dataRows.map((row) =>
+    Object.fromEntries(names.map((name, i) => [name, row[i] ?? null])),
+  );
+  const frame =
+    records.length > 0
+      ? pl.readRecords(records)
+      : pl.DataFrame(Object.fromEntries(names.map((n) => [n, pl.Series(n, [])])));
+  return { frame: frame as Frame, sheets };
+}
+
+/** Read one worksheet of an `.xlsx` workbook (see `readExcelWorkbook`). */
+export async function readExcelFrame(
+  path: string,
+  options: ExcelReadOptions = {},
+): Promise<Frame> {
+  return (await readExcelWorkbook(path, options)).frame;
 }
 
 /** Neutral type hint for a database column, mapped by each driver. */

@@ -15,6 +15,7 @@ import {
 import type {
   DbKind,
   DerivedColumn,
+  ExcelSourceData,
   FileFormat,
   FilterCondition,
   Flow,
@@ -41,6 +42,7 @@ function sourceMap(sources: CodegenSources | undefined): Map<string, CodegenSour
 }
 
 function formatFromLabel(label: string, fallback: FileFormat): FileFormat {
+  if (label.endsWith(".xlsx")) return "xlsx";
   if (label.endsWith(".parquet")) return "parquet";
   if (label.endsWith(".ndjson") || label.endsWith(".jsonl")) return "ndjson";
   if (label.endsWith(".json")) return "json";
@@ -280,6 +282,92 @@ const PY_SQL_RENDER_HELPERS: string[] = [
   "",
 ];
 
+/**
+ * nodejs-polars has no Excel reader, so TS scripts bridge ExcelJS rows
+ * into readRecords (mirroring the server engine's `readExcelWorkbook`).
+ */
+const TS_EXCEL_HELPERS: string[] = [
+  "async function polarSextantReadExcel(path, options) {",
+  '  const ExcelJS = (await import("exceljs")).default;',
+  "  const workbook = new ExcelJS.Workbook();",
+  "  await workbook.xlsx.readFile(path);",
+  "  const worksheet = options.sheet ? workbook.getWorksheet(options.sheet) : workbook.worksheets[0];",
+  '  if (!worksheet) throw new Error("Worksheet not found: " + options.sheet);',
+  "  const flatten = (value) => {",
+  "    if (value === null || value === undefined) return null;",
+  "    if (value instanceof Date) return value;",
+  '    if (typeof value === "object") {',
+  '      if ("result" in value) return flatten(value.result);',
+  '      if (Array.isArray(value.richText)) return value.richText.map((part) => String(part.text ?? "")).join("");',
+  '      if (typeof value.text === "string") return value.text;',
+  '      if ("error" in value) return null;',
+  "      return String(value);",
+  "    }",
+  "    return value;",
+  "  };",
+  "  const isEmpty = (c) => c === null || c === undefined || c === \"\";",
+  "  let rows = [];",
+  "  worksheet.eachRow({ includeEmpty: true }, (row) => { rows.push(row.values.slice(1).map(flatten)); });",
+  "  const width = rows.reduce((max, r) => Math.max(max, r.length), 0);",
+  "  rows = rows.map((r) => Array.from({ length: width }, (_, i) => (i < r.length ? (r[i] ?? null) : null)));",
+  "  if (options.skipRows) rows = rows.slice(options.skipRows);",
+  "  if (options.dropEmptyRows !== false) rows = rows.filter((r) => r.some((c) => !isEmpty(c)));",
+  "  let keep = Array.from({ length: width }, (_, i) => i);",
+  "  if (options.dropEmptyCols !== false) keep = keep.filter((i) => rows.some((r) => !isEmpty(r[i])));",
+  "  rows = rows.map((r) => keep.map((i) => r[i] ?? null));",
+  "  let names; let dataRows;",
+  "  if (options.hasHeader !== false) {",
+  "    const headerRow = rows[0] ?? [];",
+  "    const seen = new Map();",
+  "    names = keep.map((_, i) => {",
+  "      const cell = headerRow[i];",
+  '      const base = cell === null || cell === undefined || String(cell) === "" ? "column_" + i : String(cell);',
+  "      const count = (seen.get(base) ?? 0) + 1;",
+  "      seen.set(base, count);",
+  '      return count === 1 ? base : base + "_" + count;',
+  "    });",
+  "    dataRows = rows.slice(1);",
+  "  } else {",
+  '    names = keep.map((_, i) => "column_" + i);',
+  "    dataRows = rows;",
+  "  }",
+  "  if (options.nRows !== undefined) dataRows = dataRows.slice(0, options.nRows);",
+  "  return dataRows.map((row) => Object.fromEntries(names.map((name, i) => [name, row[i] ?? null])));",
+  "}",
+];
+
+/** JSON options object for the TS Excel helper (only fields the node sets). */
+function tsExcelOptions(data: ExcelSourceData): string {
+  const options: Record<string, unknown> = {};
+  if (data.sheet !== undefined) options.sheet = data.sheet;
+  if (data.hasHeader !== undefined) options.hasHeader = data.hasHeader;
+  if (data.skipRows !== undefined) options.skipRows = data.skipRows;
+  if (data.nRows !== undefined) options.nRows = data.nRows;
+  if (data.dropEmptyRows !== undefined) options.dropEmptyRows = data.dropEmptyRows;
+  if (data.dropEmptyCols !== undefined) options.dropEmptyCols = data.dropEmptyCols;
+  return JSON.stringify(options);
+}
+
+/** Python `pl.read_excel` kwargs (leading comma included, or empty). */
+function pyExcelKwargs(data: ExcelSourceData): string {
+  const parts: string[] = [];
+  if (data.sheet !== undefined) parts.push(`sheet_name=${JSON.stringify(data.sheet)}`);
+  if (data.hasHeader !== undefined) {
+    parts.push(`has_header=${data.hasHeader ? "True" : "False"}`);
+  }
+  const readOptions: string[] = [];
+  if (data.skipRows) readOptions.push(`"skip_rows": ${data.skipRows}`);
+  if (data.nRows !== undefined) readOptions.push(`"n_rows": ${data.nRows}`);
+  if (readOptions.length > 0) parts.push(`read_options={${readOptions.join(", ")}}`);
+  if (data.dropEmptyRows !== undefined) {
+    parts.push(`drop_empty_rows=${data.dropEmptyRows ? "True" : "False"}`);
+  }
+  if (data.dropEmptyCols !== undefined) {
+    parts.push(`drop_empty_cols=${data.dropEmptyCols ? "True" : "False"}`);
+  }
+  return parts.length > 0 ? `, ${parts.join(", ")}` : "";
+}
+
 function tsCondition(condition: FilterCondition): string {
   const column = `pl.col(${JSON.stringify(condition.column)})`;
   switch (condition.op) {
@@ -424,6 +512,7 @@ export function generateTypeScriptCode(
     'import pl from "nodejs-polars";',
   ];
   let needsReadFile = false;
+  let needsExcel = false;
   let needsPg = false;
   let needsMssql = false;
   let needsInsertHelpers = false;
@@ -458,6 +547,9 @@ export function generateTypeScriptCode(
           body.push(
             `const ${v} = pl.readRecords((await readFile(${path}, "utf8")).trim().split("\\n").filter(Boolean).map((line) => JSON.parse(line))).lazy();`,
           );
+        } else if (format === "xlsx") {
+          needsExcel = true;
+          body.push(`const ${v} = pl.readRecords(await polarSextantReadExcel(${path}, {})).lazy();`);
         } else if (format === "parquet") {
           body.push(`const ${v} = pl.readParquet(${path}).lazy();`);
         } else if (format === "json") {
@@ -465,6 +557,17 @@ export function generateTypeScriptCode(
         } else {
           body.push(`const ${v} = pl.readCSV(${path}).lazy();`);
         }
+        break;
+      }
+      case "excelSource": {
+        const info = sourceInfo.get(node.data.fileId);
+        const label = info?.fileName ?? `${node.data.fileId}.xlsx`;
+        const path = JSON.stringify(`./${label}`);
+        needsExcel = true;
+        body.push(`// Excel source "${label}" (requires the "exceljs" package)`);
+        body.push(
+          `const ${v} = pl.readRecords(await polarSextantReadExcel(${path}, ${tsExcelOptions(node.data)})).lazy();`,
+        );
         break;
       }
       case "dbQuery": {
@@ -713,6 +816,9 @@ export function generateTypeScriptCode(
   if (flowHasSqlTemplates(flow)) {
     body.unshift(...TS_SQL_RENDER_HELPERS, "");
   }
+  if (needsExcel) {
+    body.unshift(...TS_EXCEL_HELPERS, "");
+  }
   const outputNode = flow.nodes.find((n) => n.type === "output");
   const order = topoOrder(flow);
   const resultNodeId = outputNode?.id ?? order[order.length - 1];
@@ -787,6 +893,11 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         const label = info?.fileName ?? `${node.data.fileId}.csv`;
         const format = info ? info.format : formatFromLabel(label, "csv");
         const path = JSON.stringify(`./${label}`);
+        if (format === "xlsx") {
+          lines.push(`# Excel source "${label}" — requires: pip install fastexcel`);
+          lines.push(`${v} = pl.read_excel(${path})`);
+          break;
+        }
         const reader =
           format === "parquet"
             ? "read_parquet"
@@ -796,6 +907,14 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
                 ? "read_ndjson"
                 : "read_csv";
         lines.push(`${v} = pl.${reader}(${path})`);
+        break;
+      }
+      case "excelSource": {
+        const info = sourceInfo.get(node.data.fileId);
+        const label = info?.fileName ?? `${node.data.fileId}.xlsx`;
+        const path = JSON.stringify(`./${label}`);
+        lines.push(`# Excel source "${label}" — requires: pip install fastexcel`);
+        lines.push(`${v} = pl.read_excel(${path}${pyExcelKwargs(node.data)})`);
         break;
       }
       case "dbQuery": {

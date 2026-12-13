@@ -168,6 +168,13 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
         node.id,
       );
     }
+    if (node.type === "excelSource" && !sources.fileExists(node.data.fileId)) {
+      throw new FlowError(
+        400,
+        `Excel source node "${node.id}" references unknown file "${node.data.fileId}" (upload it again).`,
+        node.id,
+      );
+    }
     if (node.type === "dbQuery" && !sources.connectionExists(node.data.connectionId)) {
       throw new FlowError(
         400,
