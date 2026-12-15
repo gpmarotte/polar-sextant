@@ -35,6 +35,7 @@ import type {
   Flow,
   FlowNodeKind,
   FlowParameter,
+  Project,
   RunResponse,
 } from "@polar-sextant/flow";
 import {
@@ -81,12 +82,17 @@ import {
 import {
   checkApiHealth,
   createConnectionRequest,
+  createProjectRequest,
   deleteConnectionRequest,
   deleteFileRequest,
+  deleteProjectRequest,
   deleteSavedFlow,
+  ensureDraftProject,
   exportFlowRequest,
   fetchConnections,
   fetchFiles,
+  fetchProject,
+  fetchProjects,
   fetchSavedFlow,
   listSavedFlows,
   runFlowRequest,
@@ -94,6 +100,7 @@ import {
   testConnectionRequest,
   testStoredConnectionRequest,
   updateConnectionRequest,
+  updateProjectRequest,
   uploadFile,
 } from "./api";
 import type { RunError } from "./api";
@@ -167,6 +174,9 @@ const RESULTS_PANEL_MIN_HEIGHT = 140;
 /** Sanity bound for a stored height from an older session/window size. */
 const RESULTS_PANEL_MAX_HEIGHT = 1200;
 
+/** localStorage key for remembering the last opened project. */
+const ACTIVE_PROJECT_STORAGE_KEY = "polar-sextant:active-project";
+
 /** localStorage key for the right inspector panel width (px). */
 const INSPECTOR_WIDTH_STORAGE_KEY = "polar-sextant:inspector-width";
 const INSPECTOR_DEFAULT_WIDTH = 300;
@@ -220,6 +230,22 @@ function readStoredDefaultPreviewRows(): number {
   }
 }
 
+function readStoredActiveProjectId(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function storeActiveProjectId(id: string): void {
+  try {
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, id);
+  } catch {
+    // Persistence is best-effort; the in-memory project still works.
+  }
+}
+
 /** Bottom-pane height (index 1) from splitter sizes, or null when collapsed. */
 function resultsHeightFromSizes(sizes: SplitterPaneSize[]): number | null {
   const height = Number.parseFloat(String(sizes[1] ?? ""));
@@ -235,6 +261,15 @@ export function App() {
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const [project, setProject] = useState<Project | null>(null);
+  const [projectNameDraft, setProjectNameDraft] = useState("Untitled project");
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [projectSaving, setProjectSaving] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = project?.id ?? null;
 
   const [uploads, setUploads] = useState<FileInfo[]>([]);
   const [connections, setConnections] = useState<DbConnectionInfo[]>([]);
@@ -387,13 +422,30 @@ export function App() {
       const online = await checkApiHealth();
       if (cancelled) return;
       setApiOnline(online);
-      if (online && uploadsRef.current.length === 0) {
-        const files = await fetchFiles();
-        if (!cancelled && files.length > 0) setUploads(files);
-      }
-      if (online) {
-        const conns = await fetchConnections();
-        if (!cancelled && conns.length > 0) setConnections(conns);
+      if (!online) return;
+      try {
+        if (!activeProjectIdRef.current) {
+          const storedId = readStoredActiveProjectId();
+          let restored: Project | null = null;
+          if (storedId) {
+            restored = await fetchProject(storedId).catch(() => null);
+          }
+          const target = restored ?? (await ensureDraftProject());
+          if (cancelled) return;
+          await openProject(target);
+          return;
+        }
+        const pid = activeProjectIdRef.current;
+        const [files, conns] = await Promise.all([
+          fetchFiles(pid),
+          fetchConnections(pid),
+        ]);
+        if (!cancelled && activeProjectIdRef.current === pid) {
+          setUploads(files);
+          setConnections(conns);
+        }
+      } catch (err) {
+        if (!cancelled) console.error(err);
       }
     };
     void check();
@@ -611,11 +663,11 @@ export function App() {
 
   async function handleDrop(files: File[]) {
     const file = files[0];
-    if (!file) return;
+    if (!file || !project) return;
     setUploading(true);
     setUploadError(null);
     try {
-      const result = await uploadFile(file);
+      const result = await uploadFile(project.id, file);
       setUploads((prev) => [...prev, result]);
 
       const alreadySource = nodes.some(
@@ -724,7 +776,116 @@ export function App() {
     if (runErr.nodeId) setSelectedId(runErr.nodeId);
   }
 
-  async function saveCurrentFlow() {
+  function hasUnsavedWork(): boolean {
+    return nodes.length > 0 && (savedId === null || isDirty);
+  }
+
+  async function refreshProjects() {
+    setProjects(await fetchProjects());
+  }
+
+  async function openProject(target: Project, opts?: { force?: boolean }): Promise<boolean> {
+    if (
+      !opts?.force &&
+      project &&
+      target.id !== project.id &&
+      hasUnsavedWork() &&
+      !window.confirm("Discard the current flow's unsaved changes and switch projects?")
+    ) {
+      return false;
+    }
+    let files: FileInfo[];
+    let conns: DbConnectionInfo[];
+    let all: Project[];
+    try {
+      [files, conns, all] = await Promise.all([
+        fetchFiles(target.id),
+        fetchConnections(target.id),
+        fetchProjects(),
+      ]);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not open project");
+      return false;
+    }
+    activeProjectIdRef.current = target.id;
+    setProject(target);
+    setProjectNameDraft(target.name);
+    setProjects(all);
+    setUploads(files);
+    setConnections(conns);
+    setSavedFlows([]);
+    setNodes([]);
+    setEdges([]);
+    setParameters([]);
+    setFlowName("Untitled flow");
+    setSavedId(null);
+    setSavedSnapshot(null);
+    setSelectedId(null);
+    setLastRun(null);
+    setRunError(null);
+    setShowResults(false);
+    setLibraryOpen(false);
+    setProjectModalOpen(false);
+    setProjectError(null);
+    storeActiveProjectId(target.id);
+    return true;
+  }
+
+  async function openProjectById(id: string) {
+    if (id === project?.id) {
+      setProjectModalOpen(false);
+      return;
+    }
+    setProjectError(null);
+    try {
+      const target = await fetchProject(id);
+      await openProject(target);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not open project");
+    }
+  }
+
+  async function createNewProject() {
+    setProjectError(null);
+    if (
+      hasUnsavedWork() &&
+      !window.confirm("Discard the current flow's unsaved changes and start a new project?")
+    ) {
+      return;
+    }
+    try {
+      const created = await createProjectRequest({});
+      await openProject(created, { force: true });
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not create project");
+    }
+  }
+
+  async function removeProject(id: string) {
+    const target = projects.find((p) => p.id === id);
+    if (
+      !window.confirm(
+        `Delete ${target?.saved ? `project "${target.name}"` : "this draft project"}? Its uploaded files, connections, and saved flows will be removed.`,
+      )
+    ) {
+      return;
+    }
+    setProjectError(null);
+    try {
+      await deleteProjectRequest(id);
+      if (id === project?.id) {
+        const next = await ensureDraftProject();
+        await openProject(next, { force: true });
+      } else {
+        await refreshProjects();
+      }
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not delete project");
+    }
+  }
+
+  async function saveCurrentFlow(): Promise<boolean> {
+    if (!project) return false;
     setSaving(true);
     const payload = {
       name: flowName.trim() || "Untitled flow",
@@ -732,26 +893,57 @@ export function App() {
       positions,
     };
     try {
-      const saved = await saveFlowRequest(payload, savedId ?? undefined);
+      const saved = await saveFlowRequest(project.id, payload, savedId ?? undefined);
       setSavedId(saved.id);
       setFlowName(saved.name);
       setSavedSnapshot(
         JSON.stringify({ name: saved.name, flow: payload.flow, positions: payload.positions }),
       );
+      return true;
     } catch (err) {
       surfaceRunError(err);
+      return false;
     } finally {
       setSaving(false);
     }
   }
 
+  async function saveCurrentProject() {
+    if (!project) return;
+    const name = projectNameDraft.trim();
+    if (!name) {
+      setProjectError("Enter a project name before saving.");
+      return;
+    }
+    setProjectSaving(true);
+    setProjectError(null);
+    try {
+      const flowSaved = await saveCurrentFlow();
+      if (!flowSaved) return;
+      const updated = await updateProjectRequest(project.id, { name });
+      setProject(updated);
+      setProjectNameDraft(updated.name);
+      await refreshProjects();
+      setProjectModalOpen(false);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not save project");
+    } finally {
+      setProjectSaving(false);
+    }
+  }
+
   async function refreshLibrary() {
-    setSavedFlows(await listSavedFlows());
+    if (!project) return;
+    setSavedFlows(await listSavedFlows(project.id));
   }
 
   useEffect(() => {
     if (libraryOpen) void refreshLibrary();
-  }, [libraryOpen]);
+  }, [libraryOpen, project?.id]);
+
+  useEffect(() => {
+    if (projectModalOpen) void refreshProjects();
+  }, [projectModalOpen]);
 
   function applyLoadedFlow(input: {
     name: string;
@@ -808,8 +1000,9 @@ export function App() {
   }
 
   async function loadSavedFlow(id: string) {
+    if (!project) return;
     try {
-      const record = await fetchSavedFlow(id);
+      const record = await fetchSavedFlow(project.id, id);
       applyLoadedFlow(record);
       setSavedId(record.id);
       setLibraryOpen(false);
@@ -947,8 +1140,9 @@ export function App() {
   }
 
   async function removeSavedFlow(id: string) {
+    if (!project) return;
     try {
-      await deleteSavedFlow(id);
+      await deleteSavedFlow(project.id, id);
       if (id === savedId) {
         setSavedId(null);
         setSavedSnapshot(null);
@@ -960,9 +1154,10 @@ export function App() {
   }
 
   async function downloadResult(format: ExportFormat) {
+    if (!project) return;
     setExporting(true);
     try {
-      const { blob, filename } = await exportFlowRequest(serializedFlow, format);
+      const { blob, filename } = await exportFlowRequest(project.id, serializedFlow, format);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -977,11 +1172,12 @@ export function App() {
   }
 
   async function execute(nodeId?: string) {
+    if (!project) return;
     setRunning(true);
     setShowResults(true);
     setResultsTab("preview");
     try {
-      const result = await runFlowRequest(serializedFlow, nodeId, defaultPreviewRows);
+      const result = await runFlowRequest(project.id, serializedFlow, nodeId, defaultPreviewRows);
       setLastRun(result);
       setRunError(null);
       const signals = result.signals ?? {};
@@ -1173,6 +1369,30 @@ export function App() {
       <AppShell.Navbar p="xs">
         <ScrollArea h="100%" offsetScrollbars>
           <Stack gap="xs">
+            <Group gap="xs" wrap="nowrap" justify="space-between">
+              <Button
+                variant="light"
+                color="gray"
+                size="xs"
+                justify="flex-start"
+                leftSection={<IconFolderOpen size={15} stroke={1.75} />}
+                style={{ flex: 1, minWidth: 0 }}
+                onClick={() => {
+                  setProjectError(null);
+                  setProjectModalOpen(true);
+                }}
+              >
+                <Text size="xs" truncate>
+                  {project?.name ?? "Loading project…"}
+                </Text>
+              </Button>
+              {project && !project.saved && (
+                <Badge size="xs" color="yellow" variant="light">
+                  Draft
+                </Badge>
+              )}
+            </Group>
+
             {apiOnline === false && (
               <Alert color="yellow" variant="light" title="API server offline" p="xs">
                 <Text size="xs">
@@ -1191,23 +1411,33 @@ export function App() {
                 setUploadError("File rejected: unsupported type or over the 50 MB limit.")
               }
               onDeleteFile={async (fileId) => {
-                await deleteFileRequest(fileId);
+                if (!project) return;
+                await deleteFileRequest(project.id, fileId);
                 setUploads((prev) => prev.filter((u) => u.fileId !== fileId));
               }}
               onCreateConnection={async (input) => {
-                const created = await createConnectionRequest(input);
+                if (!project) throw new Error("No project loaded.");
+                const created = await createConnectionRequest(project.id, input);
                 setConnections((prev) => [...prev, created]);
               }}
               onUpdateConnection={async (id, input) => {
-                const updated = await updateConnectionRequest(id, input);
+                if (!project) throw new Error("No project loaded.");
+                const updated = await updateConnectionRequest(project.id, id, input);
                 setConnections((prev) => prev.map((c) => (c.id === id ? updated : c)));
               }}
               onDeleteConnection={async (id) => {
-                await deleteConnectionRequest(id);
+                if (!project) return;
+                await deleteConnectionRequest(project.id, id);
                 setConnections((prev) => prev.filter((c) => c.id !== id));
               }}
-              onTestDraft={(input) => testConnectionRequest(input)}
-              onTestStored={(id) => testStoredConnectionRequest(id)}
+              onTestDraft={(input) => {
+                if (!project) return Promise.reject(new Error("No project loaded."));
+                return testConnectionRequest(project.id, input);
+              }}
+              onTestStored={(id) => {
+                if (!project) return Promise.reject(new Error("No project loaded."));
+                return testStoredConnectionRequest(project.id, id);
+              }}
             />
 
             <Divider />
@@ -1282,6 +1512,7 @@ export function App() {
           {selectedNode ? (
             <NodeInspector
               key={selectedNode.id}
+              projectId={project?.id ?? ""}
               node={selectedNode}
               uploads={uploads}
               connections={connections}
@@ -1505,14 +1736,115 @@ export function App() {
       />
 
       <Modal
+        opened={projectModalOpen}
+        onClose={() => setProjectModalOpen(false)}
+        title="Project"
+        centered
+      >
+        {project ? (
+          <Stack gap="sm">
+            <Text size="xs" c="dimmed">
+              {project.saved
+                ? "Rename this project or switch to another. Saving also saves the open flow."
+                : "This draft is saved automatically on the server. Name it and save when you are ready — saving also saves the open flow."}
+            </Text>
+            <TextInput
+              label="Project name"
+              placeholder="Untitled project"
+              value={projectNameDraft}
+              onChange={(e) => setProjectNameDraft(e.currentTarget.value)}
+              error={projectError}
+              leftSection={<IconPencil size={14} stroke={1.75} />}
+            />
+            <Button
+              leftSection={<IconDeviceFloppy size={16} stroke={1.75} />}
+              loading={projectSaving || saving}
+              disabled={projectNameDraft.trim().length === 0}
+              onClick={() => void saveCurrentProject()}
+            >
+              Save project
+            </Button>
+            <Divider />
+            <Group justify="space-between" wrap="nowrap">
+              <Text fw={600} size="sm">
+                Projects
+              </Text>
+              <Button
+                size="xs"
+                variant="light"
+                leftSection={<IconFolderOpen size={14} stroke={1.75} />}
+                onClick={() => void createNewProject()}
+              >
+                New project
+              </Button>
+            </Group>
+            <ScrollArea.Autosize mah={260} type="auto">
+              <Stack gap="xs">
+                {projects.length === 0 && (
+                  <Text size="xs" c="dimmed">
+                    No projects yet.
+                  </Text>
+                )}
+                {projects.map((p) => (
+                  <Group key={p.id} justify="space-between" wrap="nowrap">
+                    <Stack gap={0} style={{ minWidth: 0 }}>
+                      <Group gap="xs" wrap="nowrap">
+                        <Text size="sm" fw={p.id === project.id ? 700 : 400} truncate>
+                          {p.saved ? p.name : "Untitled draft"}
+                        </Text>
+                        {!p.saved && (
+                          <Badge size="xs" color="yellow" variant="light">
+                            Draft
+                          </Badge>
+                        )}
+                        {p.id === project.id && (
+                          <Badge size="xs" color="blue" variant="light">
+                            Current
+                          </Badge>
+                        )}
+                      </Group>
+                      <Text size="xs" c="dimmed">
+                        {new Date(p.updatedAt).toLocaleString()}
+                      </Text>
+                    </Stack>
+                    <Group gap="xs" wrap="nowrap">
+                      {p.id !== project.id && (
+                        <Button
+                          size="xs"
+                          variant="light"
+                          onClick={() => void openProjectById(p.id)}
+                        >
+                          Open
+                        </Button>
+                      )}
+                      <Button
+                        size="xs"
+                        variant="subtle"
+                        color="red"
+                        onClick={() => void removeProject(p.id)}
+                      >
+                        Delete
+                      </Button>
+                    </Group>
+                  </Group>
+                ))}
+              </Stack>
+            </ScrollArea.Autosize>
+          </Stack>
+        ) : (
+          <Text c="dimmed">Loading project…</Text>
+        )}
+      </Modal>
+
+      <Modal
         opened={libraryOpen}
         onClose={() => setLibraryOpen(false)}
-        title="Saved flows"
+        title={project ? `Saved flows — ${project.name}` : "Saved flows"}
         centered
       >
         {savedFlows.length === 0 ? (
           <Text c="dimmed">
-            No saved flows yet. Name the flow in the header and click “Save flow”.
+            No saved flows in this project yet. Name the flow in the header and click “Save flow”.
           </Text>
         ) : (
           <Stack gap="xs">

@@ -5,6 +5,8 @@ import multipart from "@fastify/multipart";
 import {
   DbConnectionInputSchema,
   ExportRequestSchema,
+  ProjectCreateInputSchema,
+  ProjectUpdateInputSchema,
   RunRequestSchema,
   SavedFlowInputSchema,
 } from "@polar-sextant/flow";
@@ -13,15 +15,15 @@ import {
   connectionExists,
   createConnection,
   deleteConnection,
+  ensureProjectConnections,
   executeSql,
   fetchRows,
+  forgetProjectConnections,
   getConnection,
-  initConnectionsDir,
   insertRows,
   listColumns,
   listConnections,
   listTables,
-  rebuildConnections,
   testConnection,
   testStoredConnection,
   updateConnection,
@@ -40,14 +42,22 @@ import {
 } from "./flowStore.js";
 import {
   deleteStoredFile,
+  ensureProjectFiles,
+  forgetProjectFiles,
   getFileInfo,
   getFilePreview,
   getStoredFile,
-  initUploadDir,
   listStoredFiles,
-  rebuildRegistry,
   saveUpload,
 } from "./files.js";
+import {
+  createProjectRecord,
+  deleteProjectRecord,
+  ensureDraftProject,
+  getProjectRecord,
+  listProjectRecords,
+  saveProjectRecord,
+} from "./projects.js";
 
 export async function buildApp(): Promise<FastifyInstance> {
   const maxUploadMb = Number(process.env.MAX_UPLOAD_MB ?? 50);
@@ -80,137 +90,271 @@ export async function buildApp(): Promise<FastifyInstance> {
   // Same handler under /api so the web app can reach it through the Vite proxy.
   app.get("/api/health", async () => ({ ok: true }));
 
-  app.post("/api/files", async (request, reply) => {
-    let data;
-    try {
-      data = await request.file();
-    } catch {
-      return reply
-        .code(400)
-        .send({ error: "No file uploaded. Send a file as multipart field \"file\"." });
-    }
-    if (!data) {
-      return reply.code(400).send({ error: "No file uploaded. Send a file as multipart field \"file\"." });
-    }
-    const buffer = await data.toBuffer();
-    const uploaded = await saveUpload({ originalName: data.filename, buffer });
-    return reply.code(201).send(uploaded);
-  });
+  // --- Projects ---------------------------------------------------------------
 
-  const flowSources: FlowSources = {
-    resolveFile: (fileId, nodeIdForError) => {
-      const stored = getStoredFile(fileId);
-      if (!stored) {
-        throw new FlowError(400, `Unknown source file "${fileId}".`, nodeIdForError);
-      }
-      return { path: stored.path, format: stored.format };
-    },
-    fetchRows: (connectionId, query) => fetchRows(connectionId, query),
-    insertRows: (connectionId, table, targets, rows) =>
-      insertRows(connectionId, table, targets, rows),
-    executeSql: (connectionId, sql) => executeSql(connectionId, sql),
-    fileExists: (fileId) => getStoredFile(fileId) !== undefined,
-    connectionExists: (id) => connectionExists(id),
-    connectionKind: (id) => getConnection(id)?.kind ?? "postgres",
-  };
+  app.get("/api/projects", async () => listProjectRecords());
 
-  app.get("/api/files", async () => listStoredFiles());
+  app.post("/api/projects/draft/ensure", async () => ensureDraftProject());
 
-  app.get<{ Params: { id: string } }>("/api/files/:id", async (request) => {
-    return getFileInfo(request.params.id);
-  });
-
-  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
-    "/api/files/:id/preview",
-    async (request) => {
-      return getFilePreview(request.params.id, request.query.limit);
-    },
-  );
-
-  app.delete<{ Params: { id: string } }>("/api/files/:id", async (request, reply) => {
-    await deleteStoredFile(request.params.id);
-    return reply.code(204).send();
-  });
-
-  const parseConnectionInput = (body: unknown) => DbConnectionInputSchema.safeParse(body);
-
-  app.get("/api/connections", async () => listConnections());
-
-  app.post("/api/connections/test", async (request, reply) => {
-    const parsed = parseConnectionInput(request.body);
+  app.post("/api/projects", async (request, reply) => {
+    const parsed = ProjectCreateInputSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({ error: `Invalid connection — ${where}` });
+      return reply.code(400).send({ error: `Invalid project — ${where}` });
     }
-    await testConnection(parsed.data);
-    return { ok: true };
-  });
-
-  app.post<{ Params: { id: string } }>("/api/connections/:id/test", async (request) => {
-    await testStoredConnection(request.params.id);
-    return { ok: true };
-  });
-
-  app.get<{ Params: { id: string } }>("/api/connections/:id/tables", async (request) => {
-    return { tables: await listTables(request.params.id) };
-  });
-
-  app.get<{ Params: { id: string; table: string } }>(
-    "/api/connections/:id/tables/:table/columns",
-    async (request) => {
-      return { columns: await listColumns(request.params.id, request.params.table) };
-    },
-  );
-
-  app.post("/api/connections", async (request, reply) => {
-    const parsed = parseConnectionInput(request.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({ error: `Invalid connection — ${where}` });
-    }
-    const created = await createConnection(parsed.data);
+    const created = await createProjectRecord(parsed.data);
     return reply.code(201).send(created);
   });
 
-  app.put<{ Params: { id: string } }>("/api/connections/:id", async (request, reply) => {
-    const parsed = parseConnectionInput(request.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({ error: `Invalid connection — ${where}` });
-    }
-    return updateConnection(request.params.id, parsed.data);
-  });
+  app.get<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId",
+    async (request) => getProjectRecord(request.params.projectId),
+  );
 
-  app.delete<{ Params: { id: string } }>("/api/connections/:id", async (request, reply) => {
-    await deleteConnection(request.params.id);
-    return reply.code(204).send();
-  });
+  app.put<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId",
+    async (request, reply) => {
+      const parsed = ProjectUpdateInputSchema.safeParse(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid project — ${where}` });
+      }
+      return saveProjectRecord(request.params.projectId, parsed.data);
+    },
+  );
 
-  app.post("/api/flows/run", async (request, reply) => {
-    const parsed = RunRequestSchema.safeParse(request.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const path = issue?.path ?? [];
-      const nodeIndex = path[0] === "flow" && path[1] === "nodes" ? Number(path[2]) : NaN;
-      const rawNodes = (
-        request.body as { flow?: { nodes?: Array<{ id?: unknown }> } } | undefined
-      )?.flow?.nodes;
-      const rawNodeId = Number.isFinite(nodeIndex) ? rawNodes?.[nodeIndex]?.id : undefined;
-      const nodeId = typeof rawNodeId === "string" ? rawNodeId : undefined;
-      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({
-        error: `Invalid run request — ${where}`,
-        ...(nodeId ? { nodeId } : {}),
+  app.delete<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId",
+    async (request, reply) => {
+      const { projectId } = request.params;
+      await deleteProjectRecord(projectId);
+      forgetProjectFiles(projectId);
+      forgetProjectConnections(projectId);
+      return reply.code(204).send();
+    },
+  );
+
+  async function flowSourcesFor(projectId: string): Promise<FlowSources> {
+    await ensureProjectFiles(projectId);
+    await ensureProjectConnections(projectId);
+    return {
+      resolveFile: (fileId, nodeIdForError) => {
+        const stored = getStoredFile(projectId, fileId);
+        if (!stored) {
+          throw new FlowError(400, `Unknown source file "${fileId}".`, nodeIdForError);
+        }
+        return { path: stored.path, format: stored.format };
+      },
+      fetchRows: (connectionId, query) => fetchRows(projectId, connectionId, query),
+      insertRows: (connectionId, table, targets, rows) =>
+        insertRows(projectId, connectionId, table, targets, rows),
+      executeSql: (connectionId, sql) => executeSql(projectId, connectionId, sql),
+      fileExists: (fileId) => getStoredFile(projectId, fileId) !== undefined,
+      connectionExists: (id) => connectionExists(projectId, id),
+      connectionKind: (id) => getConnection(projectId, id)?.kind ?? "postgres",
+    };
+  }
+
+  // --- Project-scoped files vault --------------------------------------------
+
+  app.get<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/files",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return listStoredFiles(request.params.projectId);
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/files",
+    async (request, reply) => {
+      const { projectId } = request.params;
+      await getProjectRecord(projectId);
+      let data;
+      try {
+        data = await request.file();
+      } catch {
+        return reply
+          .code(400)
+          .send({ error: "No file uploaded. Send a file as multipart field \"file\"." });
+      }
+      if (!data) {
+        return reply
+          .code(400)
+          .send({ error: "No file uploaded. Send a file as multipart field \"file\"." });
+      }
+      const buffer = await data.toBuffer();
+      const uploaded = await saveUpload(projectId, {
+        originalName: data.filename,
+        buffer,
       });
-    }
+      return reply.code(201).send(uploaded);
+    },
+  );
 
-    const { flow, previewLimit, nodeId } = parsed.data;
-    const result = await runFlow(flow, flowSources, { previewLimit, nodeId });
-    return reply.send(result);
+  app.get<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/files/:id",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return getFileInfo(request.params.projectId, request.params.id);
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string; id: string };
+    Querystring: { limit?: string };
+  }>("/api/projects/:projectId/files/:id/preview", async (request) => {
+    await getProjectRecord(request.params.projectId);
+    return getFilePreview(
+      request.params.projectId,
+      request.params.id,
+      request.query.limit,
+    );
   });
+
+  app.delete<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/files/:id",
+    async (request, reply) => {
+      await getProjectRecord(request.params.projectId);
+      await deleteStoredFile(request.params.projectId, request.params.id);
+      return reply.code(204).send();
+    },
+  );
+
+  // --- Project-scoped connections vault --------------------------------------
+
+  const parseConnectionInput = (body: unknown) => DbConnectionInputSchema.safeParse(body);
+
+  app.get<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/connections",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return listConnections(request.params.projectId);
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/connections/test",
+    async (request, reply) => {
+      await getProjectRecord(request.params.projectId);
+      const parsed = parseConnectionInput(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid connection — ${where}` });
+      }
+      await testConnection(parsed.data);
+      return { ok: true };
+    },
+  );
+
+  app.post<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/connections/:id/test",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      await testStoredConnection(request.params.projectId, request.params.id);
+      return { ok: true };
+    },
+  );
+
+  app.get<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/connections/:id/tables",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return {
+        tables: await listTables(request.params.projectId, request.params.id),
+      };
+    },
+  );
+
+  app.get<{ Params: { projectId: string; id: string; table: string } }>(
+    "/api/projects/:projectId/connections/:id/tables/:table/columns",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return {
+        columns: await listColumns(
+          request.params.projectId,
+          request.params.id,
+          request.params.table,
+        ),
+      };
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/connections",
+    async (request, reply) => {
+      const { projectId } = request.params;
+      await getProjectRecord(projectId);
+      const parsed = parseConnectionInput(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid connection — ${where}` });
+      }
+      const created = await createConnection(projectId, parsed.data);
+      return reply.code(201).send(created);
+    },
+  );
+
+  app.put<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/connections/:id",
+    async (request, reply) => {
+      const { projectId, id } = request.params;
+      await getProjectRecord(projectId);
+      const parsed = parseConnectionInput(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid connection — ${where}` });
+      }
+      return updateConnection(projectId, id, parsed.data);
+    },
+  );
+
+  app.delete<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/connections/:id",
+    async (request, reply) => {
+      await getProjectRecord(request.params.projectId);
+      await deleteConnection(request.params.projectId, request.params.id);
+      return reply.code(204).send();
+    },
+  );
+
+  // --- Project-scoped flow execution / export --------------------------------
+
+  app.post<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/flows/run",
+    async (request, reply) => {
+      const { projectId } = request.params;
+      await getProjectRecord(projectId);
+      const parsed = RunRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path ?? [];
+        const nodeIndex = path[0] === "flow" && path[1] === "nodes" ? Number(path[2]) : NaN;
+        const rawNodes = (
+          request.body as { flow?: { nodes?: Array<{ id?: unknown }> } } | undefined
+        )?.flow?.nodes;
+        const rawNodeId = Number.isFinite(nodeIndex) ? rawNodes?.[nodeIndex]?.id : undefined;
+        const nodeId = typeof rawNodeId === "string" ? rawNodeId : undefined;
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({
+          error: `Invalid run request — ${where}`,
+          ...(nodeId ? { nodeId } : {}),
+        });
+      }
+
+      const { flow, previewLimit, nodeId } = parsed.data;
+      const result = await runFlow(flow, await flowSourcesFor(projectId), {
+        previewLimit,
+        nodeId,
+      });
+      return reply.send(result);
+    },
+  );
 
   const CONTENT_TYPES: Record<ExportFormat, string> = {
     csv: "text/csv",
@@ -219,62 +363,85 @@ export async function buildApp(): Promise<FastifyInstance> {
     parquet: "application/vnd.apache.parquet",
   };
 
-  app.post("/api/flows/export", async (request, reply) => {
-    const parsed = ExportRequestSchema.safeParse(request.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({ error: `Invalid export request — ${where}` });
-    }
-    const { flow, format } = parsed.data;
-    const df = await collectFlowFrame(flow, flowSources);
-    const buffer = serializeFrame(df, format);
-    return reply
-      .header("Content-Type", CONTENT_TYPES[format])
-      .header("Content-Disposition", `attachment; filename="polar-sextant-result.${format}"`)
-      .send(buffer);
-  });
+  app.post<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/flows/export",
+    async (request, reply) => {
+      const { projectId } = request.params;
+      await getProjectRecord(projectId);
+      const parsed = ExportRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid export request — ${where}` });
+      }
+      const { flow, format } = parsed.data;
+      const df = await collectFlowFrame(flow, await flowSourcesFor(projectId));
+      const buffer = serializeFrame(df, format);
+      return reply
+        .header("Content-Type", CONTENT_TYPES[format])
+        .header("Content-Disposition", `attachment; filename="polar-sextant-result.${format}"`)
+        .send(buffer);
+    },
+  );
 
-  app.post("/api/flows", async (request, reply) => {
-    const parsed = SavedFlowInputSchema.safeParse(request.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({ error: `Invalid saved flow — ${where}` });
-    }
-    const saved = await saveFlowRecord(parsed.data);
-    return reply.code(201).send(saved);
-  });
+  // --- Project-scoped saved flows --------------------------------------------
 
-  app.get("/api/flows", async () => listFlowRecords());
+  app.post<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/flows",
+    async (request, reply) => {
+      const { projectId } = request.params;
+      await getProjectRecord(projectId);
+      const parsed = SavedFlowInputSchema.safeParse(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid saved flow — ${where}` });
+      }
+      const saved = await saveFlowRecord(projectId, parsed.data);
+      return reply.code(201).send(saved);
+    },
+  );
 
-  app.get<{ Params: { id: string } }>("/api/flows/:id", async (request) => {
-    return getFlowRecord(request.params.id);
-  });
+  app.get<{ Params: { projectId: string } }>(
+    "/api/projects/:projectId/flows",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return listFlowRecords(request.params.projectId);
+    },
+  );
 
-  app.put<{ Params: { id: string } }>("/api/flows/:id", async (request, reply) => {
-    const parsed = SavedFlowInputSchema.safeParse(request.body);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
-      return reply.code(400).send({ error: `Invalid saved flow — ${where}` });
-    }
-    return updateFlowRecord(request.params.id, parsed.data);
-  });
+  app.get<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/flows/:id",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return getFlowRecord(request.params.projectId, request.params.id);
+    },
+  );
 
-  app.delete<{ Params: { id: string } }>("/api/flows/:id", async (request, reply) => {
-    await deleteFlowRecord(request.params.id);
-    return reply.code(204).send();
-  });
+  app.put<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/flows/:id",
+    async (request, reply) => {
+      const { projectId, id } = request.params;
+      await getProjectRecord(projectId);
+      const parsed = SavedFlowInputSchema.safeParse(request.body);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
+        return reply.code(400).send({ error: `Invalid saved flow — ${where}` });
+      }
+      return updateFlowRecord(projectId, id, parsed.data);
+    },
+  );
 
-  await initUploadDir();
-  const restored = await rebuildRegistry();
-  if (restored > 0) app.log.info(`Restored ${restored} uploaded file(s) from disk`);
-  await initConnectionsDir();
-  const restoredConnections = await rebuildConnections();
-  if (restoredConnections > 0) {
-    app.log.info(`Restored ${restoredConnections} database connection(s) from disk`);
-  }
+  app.delete<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/flows/:id",
+    async (request, reply) => {
+      await getProjectRecord(request.params.projectId);
+      await deleteFlowRecord(request.params.projectId, request.params.id);
+      return reply.code(204).send();
+    },
+  );
+
   return app;
 }
 

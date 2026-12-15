@@ -38,6 +38,7 @@ import type { GraphNode } from "./flowGraph";
 import { KIND_META, connectionDetail, connectionKindLabel } from "./flowGraph";
 
 export interface NodeInspectorProps {
+  projectId: string;
   node: GraphNode;
   uploads: FileInfo[];
   connections: DbConnectionInfo[];
@@ -1280,12 +1281,14 @@ function DbQueryForm({
 }
 
 function DbInsertForm({
+  projectId,
   initial,
   connections,
   columnNames,
   lastInserted,
   onApply,
 }: {
+  projectId: string;
   initial: DataOf<"insert">;
   connections: DbConnectionInfo[];
   columnNames: string[];
@@ -1315,7 +1318,7 @@ function DbInsertForm({
     let cancelled = false;
     setTablesLoading(true);
     setTablesError(null);
-    fetchConnectionTables(selectedConnectionId)
+    fetchConnectionTables(projectId, selectedConnectionId)
       .then((t) => {
         if (!cancelled) setTables(t);
       })
@@ -1331,7 +1334,7 @@ function DbInsertForm({
     return () => {
       cancelled = true;
     };
-  }, [selectedConnectionId, retryNonce, connections]);
+  }, [projectId, selectedConnectionId, retryNonce, connections]);
   const [tableColumns, setTableColumns] = useState<string[] | null>(null);
   const [columnsLoading, setColumnsLoading] = useState(false);
   const [columnsError, setColumnsError] = useState<string | null>(null);
@@ -1348,7 +1351,7 @@ function DbInsertForm({
     }
     let cancelled = false;
     setColumnsLoading(true);
-    fetchConnectionColumns(selectedConnectionId, tbl)
+    fetchConnectionColumns(projectId, selectedConnectionId, tbl)
       .then((cols) => {
         if (!cancelled) {
           setTableColumns(cols);
@@ -1367,7 +1370,7 @@ function DbInsertForm({
     return () => {
       cancelled = true;
     };
-  }, [committedTable, selectedConnectionId, connections]);
+  }, [projectId, committedTable, selectedConnectionId, connections]);
   if (connections.length === 0) {
     return (
       <Text size="sm">
@@ -1625,6 +1628,7 @@ function DbExecuteForm({
 }
 
 export function NodeInspector({
+  projectId,
   node,
   uploads,
   connections,
@@ -1669,6 +1673,7 @@ export function NodeInspector({
       )}
       {kind === "insert" && (
         <DbInsertForm
+          projectId={projectId}
           initial={flowData as DataOf<"insert">}
           connections={connections}
           columnNames={columnNames}

@@ -1,12 +1,12 @@
 import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Pool, Client, types } from "pg";
 import sql from "mssql";
 import type { DbConnectionInfo, DbConnectionInput } from "@polar-sextant/flow";
 import { HttpError } from "./errors.js";
 import type { DbDtype, DbFieldInfo } from "./frames.js";
+import { projectConnectionsDir, projectDir } from "./projects.js";
 
 // int8 (OID 20) arrives as a string by default; parse to BigInt so Polars
 // sees exact Int64/UInt64 values instead of text.
@@ -41,27 +41,29 @@ export interface SqlServerRecord {
 export type DbConnectionRecord = PostgresRecord | SqlServerRecord;
 
 /**
- * Database connection vault: JSON files under `<data>/connections/<id>.json`
- * plus an in-memory registry rebuilt at startup (mirrors the upload
- * registry). The data dir is resolved per call so tests can stub
- * `POLAR_SEXTANT_DATA_DIR`. Passwords are stored on disk in plaintext —
- * acceptable for a local desktop app, but worth knowing: `data/` is
- * sensitive and must not be shared.
+ * Project database connection vault: JSON files under
+ * `<data>/projects/<projectId>/connections/<id>.json` plus an in-memory
+ * registry loaded once per project. The data dir is resolved per call so
+ * tests can stub `POLAR_SEXTANT_DATA_DIR`. Passwords are stored on disk in
+ * plaintext — acceptable for a local desktop app, but worth knowing: `data/`
+ * is sensitive and must not be shared.
  */
-function connectionsDir(): string {
-  const base =
-    process.env.POLAR_SEXTANT_DATA_DIR ??
-    fileURLToPath(new URL("../../data", import.meta.url));
-  return join(base, "connections");
-}
-
-const registry = new Map<string, DbConnectionRecord>();
+const registries = new Map<string, Map<string, DbConnectionRecord>>();
+const loading = new Map<string, Promise<Map<string, DbConnectionRecord>>>();
 
 type PoolEntry =
   | { kind: "postgres"; pool: Pool }
   | { kind: "sqlserver"; pool: sql.ConnectionPool };
 
 const pools = new Map<string, PoolEntry>();
+
+function registryKey(projectId: string): string {
+  return projectDir(projectId);
+}
+
+function poolKey(projectId: string, connectionId: string): string {
+  return `${registryKey(projectId)}::${connectionId}`;
+}
 
 function assertValidId(id: string): void {
   if (!/^[A-Za-z0-9-]+$/.test(id)) {
@@ -96,62 +98,105 @@ export function toPublicConnection(record: DbConnectionRecord): DbConnectionInfo
   };
 }
 
-export async function initConnectionsDir(): Promise<void> {
-  await mkdir(connectionsDir(), { recursive: true });
-}
-
-/** Rebuild the registry from `data/connections/*.json` left by previous runs. */
-export async function rebuildConnections(): Promise<number> {
+async function loadProjectConnections(
+  projectId: string,
+): Promise<Map<string, DbConnectionRecord>> {
+  const registry = new Map<string, DbConnectionRecord>();
+  const dir = projectConnectionsDir(projectId);
   let entries: string[];
   try {
-    entries = await readdir(connectionsDir());
+    entries = await readdir(dir);
   } catch {
-    return 0;
+    return registry;
   }
-  let restored = 0;
   for (const entry of entries) {
     if (!entry.endsWith(".json")) continue;
     try {
       const raw = JSON.parse(
-        await readFile(join(connectionsDir(), entry), "utf8"),
+        await readFile(join(dir, entry), "utf8"),
       ) as Partial<DbConnectionRecord> & { id?: string };
       if (raw && typeof raw.id === "string") {
         // Records written before the multi-DB vault had no `kind`; those are Postgres.
         registry.set(raw.id, { ...raw, kind: raw.kind ?? "postgres" } as DbConnectionRecord);
-        restored++;
       }
     } catch {
       // Skip corrupt/unreadable records.
     }
   }
-  return restored;
+  return registry;
 }
 
-export function listConnections(): DbConnectionInfo[] {
+/** Load a project's connection vault from disk once per process, then reuse it. */
+export async function ensureProjectConnections(
+  projectId: string,
+): Promise<Map<string, DbConnectionRecord>> {
+  const key = registryKey(projectId);
+  const existing = registries.get(key);
+  if (existing) return existing;
+  const inFlight = loading.get(key);
+  if (inFlight) return inFlight;
+  const promise = loadProjectConnections(projectId).then(
+    (registry) => {
+      registries.set(key, registry);
+      loading.delete(key);
+      return registry;
+    },
+    (err) => {
+      loading.delete(key);
+      throw err;
+    },
+  );
+  loading.set(key, promise);
+  return promise;
+}
+
+/** End this project's pools and drop its registry cache (used on project delete). */
+export function forgetProjectConnections(projectId: string): void {
+  const key = registryKey(projectId);
+  const prefix = `${key}::`;
+  for (const [id, entry] of [...pools.entries()]) {
+    if (!id.startsWith(prefix)) continue;
+    pools.delete(id);
+    if (entry.kind === "sqlserver") {
+      void entry.pool.close().catch(() => undefined);
+    } else {
+      void entry.pool.end().catch(() => undefined);
+    }
+  }
+  registries.delete(key);
+  loading.delete(key);
+}
+
+export async function listConnections(projectId: string): Promise<DbConnectionInfo[]> {
+  const registry = await ensureProjectConnections(projectId);
   return [...registry.values()]
     .map(toPublicConnection)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** Internal lookup (includes password) for the engine/server resolvers. */
-export function getConnection(id: string): DbConnectionRecord | undefined {
-  return registry.get(id);
+export function getConnection(
+  projectId: string,
+  id: string,
+): DbConnectionRecord | undefined {
+  return registries.get(registryKey(projectId))?.get(id);
 }
 
-export function connectionExists(id: string): boolean {
-  return registry.has(id);
+export function connectionExists(projectId: string, id: string): boolean {
+  return registries.get(registryKey(projectId))?.has(id) ?? false;
 }
 
-async function writeRecord(record: DbConnectionRecord): Promise<void> {
-  const dir = connectionsDir();
+async function writeRecord(projectId: string, record: DbConnectionRecord): Promise<void> {
+  const dir = projectConnectionsDir(projectId);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, `${record.id}.json`), JSON.stringify(record, null, 2));
 }
 
-function endPool(id: string): void {
-  const entry = pools.get(id);
+function endPool(projectId: string, id: string): void {
+  const key = poolKey(projectId, id);
+  const entry = pools.get(key);
   if (!entry) return;
-  pools.delete(id);
+  pools.delete(key);
   if (entry.kind === "sqlserver") {
     void entry.pool.close().catch(() => undefined);
   } else {
@@ -159,8 +204,9 @@ function endPool(id: string): void {
   }
 }
 
-function postgresPoolFor(record: PostgresRecord): Pool {
-  const entry = pools.get(record.id);
+function postgresPoolFor(projectId: string, record: PostgresRecord): Pool {
+  const key = poolKey(projectId, record.id);
+  const entry = pools.get(key);
   if (entry?.kind === "postgres") return entry.pool;
   const pool = new Pool({
     host: record.host,
@@ -173,12 +219,13 @@ function postgresPoolFor(record: PostgresRecord): Pool {
   });
   // Idle-client errors must not crash the server process.
   pool.on("error", () => undefined);
-  pools.set(record.id, { kind: "postgres", pool });
+  pools.set(key, { kind: "postgres", pool });
   return pool;
 }
 
-function sqlServerPoolFor(record: SqlServerRecord): sql.ConnectionPool {
-  const entry = pools.get(record.id);
+function sqlServerPoolFor(projectId: string, record: SqlServerRecord): sql.ConnectionPool {
+  const key = poolKey(projectId, record.id);
+  const entry = pools.get(key);
   if (entry?.kind === "sqlserver") return entry.pool;
   const pool = new sql.ConnectionPool({
     server: record.server,
@@ -192,7 +239,7 @@ function sqlServerPoolFor(record: SqlServerRecord): sql.ConnectionPool {
     pool: { min: 0, max: 4 },
   });
   pool.on("error", () => undefined);
-  pools.set(record.id, { kind: "sqlserver", pool });
+  pools.set(key, { kind: "sqlserver", pool });
   return pool;
 }
 
@@ -224,33 +271,40 @@ function toRecord(id: string, input: DbConnectionInput, fallbackPassword: string
   };
 }
 
-export async function createConnection(input: DbConnectionInput): Promise<DbConnectionInfo> {
+export async function createConnection(
+  projectId: string,
+  input: DbConnectionInput,
+): Promise<DbConnectionInfo> {
+  const registry = await ensureProjectConnections(projectId);
   const record = toRecord(randomUUID(), input, "");
-  await writeRecord(record);
+  await writeRecord(projectId, record);
   registry.set(record.id, record);
   return toPublicConnection(record);
 }
 
 export async function updateConnection(
+  projectId: string,
   id: string,
   input: DbConnectionInput,
 ): Promise<DbConnectionInfo> {
   assertValidId(id);
+  const registry = await ensureProjectConnections(projectId);
   const existing = registry.get(id);
   if (!existing) throw new HttpError(404, `Unknown connection: ${id}`);
   const record = toRecord(id, input, existing.password);
-  await writeRecord(record);
+  await writeRecord(projectId, record);
   registry.set(id, record);
-  endPool(id);
+  endPool(projectId, id);
   return toPublicConnection(record);
 }
 
-export async function deleteConnection(id: string): Promise<void> {
+export async function deleteConnection(projectId: string, id: string): Promise<void> {
   assertValidId(id);
+  const registry = await ensureProjectConnections(projectId);
   if (!registry.has(id)) throw new HttpError(404, `Unknown connection: ${id}`);
-  await unlink(join(connectionsDir(), `${id}.json`)).catch(() => undefined);
+  await unlink(join(projectConnectionsDir(projectId), `${id}.json`)).catch(() => undefined);
   registry.delete(id);
-  endPool(id);
+  endPool(projectId, id);
 }
 
 /** Probe a (possibly unsaved) configuration with `SELECT 1`. */
@@ -277,8 +331,9 @@ export async function testConnection(input: DbConnectionInput): Promise<void> {
 }
 
 /** Probe a saved connection (uses the stored password). */
-export async function testStoredConnection(id: string): Promise<void> {
+export async function testStoredConnection(projectId: string, id: string): Promise<void> {
   assertValidId(id);
+  const registry = await ensureProjectConnections(projectId);
   const record = registry.get(id);
   if (!record) throw new HttpError(404, `Unknown connection: ${id}`);
   if (record.kind === "sqlserver") {
@@ -353,14 +408,16 @@ export interface DbQueryResult {
 
 /** Run a vault source node's query through the connection's driver. */
 export async function fetchRows(
+  projectId: string,
   connectionId: string,
   query: string,
 ): Promise<DbQueryResult> {
+  const registry = await ensureProjectConnections(projectId);
   const record = registry.get(connectionId);
   if (!record) throw new Error(`Unknown connection "${connectionId}".`);
   return record.kind === "sqlserver"
-    ? fetchSqlServerRows(record, query)
-    : fetchPostgresRows(record, query);
+    ? fetchSqlServerRows(projectId, record, query)
+    : fetchPostgresRows(projectId, record, query);
 }
 
 // --- Postgres driver -------------------------------------------------------
@@ -384,8 +441,12 @@ function pgDtype(oid: number): DbDtype {
   }
 }
 
-async function fetchPostgresRows(record: PostgresRecord, query: string): Promise<DbQueryResult> {
-  const result = await postgresPoolFor(record).query({ text: query });
+async function fetchPostgresRows(
+  projectId: string,
+  record: PostgresRecord,
+  query: string,
+): Promise<DbQueryResult> {
+  const result = await postgresPoolFor(projectId, record).query({ text: query });
   if (Array.isArray(result)) {
     throw new Error("Query must be a single statement.");
   }
@@ -432,8 +493,12 @@ function mssqlDtype(type: (() => unknown) | { type?: unknown }): DbDtype {
   return "string";
 }
 
-async function fetchSqlServerRows(record: SqlServerRecord, query: string): Promise<DbQueryResult> {
-  const pool = sqlServerPoolFor(record);
+async function fetchSqlServerRows(
+  projectId: string,
+  record: SqlServerRecord,
+  query: string,
+): Promise<DbQueryResult> {
+  const pool = sqlServerPoolFor(projectId, record);
   const result = await pool.request().query(query);
   if (Array.isArray(result.recordsets) && result.recordsets.length > 1) {
     throw new Error("Query must be a single statement.");
@@ -567,11 +632,13 @@ const MSSQL_MAX_PARAMS = 2000; // comfortably under tedious' 2100 parameter limi
  * batch back. An empty batch is a no-op.
  */
 export async function insertRows(
+  projectId: string,
   connectionId: string,
   table: string,
   targets: string[],
   rows: Record<string, unknown>[],
 ): Promise<{ inserted: number }> {
+  const registry = await ensureProjectConnections(projectId);
   const record = registry.get(connectionId);
   if (!record) throw new Error(`Unknown connection "${connectionId}".`);
   if (targets.length === 0) throw new Error("Insert needs at least one target column.");
@@ -579,17 +646,18 @@ export async function insertRows(
   if (rows.length === 0) return { inserted: 0 };
   const values = rows.map((row) => targets.map((t) => normalizeInsertValue(row[t])));
   return record.kind === "sqlserver"
-    ? insertSqlServerRows(record, table, targets, values)
-    : insertPostgresRows(record, table, targets, values);
+    ? insertSqlServerRows(projectId, record, table, targets, values)
+    : insertPostgresRows(projectId, record, table, targets, values);
 }
 
 async function insertPostgresRows(
+  projectId: string,
   record: PostgresRecord,
   table: string,
   targets: string[],
   values: unknown[][],
 ): Promise<{ inserted: number }> {
-  const pool = postgresPoolFor(record);
+  const pool = postgresPoolFor(projectId, record);
   const client = await pool.connect();
   const chunkSize = Math.min(1000, Math.max(1, Math.floor(PG_MAX_PARAMS / targets.length)));
   try {
@@ -612,12 +680,13 @@ async function insertPostgresRows(
 }
 
 async function insertSqlServerRows(
+  projectId: string,
   record: SqlServerRecord,
   table: string,
   targets: string[],
   values: unknown[][],
 ): Promise<{ inserted: number }> {
-  const pool = sqlServerPoolFor(record);
+  const pool = sqlServerPoolFor(projectId, record);
   await pool.connect();
   const chunkSize = Math.min(500, Math.max(1, Math.floor(MSSQL_MAX_PARAMS / targets.length)));
   const tx = new sql.Transaction(pool);
@@ -653,14 +722,15 @@ export function toTableRefs(rows: Array<{ schema: string; table: string }>): str
 }
 
 /** List user tables (schema-qualified) on a vault connection, for the insert lookup. */
-export async function listTables(connectionId: string): Promise<string[]> {
+export async function listTables(projectId: string, connectionId: string): Promise<string[]> {
   assertValidId(connectionId);
+  const registry = await ensureProjectConnections(projectId);
   const record = registry.get(connectionId);
   if (!record) throw new HttpError(404, `Unknown connection: ${connectionId}`);
   try {
     return await (record.kind === "sqlserver"
-      ? listSqlServerTables(record)
-      : listPostgresTables(record));
+      ? listSqlServerTables(projectId, record)
+      : listPostgresTables(projectId, record));
   } catch (err) {
     const detail =
       err instanceof Error ? err.message.split("\n")[0].slice(0, 300) : String(err);
@@ -668,8 +738,8 @@ export async function listTables(connectionId: string): Promise<string[]> {
   }
 }
 
-async function listPostgresTables(record: PostgresRecord): Promise<string[]> {
-  const result = await postgresPoolFor(record).query(
+async function listPostgresTables(projectId: string, record: PostgresRecord): Promise<string[]> {
+  const result = await postgresPoolFor(projectId, record).query(
     `SELECT schemaname AS schema, tablename AS table
      FROM pg_tables
      WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
@@ -678,8 +748,8 @@ async function listPostgresTables(record: PostgresRecord): Promise<string[]> {
   return toTableRefs(result.rows as Array<{ schema: string; table: string }>);
 }
 
-async function listSqlServerTables(record: SqlServerRecord): Promise<string[]> {
-  const pool = sqlServerPoolFor(record);
+async function listSqlServerTables(projectId: string, record: SqlServerRecord): Promise<string[]> {
+  const pool = sqlServerPoolFor(projectId, record);
   const result = await pool
     .request()
     .query(
@@ -692,8 +762,13 @@ async function listSqlServerTables(record: SqlServerRecord): Promise<string[]> {
 }
 
 /** List a table's columns (definition order) on a vault connection, for the insert-node column lookup. */
-export async function listColumns(connectionId: string, table: string): Promise<string[]> {
+export async function listColumns(
+  projectId: string,
+  connectionId: string,
+  table: string,
+): Promise<string[]> {
   assertValidId(connectionId);
+  const registry = await ensureProjectConnections(projectId);
   const record = registry.get(connectionId);
   if (!record) throw new HttpError(404, `Unknown connection: ${connectionId}`);
   let parts: string[];
@@ -704,8 +779,8 @@ export async function listColumns(connectionId: string, table: string): Promise<
   }
   try {
     return await (record.kind === "sqlserver"
-      ? listSqlServerColumns(record, parts)
-      : listPostgresColumns(record, parts));
+      ? listSqlServerColumns(projectId, record, parts)
+      : listPostgresColumns(projectId, record, parts));
   } catch (err) {
     const detail =
       err instanceof Error ? err.message.split("\n")[0].slice(0, 300) : String(err);
@@ -713,10 +788,14 @@ export async function listColumns(connectionId: string, table: string): Promise<
   }
 }
 
-async function listPostgresColumns(record: PostgresRecord, parts: string[]): Promise<string[]> {
+async function listPostgresColumns(
+  projectId: string,
+  record: PostgresRecord,
+  parts: string[],
+): Promise<string[]> {
   // to_regclass resolves the (optionally schema-qualified) name through the
   // search_path, exactly like a query against the table would.
-  const result = await postgresPoolFor(record).query(
+  const result = await postgresPoolFor(projectId, record).query(
     `SELECT a.attname AS column
      FROM pg_attribute a
      WHERE a.attrelid = to_regclass($1)
@@ -727,9 +806,13 @@ async function listPostgresColumns(record: PostgresRecord, parts: string[]): Pro
   return (result.rows as Array<{ column: string }>).map((r) => r.column);
 }
 
-async function listSqlServerColumns(record: SqlServerRecord, parts: string[]): Promise<string[]> {
+async function listSqlServerColumns(
+  projectId: string,
+  record: SqlServerRecord,
+  parts: string[],
+): Promise<string[]> {
   const [schema, table] = parts.length === 2 ? parts : [undefined, parts[0]];
-  const request = sqlServerPoolFor(record).request();
+  const request = sqlServerPoolFor(projectId, record).request();
   request.input("table", sql.NVarChar, table);
   request.input("schema", sql.NVarChar, schema ?? null);
   const result = await request.query(
@@ -753,21 +836,24 @@ async function listSqlServerColumns(record: SqlServerRecord, parts: string[]): P
  * affected-row count when available.
  */
 export async function executeSql(
+  projectId: string,
   connectionId: string,
   sql: string,
 ): Promise<{ rowsAffected?: number }> {
+  const registry = await ensureProjectConnections(projectId);
   const record = registry.get(connectionId);
   if (!record) throw new Error(`Unknown connection "${connectionId}".`);
   return record.kind === "sqlserver"
-    ? executeSqlServerSql(record, sql)
-    : executePostgresSql(record, sql);
+    ? executeSqlServerSql(projectId, record, sql)
+    : executePostgresSql(projectId, record, sql);
 }
 
 async function executePostgresSql(
+  projectId: string,
   record: PostgresRecord,
   sql: string,
 ): Promise<{ rowsAffected?: number }> {
-  const client = await postgresPoolFor(record).connect();
+  const client = await postgresPoolFor(projectId, record).connect();
   try {
     const result = await client.query({ text: sql });
     const results = Array.isArray(result) ? result : [result];
@@ -782,10 +868,11 @@ async function executePostgresSql(
 }
 
 async function executeSqlServerSql(
+  projectId: string,
   record: SqlServerRecord,
   sql: string,
 ): Promise<{ rowsAffected?: number }> {
-  const result = await sqlServerPoolFor(record).request().query(sql);
+  const result = await sqlServerPoolFor(projectId, record).request().query(sql);
   const affected = result.rowsAffected ?? [];
   return affected.length > 0
     ? { rowsAffected: affected.reduce((acc, n) => acc + n, 0) }

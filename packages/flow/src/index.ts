@@ -863,6 +863,28 @@ export interface SavedFlow {
   positions?: Record<string, NodePosition>;
 }
 
+export const ProjectNameSchema = z.string().trim().min(1).max(200);
+/** Body of `POST /api/projects` (no name creates an auto-persisted draft). */
+export const ProjectCreateInputSchema = z.object({
+  name: ProjectNameSchema.optional(),
+});
+export type ProjectCreateInput = z.infer<typeof ProjectCreateInputSchema>;
+/** Body of `PUT /api/projects/:id` — names/renames and saves the project. */
+export const ProjectUpdateInputSchema = z.object({
+  name: ProjectNameSchema,
+});
+export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
+
+/** A project owns one vault (uploads + connections) and its saved flows. */
+export interface Project {
+  id: string;
+  name: string;
+  /** False while the project is an unnamed auto-persisted draft. */
+  saved: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** Response of `POST /api/flows/run`. */
 export interface RunResponse {
   /** Id of the node whose frame was previewed (output node by default). */

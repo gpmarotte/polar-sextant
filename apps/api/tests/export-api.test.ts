@@ -4,6 +4,7 @@ import { buildApp } from "../src/server.js";
 
 let app: FastifyInstance;
 let base: string;
+let projectPath: string;
 
 beforeAll(async () => {
   app = await buildApp();
@@ -11,6 +12,9 @@ beforeAll(async () => {
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("No ephemeral port");
   base = `http://127.0.0.1:${address.port}`;
+  const projectRes = await fetch(`${base}/api/projects/draft/ensure`, { method: "POST" });
+  const project = (await projectRes.json()) as { id: string };
+  projectPath = `${base}/api/projects/${project.id}`;
 });
 
 afterAll(async () => {
@@ -20,7 +24,7 @@ afterAll(async () => {
 async function uploadCsv(csv: string): Promise<string> {
   const form = new FormData();
   form.append("file", new Blob([csv], { type: "text/csv" }), "data.csv");
-  const res = await fetch(`${base}/api/files`, { method: "POST", body: form });
+  const res = await fetch(`${projectPath}/files`, { method: "POST", body: form });
   expect(res.status).toBe(201);
   return ((await res.json()) as { fileId: string }).fileId;
 }
@@ -36,12 +40,12 @@ function simpleFlow(fileId: string) {
   };
 }
 
-describe("POST /api/flows/export", () => {
+describe("POST /api/projects/:projectId/flows/export", () => {
   it("exports the full result as CSV (beyond preview limits)", async () => {
     const rows = Array.from({ length: 1500 }, (_, i) => `${i},grp${i % 3},${i}`).join("\n");
     const fileId = await uploadCsv(`id,grp,val\n${rows}\n`);
 
-    const res = await fetch(`${base}/api/flows/export`, {
+    const res = await fetch(`${projectPath}/flows/export`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ flow: simpleFlow(fileId), format: "csv" }),
@@ -57,7 +61,7 @@ describe("POST /api/flows/export", () => {
 
   it("exports Parquet with PAR1 magic bytes", async () => {
     const fileId = await uploadCsv("a,b\n1,x\n2,y\n");
-    const res = await fetch(`${base}/api/flows/export`, {
+    const res = await fetch(`${projectPath}/flows/export`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ flow: simpleFlow(fileId), format: "parquet" }),
@@ -70,7 +74,7 @@ describe("POST /api/flows/export", () => {
 
   it("returns 400 with nodeId for an invalid flow", async () => {
     const fileId = await uploadCsv("a\n1\n");
-    const res = await fetch(`${base}/api/flows/export`, {
+    const res = await fetch(`${projectPath}/flows/export`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -91,7 +95,7 @@ describe("POST /api/flows/export", () => {
   });
 
   it("returns 400 for an unknown format", async () => {
-    const res = await fetch(`${base}/api/flows/export`, {
+    const res = await fetch(`${projectPath}/flows/export`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ flow: simpleFlow("whatever"), format: "xml" }),

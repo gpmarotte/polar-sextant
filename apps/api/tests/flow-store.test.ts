@@ -16,6 +16,7 @@ const FLOW = {
 
 let app: FastifyInstance;
 let base: string;
+let projectPath: string;
 
 beforeAll(async () => {
   app = await buildApp();
@@ -28,6 +29,9 @@ beforeAll(async () => {
 beforeEach(async () => {
   const dir = await mkdtemp(join(tmpdir(), "polar-sextant-flows-"));
   vi.stubEnv("POLAR_SEXTANT_DATA_DIR", dir);
+  const projectRes = await request("POST", "/api/projects/draft/ensure");
+  const project = (await projectRes.json()) as { id: string };
+  projectPath = `${base}/api/projects/${project.id}`;
 });
 
 afterAll(async () => {
@@ -45,10 +49,14 @@ async function request(method: string, path: string, body?: unknown) {
 
 describe("saved flows API", () => {
   it("creates, lists, reads, updates and deletes a flow", async () => {
-    const created = await request("POST", "/api/flows", {
-      name: "My flow",
-      flow: FLOW,
-      positions: { s: { x: 10, y: 20 }, out: { x: 300, y: 20 } },
+    const created = await fetch(`${projectPath}/flows`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "My flow",
+        flow: FLOW,
+        positions: { s: { x: 10, y: 20 }, out: { x: 300, y: 20 } },
+      }),
     });
     expect(created.status).toBe(201);
     const saved = (await created.json()) as {
@@ -61,40 +69,49 @@ describe("saved flows API", () => {
     expect(saved.id).toBeTruthy();
     expect(saved.positions).toEqual({ s: { x: 10, y: 20 }, out: { x: 300, y: 20 } });
 
-    const list = (await (await request("GET", "/api/flows")).json()) as Array<{
+    const list = (await (await fetch(`${projectPath}/flows`)).json()) as Array<{
       id: string;
       name: string;
     }>;
     expect(list).toEqual([expect.objectContaining({ id: saved.id, name: "My flow" })]);
 
-    const fetched = (await (await request("GET", `/api/flows/${saved.id}`)).json()) as {
+    const fetched = (await (await fetch(`${projectPath}/flows/${saved.id}`)).json()) as {
       flow: { nodes: Array<{ id: string }> };
     };
     expect(fetched.flow.nodes.map((n) => n.id)).toEqual(["s", "out"]);
 
-    const updated = await request("PUT", `/api/flows/${saved.id}`, {
-      name: "Renamed",
-      flow: FLOW,
+    const updated = await fetch(`${projectPath}/flows/${saved.id}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Renamed", flow: FLOW }),
     });
     expect(updated.status).toBe(200);
     expect(((await updated.json()) as { name: string }).name).toBe("Renamed");
 
-    const deleted = await request("DELETE", `/api/flows/${saved.id}`);
+    const deleted = await fetch(`${projectPath}/flows/${saved.id}`, { method: "DELETE" });
     expect(deleted.status).toBe(204);
 
-    const missing = await request("GET", `/api/flows/${saved.id}`);
+    const missing = await fetch(`${projectPath}/flows/${saved.id}`);
     expect(missing.status).toBe(404);
   });
 
   it("returns 404 updating an unknown flow", async () => {
-    const res = await request("PUT", "/api/flows/nope-unknown", { name: "X", flow: FLOW });
+    const res = await fetch(`${projectPath}/flows/nope-unknown`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "X", flow: FLOW }),
+    });
     expect(res.status).toBe(404);
   });
 
   it("returns 400 for a structurally invalid flow body", async () => {
-    const res = await request("POST", "/api/flows", {
-      name: "Bad",
-      flow: { nodes: [{ id: 42 }], edges: [] },
+    const res = await fetch(`${projectPath}/flows`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Bad",
+        flow: { nodes: [{ id: 42 }], edges: [] },
+      }),
     });
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: string };

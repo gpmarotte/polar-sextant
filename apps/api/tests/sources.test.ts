@@ -125,6 +125,7 @@ describe("frameFromRows", () => {
 });
 
 describe("connection vault store", () => {
+  const projectId = "test-project";
   let dir: string;
   const prevEnv = process.env.POLAR_SEXTANT_DATA_DIR;
 
@@ -151,33 +152,42 @@ describe("connection vault store", () => {
   };
 
   it("creates, lists (without password), updates and deletes connections", async () => {
-    const created = await createConnection(input);
+    const created = await createConnection(projectId, input);
     expect(created.name).toBe("Local analytics");
     expect(created.hasPassword).toBe(true);
     expect(created).not.toHaveProperty("password");
-    expect(getConnection(created.id)?.password).toBe("s3cret");
-    expect(listConnections().map((c) => c.id)).toContain(created.id);
+    expect(getConnection(projectId, created.id)?.password).toBe("s3cret");
+    expect((await listConnections(projectId)).map((c) => c.id)).toContain(created.id);
 
     // Empty password on update keeps the stored one.
-    const updated = await updateConnection(created.id, { ...input, name: "Renamed", password: "" });
+    const updated = await updateConnection(projectId, created.id, {
+      ...input,
+      name: "Renamed",
+      password: "",
+    });
     expect(updated.name).toBe("Renamed");
-    expect(getConnection(created.id)?.password).toBe("s3cret");
+    expect(getConnection(projectId, created.id)?.password).toBe("s3cret");
 
-    const rotated = await updateConnection(created.id, { ...input, password: "new-pass" });
+    const rotated = await updateConnection(projectId, created.id, {
+      ...input,
+      password: "new-pass",
+    });
     expect(rotated.hasPassword).toBe(true);
-    expect(getConnection(created.id)?.password).toBe("new-pass");
+    expect(getConnection(projectId, created.id)?.password).toBe("new-pass");
 
-    await deleteConnection(created.id);
-    expect(getConnection(created.id)).toBeUndefined();
-    expect(listConnections().map((c) => c.id)).not.toContain(created.id);
-    await expect(deleteConnection(created.id)).rejects.toMatchObject({ status: 404 });
+    await deleteConnection(projectId, created.id);
+    expect(getConnection(projectId, created.id)).toBeUndefined();
+    expect((await listConnections(projectId)).map((c) => c.id)).not.toContain(created.id);
+    await expect(deleteConnection(projectId, created.id)).rejects.toMatchObject({ status: 404 });
   });
 
   it("reports unreachable connections without hanging", async () => {
     await expect(
       testConnection({ ...input, port: 1, name: "Bad" }),
     ).rejects.toThrowError(/Connection failed/);
-    await expect(testStoredConnection("missing-id")).rejects.toMatchObject({ status: 404 });
+    await expect(testStoredConnection(projectId, "missing-id")).rejects.toMatchObject({
+      status: 404,
+    });
   });
 });
 
@@ -241,6 +251,7 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
   it("runs a flow against a real Postgres via the vault store", async () => {
     const { Pool } = await import("pg");
     const url = new URL(pgUrl!);
+    const projectId = "pg-test-project";
     const dir = await mkdtemp(join(tmpdir(), "polar-sextant-pg-test-"));
     process.env.POLAR_SEXTANT_DATA_DIR = dir;
     const pool = new Pool({ connectionString: pgUrl });
@@ -253,7 +264,7 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
       await pool.query(
         "INSERT INTO psx_orders VALUES (1, 'fruit', 1.50), (2, 'veg', 2.00), (3, 'fruit', 3.25)",
       );
-      const created = await createConnection({
+      const created = await createConnection(projectId, {
         kind: "postgres" as const,
         name: "Integration PG",
         host: url.hostname,
@@ -268,9 +279,10 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         resolveFile: () => {
           throw new FlowError(400, "no files in this test");
         },
-        fetchRows: (id, query) => fetchRows(id, query),
-        insertRows: (id, table, targets, rows) => insertRows(id, table, targets, rows),
-        executeSql: (id, sql) => executeSql(id, sql),
+        fetchRows: (id, query) => fetchRows(projectId, id, query),
+        insertRows: (id, table, targets, rows) =>
+          insertRows(projectId, id, table, targets, rows),
+        executeSql: (id, sql) => executeSql(projectId, id, sql),
         fileExists: () => false,
         connectionExists: (id) => id === connectionId,
       };
@@ -294,21 +306,21 @@ describe.skipIf(!pgUrl)("postgres integration (live)", () => {
         { order_id: 2, category: "veg", price: "2.00" },
         { order_id: 3, category: "fruit", price: "3.25" },
       ]);
-      await testStoredConnection(created.id);
-      expect(await listTables(created.id)).toContain("public.psx_orders");
-      expect(await listColumns(created.id, "public.psx_orders")).toEqual([
+      await testStoredConnection(projectId, created.id);
+      expect(await listTables(projectId, created.id)).toContain("public.psx_orders");
+      expect(await listColumns(projectId, created.id, "public.psx_orders")).toEqual([
         "order_id",
         "category",
         "price",
       ]);
-      expect(await listColumns(created.id, "psx_orders")).toEqual([
+      expect(await listColumns(projectId, created.id, "psx_orders")).toEqual([
         "order_id",
         "category",
         "price",
       ]);
-      expect(await listColumns(created.id, "public.missing_table")).toEqual([]);
+      expect(await listColumns(projectId, created.id, "public.missing_table")).toEqual([]);
     } finally {
-      if (connectionId) await deleteConnection(connectionId).catch(() => undefined);
+      if (connectionId) await deleteConnection(projectId, connectionId).catch(() => undefined);
       await pool.query("DROP TABLE IF EXISTS psx_orders").catch(() => undefined);
       await pool.end().catch(() => undefined);
       await rm(dir, { recursive: true, force: true });

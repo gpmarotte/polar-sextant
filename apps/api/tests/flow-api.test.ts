@@ -10,6 +10,7 @@ const ORDERS_CSV = `order_id,category,price
 
 let app: FastifyInstance;
 let base: string;
+let projectPath: string;
 
 beforeAll(async () => {
   app = await buildApp();
@@ -17,6 +18,9 @@ beforeAll(async () => {
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("No ephemeral port");
   base = `http://127.0.0.1:${address.port}`;
+  const projectRes = await fetch(`${base}/api/projects/draft/ensure`, { method: "POST" });
+  const project = (await projectRes.json()) as { id: string };
+  projectPath = `${base}/api/projects/${project.id}`;
 });
 
 afterAll(async () => {
@@ -28,12 +32,12 @@ describe("POST /api/flows/run (integration)", () => {
     const form = new FormData();
     form.append("file", new Blob([ORDERS_CSV], { type: "text/csv" }), "orders.csv");
 
-    const uploadRes = await fetch(`${base}/api/files`, { method: "POST", body: form });
+    const uploadRes = await fetch(`${projectPath}/files`, { method: "POST", body: form });
     expect(uploadRes.status).toBe(201);
     const uploaded = (await uploadRes.json()) as { fileId: string };
     expect(uploaded.fileId).toBeTruthy();
 
-    const flowRes = await fetch(`${base}/api/flows/run`, {
+    const flowRes = await fetch(`${projectPath}/flows/run`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -71,22 +75,22 @@ describe("POST /api/flows/run (integration)", () => {
   it("deletes an uploaded file and 404s afterwards", async () => {
     const form = new FormData();
     form.append("file", new Blob([ORDERS_CSV], { type: "text/csv" }), "delete-me.csv");
-    const uploadRes = await fetch(`${base}/api/files`, { method: "POST", body: form });
+    const uploadRes = await fetch(`${projectPath}/files`, { method: "POST", body: form });
     expect(uploadRes.status).toBe(201);
     const uploaded = (await uploadRes.json()) as { fileId: string };
 
-    const del = await fetch(`${base}/api/files/${uploaded.fileId}`, { method: "DELETE" });
+    const del = await fetch(`${projectPath}/files/${uploaded.fileId}`, { method: "DELETE" });
     expect(del.status).toBe(204);
 
-    const get = await fetch(`${base}/api/files/${uploaded.fileId}`);
+    const get = await fetch(`${projectPath}/files/${uploaded.fileId}`);
     expect(get.status).toBe(404);
 
-    const delAgain = await fetch(`${base}/api/files/${uploaded.fileId}`, { method: "DELETE" });
+    const delAgain = await fetch(`${projectPath}/files/${uploaded.fileId}`, { method: "DELETE" });
     expect(delAgain.status).toBe(404);
   });
 
   it("returns 400 with nodeId for an unknown preview node", async () => {
-    const res = await fetch(`${base}/api/flows/run`, {
+    const res = await fetch(`${projectPath}/flows/run`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -109,7 +113,7 @@ describe("POST /api/flows/run (integration)", () => {
   });
 
   it("returns 400 for a structurally invalid request", async () => {
-    const res = await fetch(`${base}/api/flows/run`, {
+    const res = await fetch(`${projectPath}/flows/run`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ flow: { nodes: [{ id: "x" }], edges: [] } }),

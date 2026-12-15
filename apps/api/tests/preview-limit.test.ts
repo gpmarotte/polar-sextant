@@ -44,6 +44,7 @@ const BIG_CSV = ["n,cat", ...Array.from({ length: ROW_COUNT }, (_, i) => `${i},c
 
 let app: FastifyInstance;
 let base: string;
+let projectPath: string;
 let fileId: string;
 
 beforeAll(async () => {
@@ -52,10 +53,13 @@ beforeAll(async () => {
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("No ephemeral port");
   base = `http://127.0.0.1:${address.port}`;
+  const projectRes = await fetch(`${base}/api/projects/draft/ensure`, { method: "POST" });
+  const project = (await projectRes.json()) as { id: string };
+  projectPath = `${base}/api/projects/${project.id}`;
 
   const form = new FormData();
   form.append("file", new Blob([BIG_CSV], { type: "text/csv" }), "big.csv");
-  const uploadRes = await fetch(`${base}/api/files`, { method: "POST", body: form });
+  const uploadRes = await fetch(`${projectPath}/files`, { method: "POST", body: form });
   expect(uploadRes.status).toBe(201);
   fileId = ((await uploadRes.json()) as { fileId: string }).fileId;
 });
@@ -65,7 +69,7 @@ afterAll(async () => {
 });
 
 async function runWithLimit(previewLimit?: number) {
-  const res = await fetch(`${base}/api/flows/run`, {
+  const res = await fetch(`${projectPath}/flows/run`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -84,7 +88,7 @@ async function runWithLimit(previewLimit?: number) {
   return (await res.json()) as { preview: { rows: unknown[]; totalRows?: number } };
 }
 
-describe("POST /api/flows/run previewLimit integration", () => {
+describe("POST /api/projects/:projectId/flows/run previewLimit integration", () => {
   it("defaults to 1000 rows when previewLimit is omitted", async () => {
     const body = await runWithLimit();
     expect(body.preview.rows).toHaveLength(DEFAULT_PREVIEW_ROWS);

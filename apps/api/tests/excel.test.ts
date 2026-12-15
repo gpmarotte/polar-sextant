@@ -263,16 +263,19 @@ describe("excel codegen", () => {
   });
 });
 
-describe("POST /api/files (xlsx upload integration)", () => {
+describe("POST /api/projects/:projectId/files (xlsx upload integration)", () => {
   let app: FastifyInstance;
-  let base: string;
+  let projectPath: string;
 
   beforeAll(async () => {
     app = await buildApp();
     await app.listen({ port: 0, host: "127.0.0.1" });
     const address = app.server.address();
     if (address === null || typeof address === "string") throw new Error("No ephemeral port");
-    base = `http://127.0.0.1:${address.port}`;
+    const base = `http://127.0.0.1:${address.port}`;
+    const projectRes = await fetch(`${base}/api/projects/draft/ensure`, { method: "POST" });
+    const project = (await projectRes.json()) as { id: string };
+    projectPath = `${base}/api/projects/${project.id}`;
   });
 
   afterAll(async () => {
@@ -289,7 +292,7 @@ describe("POST /api/files (xlsx upload integration)", () => {
       }),
       "orders.xlsx",
     );
-    const uploadRes = await fetch(`${base}/api/files`, { method: "POST", body: form });
+    const uploadRes = await fetch(`${projectPath}/files`, { method: "POST", body: form });
     expect(uploadRes.status).toBe(201);
     const uploaded = (await uploadRes.json()) as {
       fileId: string;
@@ -303,7 +306,7 @@ describe("POST /api/files (xlsx upload integration)", () => {
     expect(uploaded.schema.map((c) => c.name)).toContain("order_id");
     expect(uploaded.preview.rows).toHaveLength(2);
 
-    const listRes = await fetch(`${base}/api/files`);
+    const listRes = await fetch(`${projectPath}/files`);
     const listed = (await listRes.json()) as Array<{ fileId: string; sheets?: string[] }>;
     expect(listed.find((f) => f.fileId === uploaded.fileId)?.sheets).toEqual([
       "Orders",
@@ -312,7 +315,7 @@ describe("POST /api/files (xlsx upload integration)", () => {
       "Dupes",
     ]);
 
-    const del = await fetch(`${base}/api/files/${uploaded.fileId}`, { method: "DELETE" });
+    const del = await fetch(`${projectPath}/files/${uploaded.fileId}`, { method: "DELETE" });
     expect(del.status).toBe(204);
   });
 
@@ -320,11 +323,11 @@ describe("POST /api/files (xlsx upload integration)", () => {
     const bytes = await readFile(workbookPath);
     const form = new FormData();
     form.append("file", new Blob([bytes]), "run-me.xlsx");
-    const uploadRes = await fetch(`${base}/api/files`, { method: "POST", body: form });
+    const uploadRes = await fetch(`${projectPath}/files`, { method: "POST", body: form });
     expect(uploadRes.status).toBe(201);
     const uploaded = (await uploadRes.json()) as { fileId: string };
     try {
-      const runRes = await fetch(`${base}/api/flows/run`, {
+      const runRes = await fetch(`${projectPath}/flows/run`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -352,7 +355,7 @@ describe("POST /api/files (xlsx upload integration)", () => {
       };
       expect(body.preview.rows.map((r) => r["category"])).toEqual(["dairy", "veg"]);
     } finally {
-      await fetch(`${base}/api/files/${uploaded.fileId}`, { method: "DELETE" });
+      await fetch(`${projectPath}/files/${uploaded.fileId}`, { method: "DELETE" });
     }
   });
 });
