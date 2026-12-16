@@ -1739,6 +1739,13 @@ export function App() {
               <Menu.Item onClick={() => void closeProject()}>Close Project</Menu.Item>
               <Menu.Divider />
               <Menu.Item
+                leftSection={<IconSettings size={14} stroke={1.75} />}
+                onClick={() => setSettingsOpen(true)}
+              >
+                Settings…
+              </Menu.Item>
+              <Menu.Divider />
+              <Menu.Item
                 color="red"
                 onClick={() => void removeProject(project.id)}
               >
@@ -1826,13 +1833,6 @@ export function App() {
               >
                 Export Code…
               </Menu.Item>
-              <Menu.Divider />
-              <Menu.Item
-                leftSection={<IconSettings size={14} stroke={1.75} />}
-                onClick={() => setSettingsOpen(true)}
-              >
-                Settings…
-              </Menu.Item>
             </Menu.Dropdown>
           </Menu>
           <Divider orientation="vertical" style={{ height: 20 }} />
@@ -1897,7 +1897,7 @@ export function App() {
       </AppShell.Header>
 
       <AppShell.Navbar p="xs">
-        <ScrollArea h="100%" offsetScrollbars>
+        <ScrollArea h="100%">
           <Stack gap="xs">
             {apiOnline === false && (
               <Alert color="yellow" variant="light" title="API server offline" p="xs">
