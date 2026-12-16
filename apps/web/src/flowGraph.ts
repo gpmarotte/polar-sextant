@@ -56,6 +56,8 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   withColumn: { label: "With column", color: "pink" },
   sort: { label: "Sort", color: "violet" },
   groupBy: { label: "Group by", color: "grape" },
+  pivot: { label: "Pivot", color: "teal" },
+  unpivot: { label: "Unpivot", color: "blue" },
   join: { label: "Join", color: "cyan" },
   union: { label: "Union", color: "lime" },
   split: { label: "Split", color: "yellow" },
@@ -140,6 +142,22 @@ export function defaultFlowData(
         keys: [firstCol],
         aggregations: [{ fn: "count", alias: "n" }],
       } satisfies DataOf<"groupBy">;
+    case "pivot":
+      return {
+        index: [],
+        on: [firstCol],
+        values: [firstNumericCol],
+        aggregateFn: "first",
+        maintainOrder: false,
+        sortColumns: false,
+      } satisfies DataOf<"pivot">;
+    case "unpivot":
+      return {
+        index: [],
+        values: [],
+        variableName: "variable",
+        valueName: "value",
+      } satisfies DataOf<"unpivot">;
     case "join":
       return { on: [firstCol], how: "left" } satisfies DataOf<"join">;
     case "union":
@@ -277,6 +295,21 @@ export function summarizeFlowData(
         .map((a) => `${a.fn}(${a.column ?? "*"}) as ${a.alias}`)
         .join(", ");
       return `${keys} | ${aggs}`;
+    }
+    case "pivot": {
+      const pivotData = data as DataOf<"pivot">;
+      const perIndex = pivotData.index?.length ? ` per ${pivotData.index.join(", ")}` : "";
+      return `${pivotData.aggregateFn ?? "first"}(${pivotData.values?.join(", ") ?? ""}) by ${pivotData.on?.join(", ") ?? ""}${perIndex}`;
+    }
+    case "unpivot": {
+      const unpivotData = data as DataOf<"unpivot">;
+      const melted = unpivotData.values?.length
+        ? unpivotData.values.join(", ")
+        : unpivotData.index?.length
+          ? `all but ${unpivotData.index.join(", ")}`
+          : "all columns";
+      const kept = unpivotData.index?.length ? ` · keep ${unpivotData.index.join(", ")}` : "";
+      return `${melted} → ${unpivotData.variableName ?? "variable"}/${unpivotData.valueName ?? "value"}${kept}`;
     }
     case "join": {
       const joinData = data as DataOf<"join">;

@@ -406,6 +406,40 @@ async function buildFrames(
               .agg(...node.data.aggregations.map(aggregationExpr)),
           ]);
           break;
+        case "pivot": {
+          // nodejs-polars 0.26.2 has no lazy pivot — collect, pivot eagerly
+          // (mirrors `union`), then hand the result back as a lazy frame.
+          const collected = await mainInput().collect();
+          const pivoted = collected.pivot(node.data.values, {
+            index: node.data.index,
+            on: node.data.on,
+            aggregateFunc: node.data.aggregateFn,
+            maintainOrder: node.data.maintainOrder,
+            sortColumns: node.data.sortColumns,
+            separator: "_",
+          });
+          produced.push(["out", pivoted.lazy()]);
+          break;
+        }
+        case "unpivot": {
+          // Empty `values` means every column not in `index` (Polars
+          // default) — resolve against the input schema, which a lazy
+          // plan cannot enumerate without collecting.
+          let valueVars = node.data.values;
+          if (valueVars.length === 0) {
+            const schemaDf = await mainInput().limit(0).collect();
+            const allNames = frameSchema(schemaDf).map((c) => c.name);
+            valueVars = allNames.filter((name) => !node.data.index.includes(name));
+          }
+          produced.push([
+            "out",
+            mainInput().unpivot(node.data.index, valueVars, {
+              variableName: node.data.variableName,
+              valueName: node.data.valueName,
+            }),
+          ]);
+          break;
+        }
         case "join":
           // nodejs-polars' `on` join overload lacks "right"; a right join is
           // a left join with the frames swapped (column order follows the

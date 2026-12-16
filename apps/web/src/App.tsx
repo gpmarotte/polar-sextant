@@ -40,6 +40,7 @@ import type {
 } from "@polar-sextant/flow";
 import {
   IconArrowMerge,
+  IconArrowsExchange,
   IconArrowsSort,
   IconArrowsSplit,
   IconCode,
@@ -57,6 +58,7 @@ import {
   IconFolderOpen,
   IconGitMerge,
   IconLayoutBottombar,
+  IconLayoutGrid,
   IconListNumbers,
   IconLogicAnd,
   IconLogicNot,
@@ -125,7 +127,7 @@ const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[]
   {
     id: "transform",
     label: "Transform",
-    kinds: ["filter", "split", "select", "withColumn", "sort", "groupBy", "limit"],
+    kinds: ["filter", "split", "select", "withColumn", "sort", "groupBy", "pivot", "unpivot", "limit"],
   },
   { id: "combine", label: "Combine", kinds: ["join", "union"] },
   { id: "logic", label: "Logic & control", kinds: ["and", "or", "xor", "not"] },
@@ -156,6 +158,8 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   withColumn: IconColumnInsertRight,
   sort: IconArrowsSort,
   groupBy: IconSum,
+  pivot: IconLayoutGrid,
+  unpivot: IconArrowsExchange,
   join: IconGitMerge,
   union: IconArrowMerge,
   split: IconArrowsSplit,

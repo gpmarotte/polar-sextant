@@ -29,6 +29,7 @@ import type {
   FileInfo,
   FlowParameter,
   Operand,
+  PivotAggFn,
 } from "@polar-sextant/flow";
 import { extractSqlParameterRefs, normalizeFilterValue } from "@polar-sextant/flow";
 import { IconRefresh } from "@tabler/icons-react";
@@ -952,6 +953,149 @@ function GroupByForm({
   );
 }
 
+const PIVOT_AGG_OPTIONS: Array<{ value: PivotAggFn; label: string }> = [
+  { value: "first", label: "first" },
+  { value: "sum", label: "sum" },
+  { value: "mean", label: "mean" },
+  { value: "median", label: "median" },
+  { value: "min", label: "min" },
+  { value: "max", label: "max" },
+  { value: "last", label: "last" },
+  { value: "count", label: "count" },
+];
+
+function PivotForm({
+  initial,
+  columnNames,
+  onApply,
+}: {
+  initial: DataOf<"pivot">;
+  columnNames: string[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [index, setIndex] = useState<string[]>(initial.index ?? []);
+  const [on, setOn] = useState<string[]>(initial.on ?? []);
+  const [values, setValues] = useState<string[]>(initial.values ?? []);
+  const [aggregateFn, setAggregateFn] = useState<PivotAggFn>(initial.aggregateFn ?? "first");
+  const [maintainOrder, setMaintainOrder] = useState(initial.maintainOrder ?? false);
+  const [sortColumns, setSortColumns] = useState(initial.sortColumns ?? false);
+  return (
+    <Stack gap="sm">
+      <MultiSelect
+        label="Index columns (rows)"
+        placeholder="Empty = one row"
+        description="Columns kept as row identifiers"
+        searchable
+        data={columnNames}
+        value={index}
+        onChange={setIndex}
+      />
+      <MultiSelect
+        label="Pivot columns (values become columns)"
+        placeholder="Pick column(s)"
+        searchable
+        data={columnNames}
+        value={on}
+        onChange={setOn}
+      />
+      <MultiSelect
+        label="Value columns"
+        placeholder="Pick value column(s)"
+        searchable
+        data={columnNames}
+        value={values}
+        onChange={setValues}
+      />
+      <Select
+        label="Aggregation (duplicate combinations)"
+        data={PIVOT_AGG_OPTIONS}
+        value={aggregateFn}
+        onChange={(v) => setAggregateFn((v as PivotAggFn) ?? "first")}
+      />
+      <Switch
+        label="Sort new columns by name"
+        checked={sortColumns}
+        onChange={(e) => setSortColumns(e.currentTarget.checked)}
+      />
+      <Switch
+        label="Maintain discovery order"
+        checked={maintainOrder}
+        onChange={(e) => setMaintainOrder(e.currentTarget.checked)}
+      />
+      <Text size="xs" c="dimmed">
+        Several value columns produce <code>value_column</code> names (e.g.{" "}
+        <code>price_2024</code>).
+      </Text>
+      <ApplyButton
+        onClick={() =>
+          onApply({ index, on, values, aggregateFn, maintainOrder, sortColumns })
+        }
+      />
+    </Stack>
+  );
+}
+
+function UnpivotForm({
+  initial,
+  columnNames,
+  onApply,
+}: {
+  initial: DataOf<"unpivot">;
+  columnNames: string[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [index, setIndex] = useState<string[]>(initial.index ?? []);
+  const [values, setValues] = useState<string[]>(initial.values ?? []);
+  const [variableName, setVariableName] = useState(initial.variableName ?? "variable");
+  const [valueName, setValueName] = useState(initial.valueName ?? "value");
+  return (
+    <Stack gap="sm">
+      <MultiSelect
+        label="Index columns (identifiers)"
+        placeholder="Empty = no identifiers"
+        searchable
+        data={columnNames}
+        value={index}
+        onChange={setIndex}
+      />
+      <MultiSelect
+        label="Value columns (melt to rows)"
+        placeholder="Empty = all except index"
+        searchable
+        data={columnNames}
+        value={values}
+        onChange={setValues}
+      />
+      <Group grow>
+        <TextInput
+          label="Variable column name"
+          value={variableName}
+          onChange={(e) => setVariableName(e.currentTarget.value)}
+        />
+        <TextInput
+          label="Value column name"
+          value={valueName}
+          onChange={(e) => setValueName(e.currentTarget.value)}
+        />
+      </Group>
+      <Text size="xs" c="dimmed">
+        Wide to long: each value column becomes rows carrying its name in the
+        variable column.
+      </Text>
+      <ApplyButton
+        onClick={() =>
+          onApply({
+            index,
+            values,
+            variableName: variableName.trim() || "variable",
+            valueName: valueName.trim() || "value",
+          })
+        }
+      />
+    </Stack>
+  );
+}
+
 function JoinForm({
   initial,
   columnNames,
@@ -1741,6 +1885,16 @@ export function NodeInspector({
       )}
       {kind === "groupBy" && (
         <GroupByForm initial={flowData as DataOf<"groupBy">} columnNames={columnNames} onApply={apply} />
+      )}
+      {kind === "pivot" && (
+        <PivotForm initial={flowData as DataOf<"pivot">} columnNames={columnNames} onApply={apply} />
+      )}
+      {kind === "unpivot" && (
+        <UnpivotForm
+          initial={flowData as DataOf<"unpivot">}
+          columnNames={columnNames}
+          onApply={apply}
+        />
       )}
       {kind === "join" && (
         <JoinForm initial={flowData as DataOf<"join">} columnNames={columnNames} onApply={apply} />

@@ -62,6 +62,8 @@ export const FLOW_NODE_KINDS = [
   "withColumn",
   "sort",
   "groupBy",
+  "pivot",
+  "unpivot",
   "join",
   "union",
   "split",
@@ -106,6 +108,8 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   withColumn: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   sort: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   groupBy: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  pivot: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  unpivot: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   join: {
     inputs: [voidIn, tableIn("main"), tableIn("right")],
     outputs: [voidOut, tableOut("out")],
@@ -474,6 +478,18 @@ const AggregationSchema = z.object({
   alias: id,
 });
 
+export const PivotAggFnSchema = z.enum([
+  "sum",
+  "max",
+  "min",
+  "mean",
+  "median",
+  "first",
+  "last",
+  "count",
+]);
+export type PivotAggFn = z.infer<typeof PivotAggFnSchema>;
+
 const LiteralValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 
 export const OperandSchema = z.discriminatedUnion("kind", [
@@ -626,6 +642,33 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     ...nodeBase,
+    type: z.literal("pivot"),
+    data: z.object({
+      /** Row-defining columns kept as-is; empty = one row per `on` combination. */
+      index: z.array(id).default([]),
+      /** Column(s) whose values become the new columns. */
+      on: z.array(id).min(1),
+      /** Value column(s) moved under the new columns (`value_onvalue` when several). */
+      values: z.array(id).min(1),
+      aggregateFn: PivotAggFnSchema.default("first"),
+      maintainOrder: z.boolean().default(false),
+      sortColumns: z.boolean().default(false),
+    }),
+  }),
+  z.object({
+    ...nodeBase,
+    type: z.literal("unpivot"),
+    data: z.object({
+      /** Identifier columns repeated on every output row; empty = none. */
+      index: z.array(id).default([]),
+      /** Value columns melted to rows; empty = every column not in `index`. */
+      values: z.array(id).default([]),
+      variableName: id.default("variable"),
+      valueName: id.default("value"),
+    }),
+  }),
+  z.object({
+    ...nodeBase,
     type: z.literal("join"),
     data: z.object({ on: z.array(id).min(1), how: JoinHowSchema }),
   }),
@@ -677,6 +720,8 @@ export type SelectNode = Extract<FlowNode, { type: "select" }>;
 export type WithColumnNode = Extract<FlowNode, { type: "withColumn" }>;
 export type SortNode = Extract<FlowNode, { type: "sort" }>;
 export type GroupByNode = Extract<FlowNode, { type: "groupBy" }>;
+export type PivotNode = Extract<FlowNode, { type: "pivot" }>;
+export type UnpivotNode = Extract<FlowNode, { type: "unpivot" }>;
 export type JoinNode = Extract<FlowNode, { type: "join" }>;
 export type UnionNode = Extract<FlowNode, { type: "union" }>;
 export type SplitNode = Extract<FlowNode, { type: "split" }>;

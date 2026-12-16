@@ -297,6 +297,67 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
       }
     }
 
+    if (node.type === "pivot") {
+      const lists: Array<[string, string[]]> = [
+        ["index", node.data.index],
+        ["on", node.data.on],
+        ["values", node.data.values],
+      ];
+      for (const [label, cols] of lists) {
+        const dup = duplicates(cols);
+        if (dup) {
+          throw new FlowError(400, `Pivot node "${node.id}" repeats ${label} column "${dup}".`, node.id);
+        }
+      }
+      for (let a = 0; a < lists.length; a++) {
+        for (let b = a + 1; b < lists.length; b++) {
+          const overlap = lists[a]![1].find((c) => lists[b]![1].includes(c));
+          if (overlap) {
+            throw new FlowError(
+              400,
+              `Pivot node "${node.id}" lists column "${overlap}" in both "${lists[a]![0]}" and "${lists[b]![0]}".`,
+              node.id,
+            );
+          }
+        }
+      }
+    }
+
+    if (node.type === "unpivot") {
+      const dupIndex = duplicates(node.data.index);
+      if (dupIndex) {
+        throw new FlowError(400, `Unpivot node "${node.id}" repeats index column "${dupIndex}".`, node.id);
+      }
+      const dupValue = duplicates(node.data.values);
+      if (dupValue) {
+        throw new FlowError(400, `Unpivot node "${node.id}" repeats value column "${dupValue}".`, node.id);
+      }
+      const overlap = node.data.index.find((c) => node.data.values.includes(c));
+      if (overlap) {
+        throw new FlowError(
+          400,
+          `Unpivot node "${node.id}" lists column "${overlap}" as both an index and a value column.`,
+          node.id,
+        );
+      }
+      if (node.data.variableName === node.data.valueName) {
+        throw new FlowError(
+          400,
+          `Unpivot node "${node.id}" variable and value names must differ (both are "${node.data.variableName}").`,
+          node.id,
+        );
+      }
+      for (const name of [node.data.variableName, node.data.valueName]) {
+        if (node.data.index.includes(name)) {
+          throw new FlowError(
+            400,
+            `Unpivot node "${node.id}" output column "${name}" collides with an index column.`,
+            node.id,
+          );
+        }
+      }
+    }
+
     if (node.type === "select") {
       const outNames = node.data.columns.map((c) => c.alias ?? c.name);
       const dup = duplicates(outNames) ?? duplicates(node.data.columns.map((c) => c.name));

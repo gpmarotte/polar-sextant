@@ -626,6 +626,30 @@ export function generateTypeScriptCode(
             .join(", ")});`,
         );
         break;
+      case "pivot": {
+        // No lazy pivot in nodejs-polars: collect, pivot, back to lazy
+        // (mirrors the server engine).
+        body.push(
+          `const ${v} = (await ${input ?? "pl.DataFrame({}).lazy()"}.collect()).pivot(${JSON.stringify(node.data.values)}, { index: ${JSON.stringify(node.data.index)}, on: ${JSON.stringify(node.data.on)}, aggregateFunc: ${JSON.stringify(node.data.aggregateFn)}, maintainOrder: ${String(node.data.maintainOrder)}, sortColumns: ${String(node.data.sortColumns)}, separator: "_" }).lazy();`,
+        );
+        break;
+      }
+      case "unpivot": {
+        const unpivotOptions = `{ variableName: ${JSON.stringify(node.data.variableName)}, valueName: ${JSON.stringify(node.data.valueName)} }`;
+        if (node.data.values.length > 0) {
+          body.push(
+            `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.unpivot(${JSON.stringify(node.data.index)}, ${JSON.stringify(node.data.values)}, ${unpivotOptions});`,
+          );
+        } else {
+          // Empty values = every non-index column: resolve at run time.
+          body.push(
+            `const ${v}_input = await ${input ?? "pl.DataFrame({}).lazy()"}.collect();`,
+            `const ${v}_values = ${v}_input.columns.filter((c) => !${JSON.stringify(node.data.index)}.includes(c));`,
+            `const ${v} = ${v}_input.unpivot(${JSON.stringify(node.data.index)}, ${v}_values, ${unpivotOptions}).lazy();`,
+          );
+        }
+        break;
+      }
       case "join": {
         const rightVar = rightVarResolved ?? "pl.DataFrame({}).lazy()";
         const mainVar = input ?? "pl.DataFrame({}).lazy()";
@@ -971,6 +995,27 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
             .join(", ")})`,
         );
         break;
+      case "pivot":
+        lines.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.pivot(values=${JSON.stringify(node.data.values)}, index=${JSON.stringify(node.data.index)}, on=${JSON.stringify(node.data.on)}, aggregate_fn=${JSON.stringify(node.data.aggregateFn)}, maintain_order=${node.data.maintainOrder ? "True" : "False"}, sort_columns=${node.data.sortColumns ? "True" : "False"}, separator="_")`,
+        );
+        break;
+      case "unpivot": {
+        const pyIndex = JSON.stringify(node.data.index);
+        const pyNames = `variable_name=${JSON.stringify(node.data.variableName)}, value_name=${JSON.stringify(node.data.valueName)}`;
+        if (node.data.values.length > 0) {
+          lines.push(
+            `${v} = ${input ?? "pl.DataFrame()"}.unpivot(on=${JSON.stringify(node.data.values)}, index=${pyIndex}, ${pyNames})`,
+          );
+        } else {
+          // Empty values = every non-index column.
+          lines.push(
+            `${v}_values = [c for c in ${input ?? "pl.DataFrame()"}.columns if c not in ${pyIndex}]`,
+            `${v} = ${input ?? "pl.DataFrame()"}.unpivot(on=${v}_values, index=${pyIndex}, ${pyNames})`,
+          );
+        }
+        break;
+      }
       case "join":
         lines.push(
           `${v} = ${input ?? "pl.DataFrame()"}.join(${rightVarResolved ?? "pl.DataFrame()"}, on=[${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how=${JSON.stringify(node.data.how)})`,
