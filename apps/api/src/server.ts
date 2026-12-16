@@ -53,7 +53,6 @@ import {
 import {
   createProjectRecord,
   deleteProjectRecord,
-  ensureDraftProject,
   getProjectRecord,
   listProjectRecords,
   saveProjectRecord,
@@ -93,8 +92,6 @@ export async function buildApp(): Promise<FastifyInstance> {
   // --- Projects ---------------------------------------------------------------
 
   app.get("/api/projects", async () => listProjectRecords());
-
-  app.post("/api/projects/draft/ensure", async () => ensureDraftProject());
 
   app.post("/api/projects", async (request, reply) => {
     const parsed = ProjectCreateInputSchema.safeParse(request.body ?? {});

@@ -7,14 +7,15 @@ import {
   Button,
   Divider,
   Group,
+  Menu,
   Modal,
+  Scroller,
   ScrollArea,
   Splitter,
   Stack,
   Tabs,
   Text,
   TextInput,
-  Title,
   useAppShellResize,
 } from "@mantine/core";
 import {
@@ -37,6 +38,7 @@ import type {
   FlowParameter,
   Project,
   RunResponse,
+  SavedFlow,
 } from "@polar-sextant/flow";
 import {
   IconArrowMerge,
@@ -69,6 +71,7 @@ import {
   IconSettings,
   IconSql,
   IconSum,
+  IconX,
 } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
 import {
@@ -89,7 +92,6 @@ import {
   deleteFileRequest,
   deleteProjectRequest,
   deleteSavedFlow,
-  ensureDraftProject,
   exportFlowRequest,
   fetchConnections,
   fetchFiles,
@@ -107,7 +109,9 @@ import {
 } from "./api";
 import type { RunError } from "./api";
 import { CodePanel } from "./CodePanel";
+import { FlowPickerDialog } from "./FlowPickerDialog";
 import { ParametersPanel } from "./ParametersPanel";
+import { ProjectPickerDialog } from "./ProjectPicker";
 import { SourcesVault } from "./SourcesVault";
 import { SettingsModal } from "./SettingsModal";
 import { FlowNodeCard } from "./FlowNodeCard";
@@ -178,9 +182,6 @@ const RESULTS_PANEL_MIN_HEIGHT = 140;
 /** Sanity bound for a stored height from an older session/window size. */
 const RESULTS_PANEL_MAX_HEIGHT = 1200;
 
-/** localStorage key for remembering the last opened project. */
-const ACTIVE_PROJECT_STORAGE_KEY = "polar-sextant:active-project";
-
 /** localStorage key for the right inspector panel width (px). */
 const INSPECTOR_WIDTH_STORAGE_KEY = "polar-sextant:inspector-width";
 const INSPECTOR_DEFAULT_WIDTH = 300;
@@ -234,22 +235,6 @@ function readStoredDefaultPreviewRows(): number {
   }
 }
 
-function readStoredActiveProjectId(): string | null {
-  try {
-    return localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function storeActiveProjectId(id: string): void {
-  try {
-    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, id);
-  } catch {
-    // Persistence is best-effort; the in-memory project still works.
-  }
-}
-
 /** Bottom-pane height (index 1) from splitter sizes, or null when collapsed. */
 function resultsHeightFromSizes(sizes: SplitterPaneSize[]): number | null {
   const height = Number.parseFloat(String(sizes[1] ?? ""));
@@ -261,19 +246,163 @@ interface RunErrorState {
   nodeId?: string;
 }
 
+/** An open flow buffer shown as a tab within the active project. */
+interface FlowTab {
+  key: string;
+  savedId: string | null;
+  name: string;
+  nodes: GraphNode[];
+  edges: Edge[];
+  parameters: FlowParameter[];
+  savedSnapshot: string | null;
+  dirty: boolean;
+  selectedId: string | null;
+  lastRun: RunResponse | null;
+  runError: RunErrorState | null;
+  showResults: boolean;
+  resultsTab: string;
+}
+
+function graphNodesFromFlow(
+  flow: Flow,
+  positions: Record<string, { x: number; y: number }> | undefined,
+  uploads: FileInfo[],
+  connections: DbConnectionInfo[],
+): GraphNode[] {
+  const uploadsById = new Map(uploads.map((u) => [u.fileId, u]));
+  const connectionsById = new Map(connections.map((c) => [c.id, c]));
+  const fallbackPosition = (index: number) => ({
+    x: 60 + (index % 4) * 270,
+    y: 60 + Math.floor(index / 4) * 170,
+  });
+  return flow.nodes.map((node, index) => ({
+    id: node.id,
+    type: "flowNode",
+    position: positions?.[node.id] ?? fallbackPosition(index),
+    data: {
+      kind: node.type,
+      flowData: node.data as Record<string, unknown>,
+      ...(node.type === "source"
+        ? { fileLabel: uploadsById.get(node.data.fileId)?.fileName ?? "missing upload" }
+        : node.type === "dbQuery"
+          ? { fileLabel: connectionLabel(node.data.connectionId, connectionsById) }
+          : {}),
+    },
+  }));
+}
+
+function graphEdgesFromFlow(flow: Flow): Edge[] {
+  return flow.edges.map((edge) => ({
+    id: `e-${edge.source}-${edge.target}-${edge.targetHandle ?? "main"}`,
+    source: edge.source,
+    target: edge.target,
+    ...(edge.sourceHandle ? { sourceHandle: edge.sourceHandle } : {}),
+    ...(edge.targetHandle ? { targetHandle: edge.targetHandle } : {}),
+  }));
+}
+
+function flowSnapshot(
+  name: string,
+  flow: Flow,
+  positions: Record<string, { x: number; y: number }>,
+): string {
+  return JSON.stringify({
+    name,
+    // buildFlow omits an empty parameters list — mirror that here.
+    flow: {
+      ...flow,
+      parameters: flow.parameters?.length ? flow.parameters : undefined,
+    },
+    positions,
+  });
+}
+
+function makeFlowTab(input: {
+  key?: string;
+  savedId?: string | null;
+  name: string;
+  flow: Flow;
+  positions?: Record<string, { x: number; y: number }>;
+  uploads: FileInfo[];
+  connections: DbConnectionInfo[];
+}): FlowTab {
+  const nodes = graphNodesFromFlow(input.flow, input.positions, input.uploads, input.connections);
+  const edges = graphEdgesFromFlow(input.flow);
+  const parameters = input.flow.parameters ?? [];
+  const positions =
+    input.positions ?? Object.fromEntries(nodes.map((node) => [node.id, node.position]));
+  const savedId = input.savedId ?? null;
+  const savedSnapshot = savedId ? flowSnapshot(input.name, input.flow, positions) : null;
+  const dirty =
+    savedId === null
+      ? nodes.length > 0 ||
+        edges.length > 0 ||
+        parameters.length > 0 ||
+        input.name.trim() !== "Untitled flow"
+      : false;
+  return {
+    key: savedId ?? input.key ?? `new-${crypto.randomUUID()}`,
+    savedId,
+    name: input.name,
+    nodes,
+    edges,
+    parameters,
+    savedSnapshot,
+    dirty,
+    selectedId: null,
+    lastRun: null,
+    runError: null,
+    showResults: false,
+    resultsTab: "preview",
+  };
+}
+
+function tabFromSavedFlow(
+  record: SavedFlow,
+  uploads: FileInfo[],
+  connections: DbConnectionInfo[],
+): FlowTab {
+  return makeFlowTab({
+    savedId: record.id,
+    name: record.name,
+    flow: record.flow,
+    positions: record.positions,
+    uploads,
+    connections,
+  });
+}
+
+function newEmptyFlowTab(
+  uploads: FileInfo[],
+  connections: DbConnectionInfo[],
+): FlowTab {
+  return makeFlowTab({
+    name: "Untitled flow",
+    flow: { version: 1, nodes: [], edges: [] },
+    uploads,
+    connections,
+  });
+}
+
 export function App() {
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [project, setProject] = useState<Project | null>(null);
-  const [projectNameDraft, setProjectNameDraft] = useState("Untitled project");
   const [projects, setProjects] = useState<Project[]>([]);
-  const [projectModalOpen, setProjectModalOpen] = useState(false);
-  const [projectSaving, setProjectSaving] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(true);
+  const [flowPickerOpen, setFlowPickerOpen] = useState(false);
+  const [renameProjectOpen, setRenameProjectOpen] = useState(false);
+  const [renameProjectDraft, setRenameProjectDraft] = useState("Untitled project");
+  const [renameProjectError, setRenameProjectError] = useState<string | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = project?.id ?? null;
+
+  const [tabs, setTabs] = useState<FlowTab[]>([]);
+  const [activeTabKey, setActiveTabKey] = useState<string | null>(null);
 
   const [uploads, setUploads] = useState<FileInfo[]>([]);
   const [connections, setConnections] = useState<DbConnectionInfo[]>([]);
@@ -360,7 +489,6 @@ export function App() {
   const [savedId, setSavedId] = useState<string | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [libraryOpen, setLibraryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // Default preview rows setting (Settings dialog): 0 = no limit.
   const [defaultPreviewRows, setDefaultPreviewRows] = useState(readStoredDefaultPreviewRows);
@@ -379,8 +507,6 @@ export function App() {
   // Latest graph snapshot for callbacks that React Flow invokes internally.
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
-  const uploadsRef = useRef(uploads);
-  uploadsRef.current = uploads;
   const importRef = useRef<HTMLInputElement>(null);
   const edgesRef = useRef(edges);
   edgesRef.current = edges;
@@ -429,14 +555,8 @@ export function App() {
       if (!online) return;
       try {
         if (!activeProjectIdRef.current) {
-          const storedId = readStoredActiveProjectId();
-          let restored: Project | null = null;
-          if (storedId) {
-            restored = await fetchProject(storedId).catch(() => null);
-          }
-          const target = restored ?? (await ensureDraftProject());
-          if (cancelled) return;
-          await openProject(target);
+          const all = await fetchProjects();
+          if (!cancelled) setProjects(all);
           return;
         }
         const pid = activeProjectIdRef.current;
@@ -767,7 +887,91 @@ export function App() {
     () => JSON.stringify({ name: flowName, flow: serializedFlow, positions }),
     [flowName, serializedFlow, positions],
   );
-  const isDirty = savedId !== null && savedSnapshot !== null && savedSnapshot !== currentSnapshot;
+  const isDirty =
+    savedId === null
+      ? nodes.length > 0 ||
+        edges.length > 0 ||
+        parameters.length > 0 ||
+        flowName.trim() !== "Untitled flow"
+      : savedSnapshot !== null && savedSnapshot !== currentSnapshot;
+
+  // Keep the active tab's buffer in sync with the live editor state.
+  useEffect(() => {
+    if (!activeTabKey) return;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.key === activeTabKey
+          ? {
+              ...tab,
+              name: flowName,
+              nodes,
+              edges,
+              parameters,
+              savedId,
+              savedSnapshot,
+              dirty: isDirty,
+              selectedId,
+              lastRun,
+              runError,
+              showResults,
+              resultsTab,
+            }
+          : tab,
+      ),
+    );
+  }, [
+    activeTabKey,
+    flowName,
+    nodes,
+    edges,
+    parameters,
+    savedId,
+    savedSnapshot,
+    isDirty,
+    selectedId,
+    lastRun,
+    runError,
+    showResults,
+    resultsTab,
+  ]);
+
+  const shortcutActionsRef = useRef({
+    save: () => {},
+    newFlow: () => {},
+    openFlow: () => {},
+    closeFlow: () => {},
+    openProject: () => {},
+    newProject: () => {},
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === "s") {
+        event.preventDefault();
+        shortcutActionsRef.current.save();
+      } else if (key === "o" && event.shiftKey) {
+        event.preventDefault();
+        shortcutActionsRef.current.openProject();
+      } else if (key === "o") {
+        event.preventDefault();
+        shortcutActionsRef.current.openFlow();
+      } else if (key === "n" && event.shiftKey) {
+        event.preventDefault();
+        shortcutActionsRef.current.newProject();
+      } else if (key === "n") {
+        event.preventDefault();
+        shortcutActionsRef.current.newFlow();
+      } else if (key === "w") {
+        event.preventDefault();
+        shortcutActionsRef.current.closeFlow();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   function surfaceRunError(err: unknown) {
     const runErr = err as RunError;
@@ -780,43 +984,43 @@ export function App() {
     if (runErr.nodeId) setSelectedId(runErr.nodeId);
   }
 
-  function hasUnsavedWork(): boolean {
-    return nodes.length > 0 && (savedId === null || isDirty);
+  function tabWithActiveState(tab: FlowTab): FlowTab {
+    return {
+      ...tab,
+      name: flowName,
+      nodes,
+      edges,
+      parameters,
+      savedId,
+      savedSnapshot,
+      dirty: isDirty,
+      selectedId,
+      lastRun,
+      runError,
+      showResults,
+      resultsTab,
+    };
   }
 
-  async function refreshProjects() {
-    setProjects(await fetchProjects());
+  function loadTabIntoActiveState(tab: FlowTab) {
+    setNodes(tab.nodes);
+    setEdges(tab.edges);
+    setParameters(tab.parameters);
+    setFlowName(tab.name);
+    setSavedId(tab.savedId);
+    setSavedSnapshot(tab.savedSnapshot);
+    setSelectedId(tab.selectedId);
+    setLastRun(tab.lastRun);
+    setRunError(tab.runError);
+    setShowResults(tab.showResults);
+    setResultsTab(tab.resultsTab);
   }
 
-  async function openProject(target: Project, opts?: { force?: boolean }): Promise<boolean> {
-    if (
-      !opts?.force &&
-      project &&
-      target.id !== project.id &&
-      hasUnsavedWork() &&
-      !window.confirm("Discard the current flow's unsaved changes and switch projects?")
-    ) {
-      return false;
-    }
-    let files: FileInfo[];
-    let conns: DbConnectionInfo[];
-    let all: Project[];
-    try {
-      [files, conns, all] = await Promise.all([
-        fetchFiles(target.id),
-        fetchConnections(target.id),
-        fetchProjects(),
-      ]);
-    } catch (err) {
-      setProjectError(err instanceof Error ? err.message : "Could not open project");
-      return false;
-    }
-    activeProjectIdRef.current = target.id;
-    setProject(target);
-    setProjectNameDraft(target.name);
-    setProjects(all);
-    setUploads(files);
-    setConnections(conns);
+  function resetWorkspaceState() {
+    setTabs([]);
+    setActiveTabKey(null);
+    setUploads([]);
+    setConnections([]);
     setSavedFlows([]);
     setNodes([]);
     setEdges([]);
@@ -828,48 +1032,128 @@ export function App() {
     setLastRun(null);
     setRunError(null);
     setShowResults(false);
-    setLibraryOpen(false);
-    setProjectModalOpen(false);
-    setProjectError(null);
-    storeActiveProjectId(target.id);
-    return true;
+    setResultsTab("preview");
   }
 
-  async function openProjectById(id: string) {
-    if (id === project?.id) {
-      setProjectModalOpen(false);
-      return;
+  async function refreshProjects() {
+    setProjects(await fetchProjects());
+  }
+
+  async function openProject(target: Project): Promise<boolean> {
+    try {
+      const [files, conns, all, summaries] = await Promise.all([
+        fetchFiles(target.id),
+        fetchConnections(target.id),
+        fetchProjects(),
+        listSavedFlows(target.id),
+      ]);
+      let initial: FlowTab;
+      if (summaries.length > 0) {
+        try {
+          const record = await fetchSavedFlow(target.id, summaries[0].id);
+          initial = tabFromSavedFlow(record, files, conns);
+        } catch {
+          initial = newEmptyFlowTab(files, conns);
+        }
+      } else {
+        initial = newEmptyFlowTab(files, conns);
+      }
+
+      activeProjectIdRef.current = target.id;
+      setProject(target);
+      setProjects(all);
+      setUploads(files);
+      setConnections(conns);
+      setSavedFlows(summaries);
+      setTabs([initial]);
+      setActiveTabKey(initial.key);
+      loadTabIntoActiveState(initial);
+      setProjectError(null);
+      setProjectPickerOpen(false);
+      return true;
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : "Could not open project");
+      return false;
     }
+  }
+
+  async function openProjectById(id: string): Promise<boolean> {
     setProjectError(null);
     try {
       const target = await fetchProject(id);
-      await openProject(target);
+      return await openProject(target);
     } catch (err) {
       setProjectError(err instanceof Error ? err.message : "Could not open project");
+      return false;
     }
   }
 
-  async function createNewProject() {
-    setProjectError(null);
+  function dirtyTabCount(): number {
+    return tabs.filter((tab) => (tab.key === activeTabKey ? isDirty : tab.dirty)).length;
+  }
+
+  async function openProjectFromPicker(id: string) {
+    const dirtyCount = dirtyTabCount();
     if (
-      hasUnsavedWork() &&
-      !window.confirm("Discard the current flow's unsaved changes and start a new project?")
+      project &&
+      dirtyCount > 0 &&
+      !window.confirm(
+        `Discard unsaved changes in ${dirtyCount} flow${dirtyCount === 1 ? "" : "s"} and open another project?`,
+      )
     ) {
       return;
     }
+    await openProjectById(id);
+  }
+
+  async function createNewProject() {
+    if (project) {
+      const dirtyCount = dirtyTabCount();
+      if (
+        dirtyCount > 0 &&
+        !window.confirm(
+          `Discard unsaved changes in ${dirtyCount} flow${dirtyCount === 1 ? "" : "s"} and create a new project?`,
+        )
+      ) {
+        return;
+      }
+    }
+    setCreatingProject(true);
+    setProjectError(null);
     try {
       const created = await createProjectRequest({});
-      await openProject(created, { force: true });
+      if (await openProject(created)) setProjectPickerOpen(false);
     } catch (err) {
       setProjectError(err instanceof Error ? err.message : "Could not create project");
+    } finally {
+      setCreatingProject(false);
     }
+  }
+
+  async function closeProject() {
+    if (!project) return;
+    const dirtyCount = dirtyTabCount();
+    if (
+      dirtyCount > 0 &&
+      !window.confirm(
+        `Discard unsaved changes in ${dirtyCount} flow${dirtyCount === 1 ? "" : "s"} and close this project?`,
+      )
+    ) {
+      return;
+    }
+    activeProjectIdRef.current = null;
+    setProject(null);
+    setProjectError(null);
+    resetWorkspaceState();
+    setProjectPickerOpen(true);
+    await refreshProjects();
   }
 
   async function removeProject(id: string) {
     const target = projects.find((p) => p.id === id);
     if (
       !window.confirm(
-        `Delete ${target?.saved ? `project "${target.name}"` : "this draft project"}? Its uploaded files, connections, and saved flows will be removed.`,
+        `Delete project "${target?.name ?? "Untitled project"}"? Its uploaded files, connections, and saved flows will be removed.`,
       )
     ) {
       return;
@@ -878,19 +1162,54 @@ export function App() {
     try {
       await deleteProjectRequest(id);
       if (id === project?.id) {
-        const next = await ensureDraftProject();
-        await openProject(next, { force: true });
-      } else {
-        await refreshProjects();
+        activeProjectIdRef.current = null;
+        setProject(null);
+        resetWorkspaceState();
+        setProjectPickerOpen(true);
       }
+      await refreshProjects();
     } catch (err) {
       setProjectError(err instanceof Error ? err.message : "Could not delete project");
     }
   }
 
+  function openRenameProject() {
+    if (!project) return;
+    setRenameProjectDraft(project.name);
+    setRenameProjectError(null);
+    setRenameProjectOpen(true);
+  }
+
+  async function submitRenameProject() {
+    if (!project) return;
+    const trimmed = renameProjectDraft.trim();
+    if (!trimmed) {
+      setRenameProjectError("Enter a project name.");
+      return;
+    }
+    if (trimmed === project.name) {
+      setRenameProjectOpen(false);
+      return;
+    }
+    try {
+      const updated = await updateProjectRequest(project.id, { name: trimmed });
+      setProject(updated);
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setRenameProjectOpen(false);
+    } catch (err) {
+      setRenameProjectError(err instanceof Error ? err.message : "Could not rename project");
+    }
+  }
+
+  async function refreshSavedFlows() {
+    if (!project) return;
+    setSavedFlows(await listSavedFlows(project.id));
+  }
+
   async function saveCurrentFlow(): Promise<boolean> {
     if (!project) return false;
     setSaving(true);
+    const previousKey = activeTabKey;
     const payload = {
       name: flowName.trim() || "Untitled flow",
       flow: serializedFlow,
@@ -898,11 +1217,42 @@ export function App() {
     };
     try {
       const saved = await saveFlowRequest(project.id, payload, savedId ?? undefined);
+      const snapshot = flowSnapshot(saved.name, payload.flow, payload.positions);
       setSavedId(saved.id);
       setFlowName(saved.name);
-      setSavedSnapshot(
-        JSON.stringify({ name: saved.name, flow: payload.flow, positions: payload.positions }),
-      );
+      setSavedSnapshot(snapshot);
+      if (previousKey !== null && previousKey !== saved.id) {
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.key === previousKey
+              ? {
+                  ...tab,
+                  key: saved.id,
+                  savedId: saved.id,
+                  name: saved.name,
+                  savedSnapshot: snapshot,
+                  dirty: false,
+                }
+              : tab,
+          ),
+        );
+        setActiveTabKey(saved.id);
+      } else if (previousKey !== null) {
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.key === saved.id
+              ? {
+                  ...tab,
+                  savedId: saved.id,
+                  name: saved.name,
+                  savedSnapshot: snapshot,
+                  dirty: false,
+                }
+              : tab,
+          ),
+        );
+      }
+      await refreshSavedFlows();
       return true;
     } catch (err) {
       surfaceRunError(err);
@@ -912,107 +1262,150 @@ export function App() {
     }
   }
 
-  async function saveCurrentProject() {
+  function switchFlowTab(key: string) {
+    if (key === activeTabKey || !activeTabKey) return;
+    const target = tabs.find((tab) => tab.key === key);
+    if (!target) return;
+    setTabs((prev) =>
+      prev.map((tab) => (tab.key === activeTabKey ? tabWithActiveState(tab) : tab)),
+    );
+    loadTabIntoActiveState(target);
+    setActiveTabKey(key);
+  }
+
+  function createAndActivateNewFlow() {
+    const fresh = newEmptyFlowTab(uploads, connections);
+    setTabs((prev) => [
+      ...prev.map((tab) => (tab.key === activeTabKey ? tabWithActiveState(tab) : tab)),
+      fresh,
+    ]);
+    setActiveTabKey(fresh.key);
+    loadTabIntoActiveState(fresh);
+  }
+
+  async function openSavedFlowTab(id: string) {
     if (!project) return;
-    const name = projectNameDraft.trim();
-    if (!name) {
-      setProjectError("Enter a project name before saving.");
+    const existing = tabs.find((tab) => tab.key === id || tab.savedId === id);
+    if (existing) {
+      switchFlowTab(existing.key);
       return;
     }
-    setProjectSaving(true);
-    setProjectError(null);
-    try {
-      const flowSaved = await saveCurrentFlow();
-      if (!flowSaved) return;
-      const updated = await updateProjectRequest(project.id, { name });
-      setProject(updated);
-      setProjectNameDraft(updated.name);
-      await refreshProjects();
-      setProjectModalOpen(false);
-    } catch (err) {
-      setProjectError(err instanceof Error ? err.message : "Could not save project");
-    } finally {
-      setProjectSaving(false);
-    }
-  }
-
-  async function refreshLibrary() {
-    if (!project) return;
-    setSavedFlows(await listSavedFlows(project.id));
-  }
-
-  useEffect(() => {
-    if (libraryOpen) void refreshLibrary();
-  }, [libraryOpen, project?.id]);
-
-  useEffect(() => {
-    if (projectModalOpen) void refreshProjects();
-  }, [projectModalOpen]);
-
-  function applyLoadedFlow(input: {
-    name: string;
-    flow: Flow;
-    positions?: Record<string, { x: number; y: number }>;
-  }) {
-    const fallbackPosition = (index: number) => ({
-      x: 60 + (index % 4) * 270,
-      y: 60 + Math.floor(index / 4) * 170,
-    });
-    const loadedNodes: GraphNode[] = input.flow.nodes.map((n, i) => ({
-      id: n.id,
-      type: "flowNode",
-      position: input.positions?.[n.id] ?? fallbackPosition(i),
-      data: {
-        kind: n.type,
-        flowData: n.data as Record<string, unknown>,
-        ...(n.type === "source"
-          ? { fileLabel: uploadsById.get(n.data.fileId)?.fileName ?? "missing upload" }
-          : n.type === "dbQuery"
-            ? { fileLabel: connectionLabel(n.data.connectionId, connectionsById) }
-            : {}),
-      },
-    }));
-    setNodes(loadedNodes);
-    setEdges(
-      input.flow.edges.map((e) => ({
-        id: `e-${e.source}-${e.target}-${e.targetHandle ?? "main"}`,
-        source: e.source,
-        target: e.target,
-        ...(e.sourceHandle ? { sourceHandle: e.sourceHandle } : {}),
-        ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}),
-      })),
-    );
-    setParameters(input.flow.parameters ?? []);
-    setFlowName(input.name);
-    setSavedSnapshot(
-      JSON.stringify({
-        name: input.name,
-        // buildFlow omits an empty parameters list — mirror that here so a
-        // freshly loaded flow doesn't read as dirty.
-        flow: {
-          ...input.flow,
-          parameters: input.flow.parameters?.length ? input.flow.parameters : undefined,
-        },
-        positions:
-          input.positions ??
-          Object.fromEntries(loadedNodes.map((n) => [n.id, n.position])),
-      }),
-    );
-    setLastRun(null);
-    setRunError(null);
-    setSelectedId(null);
-  }
-
-  async function loadSavedFlow(id: string) {
-    if (!project) return;
     try {
       const record = await fetchSavedFlow(project.id, id);
-      applyLoadedFlow(record);
-      setSavedId(record.id);
-      setLibraryOpen(false);
+      const tab = tabFromSavedFlow(record, uploads, connections);
+      setTabs((prev) => [
+        ...prev.map((item) =>
+          item.key === activeTabKey ? tabWithActiveState(item) : item,
+        ),
+        tab,
+      ]);
+      setActiveTabKey(tab.key);
+      loadTabIntoActiveState(tab);
     } catch (err) {
       surfaceRunError(err);
     }
+  }
+
+  function closeFlowTab(key: string) {
+    const tab = tabs.find((item) => item.key === key);
+    if (!tab) return;
+    const active = key === activeTabKey;
+    const dirty = active ? isDirty : tab.dirty;
+    const name = active ? flowName : tab.name;
+    if (
+      dirty &&
+      !window.confirm(`Discard unsaved changes to "${name || "Untitled flow"}"?`)
+    ) {
+      return;
+    }
+    const index = tabs.findIndex((item) => item.key === key);
+    const remaining = tabs
+      .filter((item) => item.key !== key)
+      .map((item) => (item.key === activeTabKey ? tabWithActiveState(item) : item));
+    if (!active) {
+      setTabs(remaining);
+      return;
+    }
+    if (remaining.length === 0) {
+      const fresh = newEmptyFlowTab(uploads, connections);
+      setTabs([fresh]);
+      setActiveTabKey(fresh.key);
+      loadTabIntoActiveState(fresh);
+      return;
+    }
+    const next = remaining[Math.min(index, remaining.length - 1)];
+    setTabs(remaining);
+    setActiveTabKey(next.key);
+    loadTabIntoActiveState(next);
+  }
+
+  async function deleteFlowById(id: string) {
+    if (!project) return;
+    const summary = savedFlows.find((flow) => flow.id === id);
+    const openTab = tabs.find((tab) => tab.key === id || tab.savedId === id);
+    const dirty = openTab ? (openTab.key === activeTabKey ? isDirty : openTab.dirty) : false;
+    const name = summary?.name ?? openTab?.name ?? "Untitled flow";
+    if (
+      !window.confirm(
+        `Delete saved flow "${name}"?${dirty ? " Unsaved changes will also be lost." : ""}`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await deleteSavedFlow(project.id, id);
+      await refreshSavedFlows();
+      if (!openTab) return;
+      if (openTab.key !== activeTabKey) {
+        setTabs((prev) => prev.filter((tab) => tab.key !== openTab.key));
+        return;
+      }
+      const index = tabs.findIndex((tab) => tab.key === activeTabKey);
+      const remaining = tabs.filter((tab) => tab.key !== activeTabKey);
+      if (remaining.length === 0) {
+        const fresh = newEmptyFlowTab(uploads, connections);
+        setTabs([fresh]);
+        setActiveTabKey(fresh.key);
+        loadTabIntoActiveState(fresh);
+      } else {
+        const next = remaining[Math.min(index, remaining.length - 1)];
+        setTabs(remaining);
+        setActiveTabKey(next.key);
+        loadTabIntoActiveState(next);
+      }
+    } catch (err) {
+      surfaceRunError(err);
+    }
+  }
+
+  async function openFlowFromPicker(id: string) {
+    await openSavedFlowTab(id);
+    setFlowPickerOpen(false);
+  }
+
+  function newFlowFromPicker() {
+    createAndActivateNewFlow();
+    setFlowPickerOpen(false);
+  }
+
+  function addImportedFlowTab(
+    name: string,
+    flow: Flow,
+    filePositions?: Record<string, { x: number; y: number }>,
+  ) {
+    const tab = makeFlowTab({
+      name,
+      flow,
+      positions: filePositions,
+      uploads,
+      connections,
+    });
+    setTabs((prev) => [
+      ...prev.map((item) => (item.key === activeTabKey ? tabWithActiveState(item) : item)),
+      tab,
+    ]);
+    setActiveTabKey(tab.key);
+    loadTabIntoActiveState(tab);
   }
 
   function exportFlowFile() {
@@ -1138,23 +1531,7 @@ export function App() {
       };
     }
 
-    applyLoadedFlow({ name, flow, positions: filePositions });
-    setSavedId(null);
-    setSavedSnapshot(null);
-  }
-
-  async function removeSavedFlow(id: string) {
-    if (!project) return;
-    try {
-      await deleteSavedFlow(project.id, id);
-      if (id === savedId) {
-        setSavedId(null);
-        setSavedSnapshot(null);
-      }
-      await refreshLibrary();
-    } catch (err) {
-      surfaceRunError(err);
-    }
+    addImportedFlowTab(name, flow, filePositions);
   }
 
   async function downloadResult(format: ExportFormat) {
@@ -1262,6 +1639,43 @@ export function App() {
     }
   }
 
+  shortcutActionsRef.current = {
+    save: () => {
+      if (project) void saveCurrentFlow();
+    },
+    newFlow: () => {
+      if (project) createAndActivateNewFlow();
+    },
+    openFlow: () => {
+      if (project) setFlowPickerOpen(true);
+    },
+    closeFlow: () => {
+      if (project && activeTabKey) closeFlowTab(activeTabKey);
+    },
+    openProject: () => setProjectPickerOpen(true),
+    newProject: () => void createNewProject(),
+  };
+
+  if (!project) {
+    return (
+      <>
+        <div style={{ minHeight: "100dvh" }} />
+        <ProjectPickerDialog
+          opened
+          onClose={() => undefined}
+          projects={projects}
+          apiOnline={apiOnline}
+          error={projectError}
+          creating={creatingProject}
+          closable={false}
+          onCreate={() => void createNewProject()}
+          onOpen={(id) => void openProjectFromPicker(id)}
+          onDelete={(id) => void removeProject(id)}
+        />
+      </>
+    );
+  }
+
   return (
     <AppShell
       header={{ height: 44 }}
@@ -1271,26 +1685,156 @@ export function App() {
       resize={resize}
     >
       <AppShell.Header>
-        <Group h="100%" px="md" wrap="nowrap">
-          <Group gap="sm" wrap="nowrap">
-            <Title order={4}>Polar Sextant</Title>
-            <TextInput
-              aria-label="Flow name"
-              placeholder="Flow name"
-              value={flowName}
-              onChange={(e) => setFlowName(e.currentTarget.value)}
-              w={180}
-              size="xs"
-              leftSection={<IconPencil size={14} stroke={1.75} />}
-            />
-            {savedId && (
-              <Badge color={isDirty ? "yellow" : "green"} variant="light">
-                {isDirty ? "Unsaved changes" : "Saved"}
-              </Badge>
-            )}
-          </Group>
+        <Group h="100%" px="md" gap="xs" wrap="nowrap">
+          <Text size="lg" fw={700} mr="xs">
+            Polar Sextant
+          </Text>
+          <Menu position="bottom-start" withinPortal>
+            <Menu.Target>
+              <Button variant="subtle" size="xs">
+                Project
+              </Button>
+            </Menu.Target>
+            <Menu.Dropdown>
+              <Menu.Item
+                leftSection={<IconFolderOpen size={14} stroke={1.75} />}
+                onClick={() => void createNewProject()}
+              >
+                New Project
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconFolderOpen size={14} stroke={1.75} />}
+                onClick={() => setProjectPickerOpen(true)}
+              >
+                Open Project…
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconPencil size={14} stroke={1.75} />}
+                onClick={openRenameProject}
+              >
+                Rename Project…
+              </Menu.Item>
+              <Menu.Item onClick={() => void closeProject()}>Close Project</Menu.Item>
+              <Menu.Divider />
+              <Menu.Item
+                color="red"
+                onClick={() => void removeProject(project.id)}
+              >
+                Delete Project…
+              </Menu.Item>
+            </Menu.Dropdown>
+          </Menu>
+          <Menu position="bottom-start" withinPortal>
+            <Menu.Target>
+              <Button variant="subtle" size="xs">
+                Flow
+              </Button>
+            </Menu.Target>
+            <Menu.Dropdown>
+              <Menu.Item
+                leftSection={<IconFileUpload size={14} stroke={1.75} />}
+                onClick={createAndActivateNewFlow}
+              >
+                New Flow
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconFolderOpen size={14} stroke={1.75} />}
+                rightSection={<Text size="xs" c="dimmed">Ctrl+O</Text>}
+                onClick={() => setFlowPickerOpen(true)}
+              >
+                Open Flow…
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconDeviceFloppy size={14} stroke={1.75} />}
+                rightSection={<Text size="xs" c="dimmed">Ctrl+S</Text>}
+                onClick={() => void saveCurrentFlow()}
+              >
+                Save Flow
+              </Menu.Item>
+              <Menu.Item
+                onClick={() => {
+                  if (activeTabKey) closeFlowTab(activeTabKey);
+                }}
+              >
+                Close Flow
+              </Menu.Item>
+              <Menu.Divider />
+              <Menu.Item
+                leftSection={<IconPlayerPlayFilled size={14} />}
+                onClick={() => void execute()}
+              >
+                Run Flow
+              </Menu.Item>
+              <Menu.Item
+                disabled={!selectedNode}
+                onClick={() => {
+                  if (selectedNode) void execute(selectedNode.id);
+                }}
+              >
+                Preview Selected Node
+              </Menu.Item>
+              <Menu.Item
+                color="red"
+                disabled={savedId === null}
+                onClick={() => {
+                  if (savedId) void deleteFlowById(savedId);
+                }}
+              >
+                Delete Flow…
+              </Menu.Item>
+              <Menu.Divider />
+              <Menu.Item
+                leftSection={<IconFileImport size={14} stroke={1.75} />}
+                onClick={() => importRef.current?.click()}
+              >
+                Import Flow…
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconFileExport size={14} stroke={1.75} />}
+                onClick={exportFlowFile}
+              >
+                Export Flow…
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconCode size={14} stroke={1.75} />}
+                onClick={() => {
+                  setShowResults(true);
+                  setResultsTab("code");
+                }}
+              >
+                Export Code…
+              </Menu.Item>
+              <Menu.Divider />
+              <Menu.Item
+                leftSection={<IconSettings size={14} stroke={1.75} />}
+                onClick={() => setSettingsOpen(true)}
+              >
+                Settings…
+              </Menu.Item>
+            </Menu.Dropdown>
+          </Menu>
           <Divider orientation="vertical" style={{ height: 20 }} />
-          <Group gap="xs" wrap="nowrap">
+          <Text size="sm" c="dimmed" truncate style={{ maxWidth: 160 }}>
+            {project.name}
+          </Text>
+          <Text size="sm" c="dimmed">
+            /
+          </Text>
+          <TextInput
+            aria-label="Flow name"
+            placeholder="Flow name"
+            value={flowName}
+            onChange={(e) => setFlowName(e.currentTarget.value)}
+            w={160}
+            size="xs"
+            leftSection={<IconPencil size={14} stroke={1.75} />}
+          />
+          {(savedId !== null || isDirty) && (
+            <Badge color={isDirty ? "yellow" : "green"} variant="light">
+              {isDirty ? "Unsaved changes" : "Saved"}
+            </Badge>
+          )}
+          <Group ml="auto" gap="xs" wrap="nowrap">
             <Button
               leftSection={<IconPlayerPlayFilled size={16} />}
               onClick={() => void execute()}
@@ -1308,25 +1852,12 @@ export function App() {
               Save flow
             </Button>
             <Button
-              variant="default"
-              leftSection={<IconFolderOpen size={16} stroke={1.75} />}
-              onClick={() => setLibraryOpen(true)}
+              variant={showResults ? "filled" : "default"}
+              color={showResults ? "blue" : undefined}
+              leftSection={<IconLayoutBottombar size={16} stroke={1.75} />}
+              onClick={() => setShowResults((v) => !v)}
             >
-              Saved flows
-            </Button>
-            <Button
-              variant="default"
-              leftSection={<IconFileExport size={16} stroke={1.75} />}
-              onClick={exportFlowFile}
-            >
-              Export flow
-            </Button>
-            <Button
-              variant="default"
-              leftSection={<IconFileImport size={16} stroke={1.75} />}
-              onClick={() => importRef.current?.click()}
-            >
-              Import flow
+              {showResults ? "Hide preview" : "Show preview"}
             </Button>
             <input
               ref={importRef}
@@ -1339,64 +1870,13 @@ export function App() {
                 if (file) void importFlowFile(file);
               }}
             />
-            <Divider orientation="vertical" style={{ height: 20 }} />
-            <Button
-              variant={showResults ? "filled" : "default"}
-              color={showResults ? "blue" : undefined}
-              leftSection={<IconLayoutBottombar size={16} stroke={1.75} />}
-              onClick={() => setShowResults((v) => !v)}
-            >
-              {showResults ? "Hide preview" : "Show preview"}
-            </Button>
-            <Button
-              variant="default"
-              leftSection={<IconCode size={16} stroke={1.75} />}
-              onClick={() => {
-                setShowResults(true);
-                setResultsTab("code");
-              }}
-            >
-              Export code
-            </Button>
           </Group>
-          <Button
-            variant="default"
-            ml="auto"
-            leftSection={<IconSettings size={16} stroke={1.75} />}
-            onClick={() => setSettingsOpen(true)}
-          >
-            Settings
-          </Button>
         </Group>
       </AppShell.Header>
 
       <AppShell.Navbar p="xs">
         <ScrollArea h="100%" offsetScrollbars>
           <Stack gap="xs">
-            <Group gap="xs" wrap="nowrap" justify="space-between">
-              <Button
-                variant="light"
-                color="gray"
-                size="xs"
-                justify="flex-start"
-                leftSection={<IconFolderOpen size={15} stroke={1.75} />}
-                style={{ flex: 1, minWidth: 0 }}
-                onClick={() => {
-                  setProjectError(null);
-                  setProjectModalOpen(true);
-                }}
-              >
-                <Text size="xs" truncate>
-                  {project?.name ?? "Loading project…"}
-                </Text>
-              </Button>
-              {project && !project.saved && (
-                <Badge size="xs" color="yellow" variant="light">
-                  Draft
-                </Badge>
-              )}
-            </Group>
-
             {apiOnline === false && (
               <Alert color="yellow" variant="light" title="API server offline" p="xs">
                 <Text size="xs">
@@ -1545,6 +2025,95 @@ export function App() {
       </AppShell.Aside>
 
       <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 44px)" }}>
+        <Group
+          gap="xs"
+          wrap="nowrap"
+          px="sm"
+          py={4}
+          style={{
+            borderBottom: "1px solid var(--mantine-color-default-border)",
+            flexShrink: 0,
+          }}
+        >
+          <Tabs
+            value={activeTabKey ?? undefined}
+            onChange={(key) => {
+              if (key) switchFlowTab(key);
+            }}
+            variant="pills"
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            <Scroller>
+              <Tabs.List style={{ flexWrap: "nowrap" }}>
+                {tabs.map((tab) => {
+                  const active = tab.key === activeTabKey;
+                  const name = active ? flowName : tab.name;
+                  const dirty = active ? isDirty : tab.dirty;
+                  return (
+                    <Tabs.Tab
+                      key={tab.key}
+                      value={tab.key}
+                      rightSection={
+                        <Group gap={4} wrap="nowrap" component="span">
+                          {dirty && (
+                            <span
+                              aria-label="Unsaved changes"
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: "50%",
+                                background: "var(--mantine-color-yellow-6)",
+                                display: "inline-block",
+                              }}
+                            />
+                          )}
+                          <span
+                            role="button"
+                            tabIndex={-1}
+                            aria-label={`Close ${name || "Untitled flow"}`}
+                            title="Close flow"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              width: 14,
+                              height: 14,
+                              borderRadius: 3,
+                              cursor: "pointer",
+                              lineHeight: 1,
+                              opacity: 0.6,
+                            }}
+                            onMouseEnter={(e) => {
+                              e.currentTarget.style.opacity = "1";
+                              e.currentTarget.style.background =
+                                "var(--mantine-color-default-hover)";
+                            }}
+                            onMouseLeave={(e) => {
+                              e.currentTarget.style.opacity = "0.6";
+                              e.currentTarget.style.background = "transparent";
+                            }}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              closeFlowTab(tab.key);
+                            }}
+                          >
+                            <IconX size={11} stroke={2} />
+                          </span>
+                        </Group>
+                      }
+                    >
+                      {name || "Untitled flow"}
+                    </Tabs.Tab>
+                  );
+                })}
+              </Tabs.List>
+            </Scroller>
+          </Tabs>
+          <Button size="xs" variant="default" onClick={createAndActivateNewFlow}>
+            New flow
+          </Button>
+        </Group>
+
         <Splitter
           orientation="vertical"
           splitterRef={splitterRef}
@@ -1739,150 +2308,52 @@ export function App() {
         onDefaultPreviewRowsChange={handleDefaultPreviewRowsChange}
       />
 
-      <Modal
-        opened={projectModalOpen}
-        onClose={() => setProjectModalOpen(false)}
-        title="Project"
-        centered
-      >
-        {project ? (
-          <Stack gap="sm">
-            <Text size="xs" c="dimmed">
-              {project.saved
-                ? "Rename this project or switch to another. Saving also saves the open flow."
-                : "This draft is saved automatically on the server. Name it and save when you are ready — saving also saves the open flow."}
-            </Text>
-            <TextInput
-              label="Project name"
-              placeholder="Untitled project"
-              value={projectNameDraft}
-              onChange={(e) => setProjectNameDraft(e.currentTarget.value)}
-              error={projectError}
-              leftSection={<IconPencil size={14} stroke={1.75} />}
-            />
-            <Button
-              leftSection={<IconDeviceFloppy size={16} stroke={1.75} />}
-              loading={projectSaving || saving}
-              disabled={projectNameDraft.trim().length === 0}
-              onClick={() => void saveCurrentProject()}
-            >
-              Save project
-            </Button>
-            <Divider />
-            <Group justify="space-between" wrap="nowrap">
-              <Text fw={600} size="sm">
-                Projects
-              </Text>
-              <Button
-                size="xs"
-                variant="light"
-                leftSection={<IconFolderOpen size={14} stroke={1.75} />}
-                onClick={() => void createNewProject()}
-              >
-                New project
-              </Button>
-            </Group>
-            <ScrollArea.Autosize mah={260} type="auto">
-              <Stack gap="xs">
-                {projects.length === 0 && (
-                  <Text size="xs" c="dimmed">
-                    No projects yet.
-                  </Text>
-                )}
-                {projects.map((p) => (
-                  <Group key={p.id} justify="space-between" wrap="nowrap">
-                    <Stack gap={0} style={{ minWidth: 0 }}>
-                      <Group gap="xs" wrap="nowrap">
-                        <Text size="sm" fw={p.id === project.id ? 700 : 400} truncate>
-                          {p.saved ? p.name : "Untitled draft"}
-                        </Text>
-                        {!p.saved && (
-                          <Badge size="xs" color="yellow" variant="light">
-                            Draft
-                          </Badge>
-                        )}
-                        {p.id === project.id && (
-                          <Badge size="xs" color="blue" variant="light">
-                            Current
-                          </Badge>
-                        )}
-                      </Group>
-                      <Text size="xs" c="dimmed">
-                        {new Date(p.updatedAt).toLocaleString()}
-                      </Text>
-                    </Stack>
-                    <Group gap="xs" wrap="nowrap">
-                      {p.id !== project.id && (
-                        <Button
-                          size="xs"
-                          variant="light"
-                          onClick={() => void openProjectById(p.id)}
-                        >
-                          Open
-                        </Button>
-                      )}
-                      <Button
-                        size="xs"
-                        variant="subtle"
-                        color="red"
-                        onClick={() => void removeProject(p.id)}
-                      >
-                        Delete
-                      </Button>
-                    </Group>
-                  </Group>
-                ))}
-              </Stack>
-            </ScrollArea.Autosize>
-          </Stack>
-        ) : (
-          <Text c="dimmed">Loading project…</Text>
-        )}
-      </Modal>
+      <ProjectPickerDialog
+        opened={projectPickerOpen}
+        onClose={() => setProjectPickerOpen(false)}
+        projects={projects}
+        apiOnline={apiOnline}
+        error={projectError}
+        creating={creatingProject}
+        closable
+        onCreate={() => void createNewProject()}
+        onOpen={(id) => void openProjectFromPicker(id)}
+        onDelete={(id) => void removeProject(id)}
+      />
+
+      <FlowPickerDialog
+        opened={flowPickerOpen}
+        onClose={() => setFlowPickerOpen(false)}
+        flows={savedFlows}
+        onNew={newFlowFromPicker}
+        onOpen={(id) => void openFlowFromPicker(id)}
+        onDelete={(id) => void deleteFlowById(id)}
+      />
 
       <Modal
-        opened={libraryOpen}
-        onClose={() => setLibraryOpen(false)}
-        title={project ? `Saved flows — ${project.name}` : "Saved flows"}
+        opened={renameProjectOpen}
+        onClose={() => setRenameProjectOpen(false)}
+        title="Rename project"
         centered
       >
-        {savedFlows.length === 0 ? (
-          <Text c="dimmed">
-            No saved flows in this project yet. Name the flow in the header and click “Save flow”.
-          </Text>
-        ) : (
-          <Stack gap="xs">
-            {savedFlows.map((saved) => (
-              <Group key={saved.id} justify="space-between" wrap="nowrap">
-                <Stack gap={0}>
-                  <Text size="sm" fw={600}>
-                    {saved.name}
-                  </Text>
-                  <Text size="xs" c="dimmed">
-                    {new Date(saved.updatedAt).toLocaleString()}
-                  </Text>
-                </Stack>
-                <Group gap="xs" wrap="nowrap">
-                  <Button
-                    size="xs"
-                    variant="light"
-                    onClick={() => void loadSavedFlow(saved.id)}
-                  >
-                    Load
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="subtle"
-                    color="red"
-                    onClick={() => void removeSavedFlow(saved.id)}
-                  >
-                    Delete
-                  </Button>
-                </Group>
-              </Group>
-            ))}
-          </Stack>
-        )}
+        <Stack gap="sm">
+          <TextInput
+            label="Project name"
+            placeholder="Untitled project"
+            value={renameProjectDraft}
+            onChange={(e) => setRenameProjectDraft(e.currentTarget.value)}
+            error={renameProjectError}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void submitRenameProject();
+            }}
+          />
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setRenameProjectOpen(false)}>
+              Cancel
+            </Button>
+            <Button onClick={() => void submitRenameProject()}>Rename</Button>
+          </Group>
+        </Stack>
       </Modal>
     </AppShell>
   );

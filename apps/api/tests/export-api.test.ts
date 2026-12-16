@@ -12,7 +12,7 @@ beforeAll(async () => {
   const address = app.server.address();
   if (address === null || typeof address === "string") throw new Error("No ephemeral port");
   base = `http://127.0.0.1:${address.port}`;
-  const projectRes = await fetch(`${base}/api/projects/draft/ensure`, { method: "POST" });
+  const projectRes = await fetch(`${base}/api/projects`, { method: "POST" });
   const project = (await projectRes.json()) as { id: string };
   projectPath = `${base}/api/projects/${project.id}`;
 });

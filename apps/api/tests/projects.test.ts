@@ -64,29 +64,28 @@ const CONNECTION_INPUT = {
 };
 
 describe("projects API", () => {
-  it("starts with one auto-persisted draft that can be named and saved", async () => {
-    const first = await jsonRequest("POST", "/api/projects/draft/ensure");
-    expect(first.res.status).toBe(200);
-    const draft = first.body as { id: string; name: string; saved: boolean };
-    expect(draft.saved).toBe(false);
+  it("creates an Untitled project that can be renamed", async () => {
+    const created = await jsonRequest("POST", "/api/projects", {});
+    expect(created.res.status).toBe(201);
+    const project = created.body as { id: string; name: string };
+    expect(project.name).toBe("Untitled project");
+    expect(project).not.toHaveProperty("saved");
 
-    const second = await jsonRequest("POST", "/api/projects/draft/ensure");
-    expect((second.body as { id: string }).id).toBe(draft.id);
-
-    const saved = await jsonRequest("PUT", `/api/projects/${draft.id}`, {
+    const renamed = await jsonRequest("PUT", `/api/projects/${project.id}`, {
       name: "Analytics project",
     });
-    expect(saved.res.status).toBe(200);
-    expect(saved.body).toMatchObject({ id: draft.id, name: "Analytics project", saved: true });
+    expect(renamed.res.status).toBe(200);
+    expect(renamed.body).toMatchObject({ id: project.id, name: "Analytics project" });
+    expect(renamed.body).not.toHaveProperty("saved");
 
     const list = await jsonRequest("GET", "/api/projects");
     expect(list.body).toEqual([
-      expect.objectContaining({ id: draft.id, name: "Analytics project", saved: true }),
+      expect.objectContaining({ id: project.id, name: "Analytics project" }),
     ]);
 
-    const deleted = await jsonRequest("DELETE", `/api/projects/${draft.id}`);
+    const deleted = await jsonRequest("DELETE", `/api/projects/${project.id}`);
     expect(deleted.res.status).toBe(204);
-    expect((await jsonRequest("GET", `/api/projects/${draft.id}`)).res.status).toBe(404);
+    expect((await jsonRequest("GET", `/api/projects/${project.id}`)).res.status).toBe(404);
   });
 
   it("keeps vaults and saved flows isolated per project", async () => {

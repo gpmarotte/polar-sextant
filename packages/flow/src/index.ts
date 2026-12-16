@@ -924,8 +924,6 @@ export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
 export interface Project {
   id: string;
   name: string;
-  /** False while the project is an unnamed auto-persisted draft. */
-  saved: boolean;
   createdAt: string;
   updatedAt: string;
 }

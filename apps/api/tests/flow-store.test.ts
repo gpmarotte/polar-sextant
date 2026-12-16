@@ -29,7 +29,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   const dir = await mkdtemp(join(tmpdir(), "polar-sextant-flows-"));
   vi.stubEnv("POLAR_SEXTANT_DATA_DIR", dir);
-  const projectRes = await request("POST", "/api/projects/draft/ensure");
+  const projectRes = await request("POST", "/api/projects", {});
   const project = (await projectRes.json()) as { id: string };
   projectPath = `${base}/api/projects/${project.id}`;
 });

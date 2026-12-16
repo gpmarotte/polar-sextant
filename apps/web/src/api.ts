@@ -115,18 +115,6 @@ export async function fetchProjects(): Promise<Project[]> {
   return Array.isArray(body) ? (body as Project[]) : [];
 }
 
-/** Return the auto-persisted draft project, creating it on first launch. */
-export async function ensureDraftProject(): Promise<Project> {
-  let res: Response;
-  try {
-    res = await fetch("/api/projects/draft/ensure", { method: "POST" });
-  } catch {
-    throw new Error(`Could not reach the API server. ${API_HINT}`);
-  }
-  if (!res.ok) throw new Error((await parseErrorBody(res)).error);
-  return (await res.json()) as Project;
-}
-
 export async function fetchProject(id: string): Promise<Project> {
   const res = await fetch(`/api/projects/${encodeURIComponent(id)}`).catch(() => null);
   if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);

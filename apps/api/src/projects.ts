@@ -90,7 +90,6 @@ export async function getProjectRecord(projectId: string): Promise<Project> {
     return {
       id: raw.id,
       name: raw.name,
-      saved: raw.saved === true,
       createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date(0).toISOString(),
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date(0).toISOString(),
     };
@@ -125,20 +124,11 @@ export async function createProjectRecord(input: ProjectCreateInput): Promise<Pr
   const project: Project = {
     id: randomUUID(),
     name: name || "Untitled project",
-    saved: name.length > 0,
     createdAt: now,
     updatedAt: now,
   };
   await writeProjectRecord(project);
   return project;
-}
-
-/** Return an existing auto-persisted draft project, or create a fresh one. */
-export async function ensureDraftProject(): Promise<Project> {
-  const projects = await listProjectRecords();
-  const existing = projects.find((project) => !project.saved);
-  if (existing) return existing;
-  return createProjectRecord({});
 }
 
 export async function saveProjectRecord(
@@ -149,7 +139,6 @@ export async function saveProjectRecord(
   const updated: Project = {
     ...existing,
     name: input.name.trim(),
-    saved: true,
     updatedAt: new Date().toISOString(),
   };
   await writeProjectRecord(updated);
