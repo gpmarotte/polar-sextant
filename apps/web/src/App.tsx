@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Accordion,
+  ActionIcon,
   Alert,
   AppShell,
   Badge,
@@ -61,6 +62,8 @@ import {
   IconGitMerge,
   IconLayoutBottombar,
   IconLayoutGrid,
+  IconLayoutSidebarLeftCollapse,
+  IconLayoutSidebarLeftExpand,
   IconListNumbers,
   IconLogicAnd,
   IconLogicNot,
@@ -456,6 +459,7 @@ export function App() {
   // `initialSizes` + `onResizeEnd`; a reset clears the size override without
   // firing `onResizeEnd`, so the effect below drops the stored width then.
   const [initialInspectorWidth] = useState(readStoredInspectorWidth);
+  const [leftPaneOpened, setLeftPaneOpened] = useState(true);
   const persistInspectorWidth = useCallback((width: number) => {
     try {
       localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(width)));
@@ -1679,13 +1683,31 @@ export function App() {
   return (
     <AppShell
       header={{ height: 44 }}
-      navbar={{ width: 232, breakpoint: "sm" }}
+      navbar={{
+        width: 232,
+        breakpoint: "sm",
+        collapsed: { desktop: !leftPaneOpened, mobile: !leftPaneOpened },
+      }}
       aside={{ width: 300, breakpoint: "sm" }}
       padding={0}
       resize={resize}
     >
       <AppShell.Header>
         <Group h="100%" px="md" gap="xs" wrap="nowrap">
+          <ActionIcon
+            variant="subtle"
+            color="gray"
+            size="sm"
+            aria-label={leftPaneOpened ? "Hide left pane" : "Show left pane"}
+            title={leftPaneOpened ? "Hide left pane" : "Show left pane"}
+            onClick={() => setLeftPaneOpened((v) => !v)}
+          >
+            {leftPaneOpened ? (
+              <IconLayoutSidebarLeftCollapse size={16} stroke={1.75} />
+            ) : (
+              <IconLayoutSidebarLeftExpand size={16} stroke={1.75} />
+            )}
+          </ActionIcon>
           <Text size="lg" fw={700} mr="xs">
             Polar Sextant
           </Text>
