@@ -1,5 +1,7 @@
 # Polar Sextant
 
+![Polar Sextant workspace](docs/screenshots/workspace.png)
+
 A web UI for building and running Polars data flows: a Mantine-based
 visual flow editor (graph + code export) backed by a Node server running
 [`nodejs-polars`](https://github.com/pola-rs/nodejs-polars).
