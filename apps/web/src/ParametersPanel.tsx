@@ -220,13 +220,20 @@ interface ParametersPanelProps {
   /** Names referenced by a filter/split condition (`$name`). */
   usedNames?: ReadonlySet<string>;
   onChange: (next: FlowParameter[]) => void;
+  /** App-level delete request (scans all flows and confirms consequences). */
+  onRequestDelete: (name: string) => void | Promise<void>;
 }
 
 /**
  * Left-panel vault for flow-global parameters, mirroring the database
  * connections list: a compact list here, add/edit in a modal dialog.
  */
-export function ParametersPanel({ parameters, usedNames, onChange }: ParametersPanelProps) {
+export function ParametersPanel({
+  parameters,
+  usedNames,
+  onChange,
+  onRequestDelete,
+}: ParametersPanelProps) {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<FlowParameter | null>(null);
 
@@ -315,9 +322,7 @@ export function ParametersPanel({ parameters, usedNames, onChange }: ParametersP
                         : "Delete parameter"
                     }
                     aria-label={`Delete parameter ${param.name}`}
-                    onClick={() =>
-                      onChange(parameters.filter((p) => p.name !== param.name))
-                    }
+                    onClick={() => void onRequestDelete(param.name)}
                   >
                     <IconTrash size={16} stroke={1.75} />
                   </ActionIcon>
@@ -346,6 +351,7 @@ export function ParametersPanel({ parameters, usedNames, onChange }: ParametersP
         title={editing ? `Edit "$${editing.name}"` : "New parameter"}
         centered
         size="md"
+        closeButtonProps={{ "aria-label": "Close" }}
       >
         {formOpen && (
           <ParameterForm

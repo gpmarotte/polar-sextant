@@ -2,10 +2,9 @@ import {
   Group,
   Modal,
   NumberInput,
+  SegmentedControl,
   Stack,
-  Switch,
   Text,
-  useComputedColorScheme,
   useMantineColorScheme,
 } from "@mantine/core";
 import { MAX_PREVIEW_ROWS } from "@polar-sextant/flow";
@@ -30,45 +29,57 @@ export function SettingsModal({
   onDefaultPreviewRowsChange: (value: number) => void;
 }) {
   const { colorScheme, setColorScheme } = useMantineColorScheme();
-  const computed = useComputedColorScheme("light");
 
   return (
-    <Modal opened={opened} onClose={onClose} title="Settings" centered>
-      <Stack gap="sm">
-        <Group justify="space-between" wrap="nowrap">
-          <Stack gap={0}>
-            <Text size="sm" fw={600}>
-              Dark theme
-            </Text>
-            <Text size="xs" c="dimmed">
-              {colorScheme === "auto"
-                ? "Currently following your system setting."
-                : "Saved automatically."}
-            </Text>
-          </Stack>
-          <Switch
-            aria-label="Dark theme"
-            checked={computed === "dark"}
-            onChange={(e) =>
-              setColorScheme(e.currentTarget.checked ? "dark" : "light")
-            }
-          />
-        </Group>
-        <Group justify="space-between" wrap="nowrap">
-          <Stack gap={0}>
-            <Text size="sm" fw={600}>
-              Default preview rows
-            </Text>
-            <Text size="xs" c="dimmed">
-              Rows returned by each preview run. Empty or 0 means no limit (max{" "}
-              {MAX_PREVIEW_ROWS.toLocaleString()}). Saved automatically.
-            </Text>
-          </Stack>
+    <Modal
+      opened={opened}
+      onClose={onClose}
+      title="Settings"
+      centered
+      closeButtonProps={{ "aria-label": "Close" }}
+    >
+      <Stack gap="md">
+        <Stack gap={6}>
+          <Group justify="space-between" wrap="nowrap" align="flex-start">
+            <Stack gap={0}>
+              <Text size="sm" fw={600}>
+                Appearance
+              </Text>
+              <Text size="xs" c="dimmed">
+                {colorScheme === "auto"
+                  ? "Following your system setting."
+                  : colorScheme === "dark"
+                    ? "Always dark."
+                    : "Always light."}
+              </Text>
+            </Stack>
+            <SegmentedControl
+              aria-label="Appearance"
+              data={[
+                { label: "System", value: "auto" },
+                { label: "Light", value: "light" },
+                { label: "Dark", value: "dark" },
+              ]}
+              value={colorScheme}
+              onChange={(value) => setColorScheme(value as "auto" | "light" | "dark")}
+              style={{ flexShrink: 0 }}
+            />
+          </Group>
+        </Stack>
+        <Stack gap={6}>
+          <Text size="sm" fw={600}>
+            Default preview rows
+          </Text>
+          <Text size="xs" c="dimmed">
+            Rows shown by each preview run. 0 removes the preview cap; the server still limits
+            previews to {MAX_PREVIEW_ROWS.toLocaleString()} rows. Saved automatically.
+          </Text>
           <NumberInput
             aria-label="Default preview rows"
-            value={defaultPreviewRows === 0 ? "" : defaultPreviewRows}
+            value={defaultPreviewRows}
             onChange={(v) => {
-              const n = v === "" ? 0 : Math.floor(Number(v));
+              if (v === "") return;
+              const n = Math.floor(Number(v));
               if (Number.isFinite(n)) {
                 onDefaultPreviewRowsChange(Math.min(Math.max(n, 0), MAX_PREVIEW_ROWS));
               }
@@ -78,11 +89,9 @@ export function SettingsModal({
             allowNegative={false}
             allowDecimal={false}
             clampBehavior="strict"
-            placeholder="No limit"
             w={132}
-            style={{ flexShrink: 0 }}
           />
-        </Group>
+        </Stack>
       </Stack>
     </Modal>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Accordion,
   ActionIcon,
@@ -17,6 +17,8 @@ import {
   Tabs,
   Text,
   TextInput,
+  Tooltip,
+  UnstyledButton,
   useAppShellResize,
 } from "@mantine/core";
 import {
@@ -27,8 +29,8 @@ import {
   useEdgesState,
   useNodesState,
 } from "@xyflow/react";
-import type { Connection, Edge, ReactFlowInstance } from "@xyflow/react";
-import type { SplitterPaneSize, UseSplitterReturnValue } from "@mantine/hooks";
+import type { Connection, Edge, OnConnectEnd, ReactFlowInstance } from "@xyflow/react";
+import type { SplitterPaneSize } from "@mantine/hooks";
 import type {
   ColumnSchema,
   DbConnectionInfo,
@@ -42,6 +44,8 @@ import type {
   SavedFlow,
 } from "@polar-sextant/flow";
 import {
+  IconArrowBackUp,
+  IconArrowForwardUp,
   IconArrowMerge,
   IconArrowsExchange,
   IconArrowsSort,
@@ -58,8 +62,11 @@ import {
   IconFileUpload,
   IconFilter,
   IconFlag,
+  IconFilePlus,
   IconFolderOpen,
+  IconFolderPlus,
   IconGitMerge,
+  IconInfoCircle,
   IconLayoutBottombar,
   IconLayoutGrid,
   IconLayoutSidebarLeftCollapse,
@@ -71,9 +78,11 @@ import {
   IconLogicXor,
   IconPencil,
   IconPlayerPlayFilled,
+  IconSearch,
   IconSettings,
   IconSql,
   IconSum,
+  IconTrash,
   IconX,
 } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
@@ -115,17 +124,20 @@ import { CodePanel } from "./CodePanel";
 import { FlowPickerDialog } from "./FlowPickerDialog";
 import { ParametersPanel } from "./ParametersPanel";
 import { ProjectPickerDialog } from "./ProjectPicker";
-import { SourcesVault } from "./SourcesVault";
+import { SourcesVault, UPLOAD_ACCEPT } from "./SourcesVault";
 import { SettingsModal } from "./SettingsModal";
-import { FlowNodeCard } from "./FlowNodeCard";
+import { FlowNodeCard, PortGlyph } from "./FlowNodeCard";
 import { NodeInspector } from "./NodeInspector";
 import { ResultPreview } from "./ResultPreview";
 import type { GraphNode } from "./flowGraph";
 import {
   KIND_META,
+  PORT_TYPE_META,
   connectionKindLabel,
   defaultFlowData,
   makeNodeId,
+  nodeDisplayName,
+  summarizeFlowData,
 } from "./flowGraph";
 
 /** Palette categories, rendered as collapsible Accordion sections. */
@@ -249,6 +261,75 @@ interface RunErrorState {
   nodeId?: string;
 }
 
+/** Plain-language recovery hint for an error, with raw API detail kept out of the lead copy. */
+function nextStepForError(message: string): string {
+  if (message.startsWith("Import failed")) {
+    return "Choose a flow exported from Polar Sextant and try again.";
+  }
+  const lower = message.toLowerCase();
+  if (lower.includes("api server") || lower.includes("could not reach")) {
+    return "Check that the API server is running, then try again.";
+  }
+  if (lower.includes("unknown file") || lower.includes("missing upload")) {
+    return "Re-upload the file in Sources, then rerun.";
+  }
+  if (lower.includes("unknown connection")) {
+    return "Reconnect the database in Sources, then rerun.";
+  }
+  if (lower.includes("unknown parameter")) {
+    return "Define the parameter in Parameters or update the node.";
+  }
+  if (lower.includes("column") || lower.includes("dtype")) {
+    return "Check the column names and types in the highlighted node, then rerun.";
+  }
+  if (
+    lower.includes("edge") ||
+    lower.includes("port") ||
+    lower.includes("connect") ||
+    lower.includes("cycle") ||
+    lower.includes("incoming") ||
+    lower.includes("missing")
+  ) {
+    return "Check the highlighted node's connections on the canvas, then rerun.";
+  }
+  return "Fix the highlighted node, then run the flow again.";
+}
+
+function describeRunError(error: RunErrorState, nodes: GraphNode[]) {
+  if (error.message.startsWith("Import failed")) {
+    return {
+      title: "Import failed",
+      next: nextStepForError(error.message),
+      raw: error.message,
+    };
+  }
+  return {
+    title: error.nodeId ? `${nodeDisplayName(error.nodeId, nodes)} failed` : "Run failed",
+    next: error.nodeId
+      ? nextStepForError(error.message)
+      : nextStepForError(error.message).replace("Fix the highlighted node", "Fix the flow"),
+    raw: error.message,
+  };
+}
+
+/** Lead copy for non-run errors (save/load) without exposing raw Zod paths. */
+function plainErrorMessage(raw: string): string {
+  if (raw.startsWith("Import failed")) {
+    return "That file isn't a valid Polar Sextant flow.";
+  }
+  if (/^Invalid (saved )?flow/i.test(raw) || /^Invalid run request/i.test(raw)) {
+    return "The request was rejected. Check node settings and try again.";
+  }
+  if (/^Invalid project/i.test(raw)) {
+    return "The project name or request was rejected.";
+  }
+  if (raw.includes("Could not reach the API server")) {
+    return "Could not reach the API server. Check that it is running and try again.";
+  }
+  const beforeDetail = raw.split(" — ")[0]?.trim();
+  return beforeDetail || raw;
+}
+
 /** An open flow buffer shown as a tab within the active project. */
 interface FlowTab {
   key: string;
@@ -261,9 +342,65 @@ interface FlowTab {
   dirty: boolean;
   selectedId: string | null;
   lastRun: RunResponse | null;
+  /** Serialized flow that produced `lastRun`; mismatch means results are stale. */
+  lastRunKey: string | null;
   runError: RunErrorState | null;
   showResults: boolean;
   resultsTab: string;
+}
+
+type ReferenceKind = "file" | "connection" | "parameter";
+
+interface FlowRefNode {
+  kind: FlowNodeKind;
+  data: Record<string, unknown>;
+}
+
+interface ReferenceImpact {
+  flows: string[];
+  nodeCount: number;
+}
+
+function nodeMatchesReference(
+  node: FlowRefNode,
+  kind: ReferenceKind,
+  target: string,
+): boolean {
+  if (kind === "file") {
+    return (
+      (node.kind === "source" || node.kind === "excelSource") &&
+      (node.data as { fileId?: string }).fileId === target
+    );
+  }
+  if (kind === "connection") {
+    return (
+      (node.kind === "dbQuery" ||
+        node.kind === "insert" ||
+        node.kind === "executeSql") &&
+      (node.data as { connectionId?: string }).connectionId === target
+    );
+  }
+  if (node.kind === "filter" || node.kind === "split") {
+    const conditions =
+      (node.data as { conditions?: Array<{ value?: unknown }> }).conditions ?? [];
+    return conditions.some((condition) => filterValueParamName(condition.value) === target);
+  }
+  if (node.kind === "dbQuery" || node.kind === "executeSql") {
+    const data = node.data as { query?: string; sql?: string };
+    const text = node.kind === "dbQuery" ? (data.query ?? "") : (data.sql ?? "");
+    return extractSqlParameterRefs(text).includes(target);
+  }
+  return false;
+}
+
+function describeReferenceImpact(impact: ReferenceImpact): string {
+  const names = [...new Set(impact.flows)];
+  const shown = names.slice(0, 3);
+  const extra = names.length - shown.length;
+  const list = `${shown.join(", ")}${extra > 0 ? `, +${extra} more` : ""}`;
+  return `${impact.nodeCount} node${impact.nodeCount === 1 ? "" : "s"} in ${
+    impact.flows.length
+  } flow${impact.flows.length === 1 ? "" : "s"} (${list})`;
 }
 
 function graphNodesFromFlow(
@@ -354,6 +491,7 @@ function makeFlowTab(input: {
     dirty,
     selectedId: null,
     lastRun: null,
+    lastRunKey: null,
     runError: null,
     showResults: false,
     resultsTab: "preview",
@@ -388,8 +526,8 @@ function newEmptyFlowTab(
 }
 
 export function App() {
-  const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const [nodes, setNodes, applyNodesChange] = useNodesState<GraphNode>([]);
+  const [edges, setEdges, applyEdgesChange] = useEdgesState<Edge>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [project, setProject] = useState<Project | null>(null);
@@ -398,6 +536,9 @@ export function App() {
   const [projectError, setProjectError] = useState<string | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(true);
   const [flowPickerOpen, setFlowPickerOpen] = useState(false);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [newProjectError, setNewProjectError] = useState<string | null>(null);
   const [renameProjectOpen, setRenameProjectOpen] = useState(false);
   const [renameProjectDraft, setRenameProjectDraft] = useState("Untitled project");
   const [renameProjectError, setRenameProjectError] = useState<string | null>(null);
@@ -416,19 +557,52 @@ export function App() {
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
 
   const [lastRun, setLastRun] = useState<RunResponse | null>(null);
+  const [lastRunKey, setLastRunKey] = useState<string | null>(null);
   const [runError, setRunError] = useState<RunErrorState | null>(null);
   const [running, setRunning] = useState(false);
-  const [showResults, setShowResults] = useState(false);
   const [resultsTab, setResultsTab] = useState<string>("preview");
   const [exporting, setExporting] = useState(false);
+  const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
+
+  interface ConfirmRequest {
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    color?: string;
+    resolve: (confirmed: boolean) => void;
+  }
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+  function askConfirm(options: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
+    return new Promise((resolve) => {
+      setConfirmRequest({ ...options, resolve });
+    });
+  }
+  function settleConfirm(confirmed: boolean) {
+    if (!confirmRequest) return;
+    confirmRequest.resolve(confirmed);
+    setConfirmRequest(null);
+  }
 
   // Bottom results panel splitter: canvas pane is flexible, results pane is
-  // a fixed pixel height. `showResults` mirrors the results pane's collapsed
-  // state in both directions — the header button collapses/expands it (via
-  // the imperative API below), and dragging it shut hides it.
-  const splitterRef = useRef<UseSplitterReturnValue | null>(null);
+  // a fixed pixel height. The controlled pane sizes are the single source of
+  // truth for both the pane and the header toggle label.
   const [initialResultsHeight] = useState(readStoredResultsHeight);
   const resultsHeightRef = useRef(initialResultsHeight);
+  const [splitterSizes, setSplitterSizes] = useState<SplitterPaneSize[]>([
+    100,
+    "0px",
+  ]);
+  const showResults = resultsHeightFromSizes(splitterSizes) !== null;
+  const setShowResults = useCallback((value: boolean | ((open: boolean) => boolean)) => {
+    setSplitterSizes((prev) => {
+      const open =
+        typeof value === "function" ? value(resultsHeightFromSizes(prev) !== null) : value;
+      if (!open) return [prev[0] ?? 100, "0px"];
+      if (resultsHeightFromSizes(prev) !== null) return prev;
+      const height = Math.max(resultsHeightRef.current, RESULTS_PANEL_MIN_HEIGHT);
+      return [prev[0] ?? 100, `${height}px`];
+    });
+  }, []);
   const resultsHeightPersistTimerRef = useRef<number | null>(null);
 
   const persistResultsHeight = useCallback((height: number) => {
@@ -438,11 +612,6 @@ export function App() {
       // Panel still resizes for this session without persistence.
     }
   }, []);
-
-  useLayoutEffect(() => {
-    if (showResults) splitterRef.current?.expand(1);
-    else splitterRef.current?.collapse(1);
-  }, [showResults]);
 
   useEffect(() => {
     return () => {
@@ -460,6 +629,14 @@ export function App() {
   // firing `onResizeEnd`, so the effect below drops the stored width then.
   const [initialInspectorWidth] = useState(readStoredInspectorWidth);
   const [leftPaneOpened, setLeftPaneOpened] = useState(true);
+  const [leftTab, setLeftTab] = useState<string>("nodes");
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState<string[]>([
+    "io",
+    "transform",
+    "combine",
+    "logic",
+  ]);
   const persistInspectorWidth = useCallback((width: number) => {
     try {
       localStorage.setItem(INSPECTOR_WIDTH_STORAGE_KEY, String(Math.round(width)));
@@ -493,6 +670,7 @@ export function App() {
   const [savedId, setSavedId] = useState<string | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // Default preview rows setting (Settings dialog): 0 = no limit.
   const [defaultPreviewRows, setDefaultPreviewRows] = useState(readStoredDefaultPreviewRows);
@@ -504,6 +682,8 @@ export function App() {
       // Persistence is best-effort; the in-memory setting still applies.
     }
   };
+  const effectivePreviewLimit =
+    defaultPreviewRows === 0 ? MAX_PREVIEW_ROWS : Math.min(defaultPreviewRows, MAX_PREVIEW_ROWS);
   const [savedFlows, setSavedFlows] = useState<
     Array<{ id: string; name: string; updatedAt: string }>
   >([]);
@@ -512,10 +692,107 @@ export function App() {
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
   const importRef = useRef<HTMLInputElement>(null);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
   const edgesRef = useRef(edges);
   edgesRef.current = edges;
+  const parametersRef = useRef(parameters);
+  parametersRef.current = parameters;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
   const rfRef = useRef<ReactFlowInstance<GraphNode, Edge> | null>(null);
   const canvasWrapRef = useRef<HTMLDivElement>(null);
+
+  const serializedFlow = useMemo<Flow>(() => buildFlow(), [nodes, edges, parameters]);
+  const currentRunKey = useMemo(() => JSON.stringify(serializedFlow), [serializedFlow]);
+  const resultsStale = lastRun !== null && lastRunKey !== currentRunKey;
+
+  interface EditorSnapshot {
+    nodes: GraphNode[];
+    edges: Edge[];
+    parameters: FlowParameter[];
+    selectedId: string | null;
+  }
+  const historyRef = useRef<{
+    past: EditorSnapshot[];
+    future: EditorSnapshot[];
+    lastCoalesceKey: string | null;
+    lastPushAt: number;
+  }>({ past: [], future: [], lastCoalesceKey: null, lastPushAt: 0 });
+  const [, setHistoryVersion] = useState(0);
+
+  function snapshotJson(snapshot: EditorSnapshot): string {
+    return JSON.stringify({
+      nodes: snapshot.nodes,
+      edges: snapshot.edges,
+      parameters: snapshot.parameters,
+      selectedId: snapshot.selectedId,
+    });
+  }
+  function captureSnapshot(): EditorSnapshot {
+    return {
+      nodes: nodesRef.current,
+      edges: edgesRef.current,
+      parameters: parametersRef.current,
+      selectedId: selectedIdRef.current,
+    };
+  }
+  function clearHistory() {
+    historyRef.current = { past: [], future: [], lastCoalesceKey: null, lastPushAt: 0 };
+    setHistoryVersion((v) => v + 1);
+  }
+  function pushHistory(coalesceKey?: string) {
+    const history = historyRef.current;
+    const now = Date.now();
+    if (
+      coalesceKey &&
+      history.lastCoalesceKey === coalesceKey &&
+      now - history.lastPushAt < 1000
+    ) {
+      history.lastPushAt = now;
+      history.future = [];
+      setHistoryVersion((v) => v + 1);
+      return;
+    }
+    const snapshot = captureSnapshot();
+    const json = snapshotJson(snapshot);
+    const top = history.past[history.past.length - 1];
+    if (!top || snapshotJson(top) !== json) {
+      history.past.push(snapshot);
+      if (history.past.length > 100) history.past.shift();
+    }
+    history.future = [];
+    history.lastCoalesceKey = coalesceKey ?? null;
+    history.lastPushAt = now;
+    setHistoryVersion((v) => v + 1);
+  }
+  function restoreSnapshot(snapshot: EditorSnapshot) {
+    setNodes(snapshot.nodes);
+    setEdges(snapshot.edges);
+    setParameters(snapshot.parameters);
+    setSelectedId(snapshot.selectedId);
+  }
+  function undo() {
+    const history = historyRef.current;
+    const previous = history.past.pop();
+    if (!previous) return;
+    history.future.push(captureSnapshot());
+    history.lastCoalesceKey = null;
+    history.lastPushAt = 0;
+    restoreSnapshot(previous);
+    setHistoryVersion((v) => v + 1);
+  }
+  function redo() {
+    const history = historyRef.current;
+    const next = history.future.pop();
+    if (!next) return;
+    history.past.push(captureSnapshot());
+    history.lastCoalesceKey = null;
+    history.lastPushAt = 0;
+    restoreSnapshot(next);
+    setHistoryVersion((v) => v + 1);
+  }
+  const canUndo = historyRef.current.past.length > 0;
+  const canRedo = historyRef.current.future.length > 0;
 
   /**
    * Bring a newly added node into view by panning at the current zoom
@@ -603,7 +880,7 @@ export function App() {
     (nodeId: string, seen = new Set<string>()): ColumnSchema[] => {
       if (seen.has(nodeId)) return [];
       seen.add(nodeId);
-      const fromRun = lastRun?.nodeSchemas[nodeId];
+      const fromRun = resultsStale ? undefined : lastRun?.nodeSchemas[nodeId];
       if (fromRun) return fromRun;
       const node = nodesRef.current.find((n) => n.id === nodeId);
       if (!node) return [];
@@ -625,7 +902,7 @@ export function App() {
       }
       return base;
     },
-    [lastRun, uploadsById],
+    [lastRun, resultsStale, uploadsById],
   );
 
   const inputColumnsFor = useCallback(
@@ -653,6 +930,7 @@ export function App() {
     kind: FlowNodeKind,
     opts?: { position?: { x: number; y: number }; fileLabel?: string },
   ) {
+    pushHistory();
     const existing = new Set(nodes.map((n) => n.id));
     const id = makeNodeId(kind, existing);
     const count = nodes.length;
@@ -716,21 +994,35 @@ export function App() {
   }
 
   function deleteNode(nodeId: string) {
+    pushHistory();
     setNodes((prev) => prev.filter((n) => n.id !== nodeId));
     setEdges((prev) => prev.filter((e) => e.source !== nodeId && e.target !== nodeId));
     if (selectedId === nodeId) setSelectedId(null);
   }
 
-  function clearGraph() {
+  async function clearGraph() {
+    if (nodes.length === 0 && edges.length === 0) return;
+    const confirmed = await askConfirm({
+      title: "Clear graph?",
+      message: `Remove all ${nodes.length} node${
+        nodes.length === 1 ? "" : "s"
+      } and ${edges.length} edge${
+        edges.length === 1 ? "" : "s"
+      } from this flow? Parameters are kept. You can undo this with Undo (Ctrl+Z).`,
+      confirmLabel: "Clear graph",
+    });
+    if (!confirmed) return;
+    pushHistory();
     setNodes([]);
     setEdges([]);
-    setParameters([]);
     setSelectedId(null);
     setLastRun(null);
+    setLastRunKey(null);
     setRunError(null);
   }
 
   function applyNodeData(nodeId: string, flowData: Record<string, unknown>) {
+    pushHistory(`node:${nodeId}`);
     setNodes((prev) =>
       prev.map((n) => {
         if (n.id !== nodeId) return n;
@@ -761,33 +1053,98 @@ export function App() {
     );
   }
 
-  const isValidConnection = useCallback((connection: Connection | Edge) => {
-    const { source, target, sourceHandle, targetHandle } = connection;
-    if (!source || !target || source === target) return false;
-    const sourceNode = nodesRef.current.find((n) => n.id === source);
-    const targetNode = nodesRef.current.find((n) => n.id === target);
-    if (!sourceNode || !targetNode) return false;
-    const sourcePort = PORTS[sourceNode.data.kind].outputs.find(
-      (p) => p.id === (sourceHandle ?? defaultSourcePort(sourceNode.data.kind)?.id),
-    );
-    const targetPort = PORTS[targetNode.data.kind].inputs.find(
-      (p) => p.id === (targetHandle ?? "main"),
-    );
-    if (!sourcePort || !targetPort) return false;
-    if (sourcePort.type !== targetPort.type) return false;
-    if (targetPort.type === "void") return true; // dependencies may fan in
-    const occupied = edgesRef.current.some(
-      (e) => e.target === target && (e.targetHandle ?? "main") === targetPort.id,
-    );
-    return !occupied;
-  }, []);
+  const connectionValidationReason = useCallback(
+    (connection: Connection | Edge): string | null => {
+      const { source, target, sourceHandle, targetHandle } = connection;
+      if (!source || !target) return "Connect an output port to an input port.";
+      if (source === target) return "A node can't connect to itself.";
+      const sourceNode = nodesRef.current.find((n) => n.id === source);
+      const targetNode = nodesRef.current.find((n) => n.id === target);
+      if (!sourceNode || !targetNode) return "One of those nodes no longer exists.";
+      const sourcePort = PORTS[sourceNode.data.kind].outputs.find(
+        (p) => p.id === (sourceHandle ?? defaultSourcePort(sourceNode.data.kind)?.id),
+      );
+      const targetPort = PORTS[targetNode.data.kind].inputs.find(
+        (p) => p.id === (targetHandle ?? "main"),
+      );
+      if (!sourcePort || !targetPort) return "Connect an output port to an input port.";
+      if (sourcePort.type !== targetPort.type) {
+        return `Cannot connect a ${PORT_TYPE_META[sourcePort.type].label} output to a ${PORT_TYPE_META[targetPort.type].label} input — port types must match.`;
+      }
+      if (targetPort.type === "void") return null; // dependencies may fan in
+      const occupied = edgesRef.current.some(
+        (e) => e.target === target && (e.targetHandle ?? "main") === targetPort.id,
+      );
+      return occupied
+        ? "That input already has a connection. Remove the existing edge first."
+        : null;
+    },
+    [],
+  );
+
+  const isValidConnection = useCallback(
+    (connection: Connection | Edge) => connectionValidationReason(connection) === null,
+    [connectionValidationReason],
+  );
+
+  const onConnectEnd = useCallback<OnConnectEnd>(
+    (_event, state) => {
+      if (state.isValid !== false || !state.fromHandle || !state.toHandle) return;
+      let source = state.fromHandle.nodeId;
+      let sourceHandle = state.fromHandle.id ?? null;
+      let target = state.toHandle.nodeId;
+      let targetHandle = state.toHandle.id ?? null;
+      if (state.fromHandle.type === "target") {
+        [source, target] = [target, source];
+        [sourceHandle, targetHandle] = [targetHandle, sourceHandle];
+      }
+      const reason = connectionValidationReason({
+        source,
+        target,
+        sourceHandle,
+        targetHandle,
+      });
+      if (reason) setConnectionNotice(reason);
+    },
+    [connectionValidationReason],
+  );
+
+  useEffect(() => {
+    if (!connectionNotice) return;
+    const timer = window.setTimeout(() => setConnectionNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [connectionNotice]);
 
   const onConnect = useCallback(
     (connection: Connection) => {
+      pushHistory();
+      setConnectionNotice(null);
       setEdges((eds) => addEdge(connection, eds));
     },
+    // pushHistory is intentionally stable via refs (declared in this render).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [setEdges],
   );
+
+  function handleNodesChange(changes: Parameters<typeof applyNodesChange>[0]) {
+    const list = [...changes];
+    const removed = list.some(
+      (change) => change.type === "remove" && change.id === selectedIdRef.current,
+    );
+    if (list.some((change) => change.type === "remove")) pushHistory();
+    applyNodesChange(changes);
+    if (removed) setSelectedId(null);
+  }
+
+  function handleEdgesChange(changes: Parameters<typeof applyEdgesChange>[0]) {
+    const list = [...changes];
+    if (list.some((change) => change.type === "remove")) pushHistory();
+    applyEdgesChange(changes);
+  }
+
+  function handleNodeDragStart() {
+    pushHistory();
+  }
 
   async function handleDrop(files: File[]) {
     const file = files[0];
@@ -823,6 +1180,7 @@ export function App() {
             fileLabel: result.fileName,
           },
         };
+        pushHistory();
         setNodes((prev) => [...prev.map((n) => ({ ...n, selected: false })), sourceNode]);
         setSelectedId(id);
         focusNode(id);
@@ -861,8 +1219,6 @@ export function App() {
     };
   }
 
-  const serializedFlow = useMemo<Flow>(() => buildFlow(), [nodes, edges, parameters]);
-
   /** Parameter names referenced by conditions or SQL templates (panel "in use"). */
   const usedParameterNames = useMemo(() => {
     const names = new Set<string>();
@@ -883,6 +1239,123 @@ export function App() {
     return names;
   }, [nodes]);
 
+  async function scanReferences(
+    kind: ReferenceKind,
+    target: string,
+  ): Promise<ReferenceImpact> {
+    if (!project) return { flows: [], nodeCount: 0 };
+    const openTabs = tabs.map((tab) =>
+      tab.key === activeTabKey ? tabWithActiveState(tab) : tab,
+    );
+    const sources: Array<{ name: string; nodes: FlowRefNode[] }> = openTabs.map((tab) => ({
+      name: tab.name.trim() || "Untitled flow",
+      nodes: tab.nodes.map((node) => ({
+        kind: node.data.kind,
+        data: node.data.flowData as Record<string, unknown>,
+      })),
+    }));
+    const openSavedIds = new Set(
+      openTabs
+        .map((tab) => tab.savedId)
+        .filter((id): id is string => id !== null),
+    );
+    const unopened = savedFlows.filter((flow) => !openSavedIds.has(flow.id));
+    const savedSources = await Promise.all(
+      unopened.map(async (summary) => {
+        const record = await fetchSavedFlow(project.id, summary.id);
+        return {
+          name: record.name.trim() || summary.name || "Untitled flow",
+          nodes: record.flow.nodes.map((node) => ({
+            kind: node.type as FlowNodeKind,
+            data: node.data as Record<string, unknown>,
+          })),
+        };
+      }),
+    );
+    sources.push(...savedSources);
+    const flows: string[] = [];
+    let nodeCount = 0;
+    for (const source of sources) {
+      let matched = 0;
+      for (const node of source.nodes) {
+        if (nodeMatchesReference(node, kind, target)) matched++;
+      }
+      if (matched > 0) {
+        nodeCount += matched;
+        flows.push(source.name);
+      }
+    }
+    return { flows, nodeCount };
+  }
+
+  async function handleDeleteFile(fileId: string) {
+    if (!project) return;
+    const file = uploads.find((item) => item.fileId === fileId);
+    const label = file ? `File "${file.fileName}"` : "This file";
+    const impact = await scanReferences("file", fileId);
+    const message =
+      impact.nodeCount > 0
+        ? `${label} is referenced by ${describeReferenceImpact(
+            impact,
+          )}.\n\nDeleting it will break those nodes until you upload a replacement and update them. This cannot be undone.`
+        : `Delete ${label.toLowerCase()}? This cannot be undone.`;
+    const confirmed = await askConfirm({
+      title: "Delete file?",
+      message,
+      confirmLabel: "Delete file",
+    });
+    if (!confirmed) return;
+    await deleteFileRequest(project.id, fileId);
+    setUploads((prev) => prev.filter((item) => item.fileId !== fileId));
+  }
+
+  async function handleDeleteConnection(id: string) {
+    if (!project) return;
+    const connection = connections.find((item) => item.id === id);
+    const label = connection
+      ? `Connection "${connection.name}" (${connectionKindLabel(connection.kind)})`
+      : "This connection";
+    const impact = await scanReferences("connection", id);
+    const message =
+      impact.nodeCount > 0
+        ? `${label} is referenced by ${describeReferenceImpact(
+            impact,
+          )}.\n\nDeleting it will break those queries/inserts until you update those nodes. This cannot be undone.`
+        : `Delete ${label.toLowerCase()}? This cannot be undone.`;
+    const confirmed = await askConfirm({
+      title: "Delete connection?",
+      message,
+      confirmLabel: "Delete connection",
+    });
+    if (!confirmed) return;
+    await deleteConnectionRequest(project.id, id);
+    setConnections((prev) => prev.filter((item) => item.id !== id));
+  }
+
+  async function handleDeleteParameter(name: string) {
+    if (!project) return;
+    const impact = await scanReferences("parameter", name);
+    const message =
+      impact.nodeCount > 0
+        ? `Parameter "$${name}" is referenced by ${describeReferenceImpact(
+            impact,
+          )}.\n\nDeleting it will break runs until those references are removed or updated. You can undo this with Undo (Ctrl+Z).`
+        : `Delete parameter "$${name}"? You can undo this with Undo (Ctrl+Z).`;
+    const confirmed = await askConfirm({
+      title: "Delete parameter?",
+      message,
+      confirmLabel: "Delete parameter",
+    });
+    if (!confirmed) return;
+    pushHistory();
+    setParameters((prev) => prev.filter((param) => param.name !== name));
+  }
+
+  function updateParameters(next: FlowParameter[]) {
+    pushHistory("params");
+    setParameters(next);
+  }
+
   const positions = useMemo(
     () => Object.fromEntries(nodes.map((n) => [n.id, n.position])),
     [nodes],
@@ -898,6 +1371,65 @@ export function App() {
         parameters.length > 0 ||
         flowName.trim() !== "Untitled flow"
       : savedSnapshot !== null && savedSnapshot !== currentSnapshot;
+
+  // Guard the window against closing with unsaved flow edits.
+  useEffect(() => {
+    if (!project) return;
+    const hasDirty = tabs.some((tab) => (tab.key === activeTabKey ? isDirty : tab.dirty));
+    if (!hasDirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [project, tabs, activeTabKey, isDirty]);
+
+  // Once the flow diverges from the last run, drop run-derived node/edge
+  // decorations so the UI never presents old schemas/signals as current.
+  useEffect(() => {
+    if (!resultsStale) return;
+    setNodes((prev) => {
+      let changed = false;
+      const next = prev.map((node) => {
+        const data = node.data;
+        if (
+          data.schema === undefined &&
+          data.signalIn === undefined &&
+          data.signalOut === undefined &&
+          data.lastInserted === undefined &&
+          data.lastExecuted === undefined &&
+          data.lastRowsAffected === undefined
+        ) {
+          return node;
+        }
+        changed = true;
+        return {
+          ...node,
+          data: {
+            ...data,
+            schema: undefined,
+            signalIn: undefined,
+            signalOut: undefined,
+            lastInserted: undefined,
+            lastExecuted: undefined,
+            lastRowsAffected: undefined,
+          },
+        };
+      });
+      return changed ? next : prev;
+    });
+    setEdges((prev) => {
+      let changed = false;
+      const next = prev.map((edge) => {
+        if (edge.targetHandle !== "voidIn" || edge.style === undefined) return edge;
+        changed = true;
+        const { style: _drop, ...rest } = edge;
+        return rest;
+      });
+      return changed ? next : prev;
+    });
+  }, [resultsStale, setNodes, setEdges]);
 
   // Keep the active tab's buffer in sync with the live editor state.
   useEffect(() => {
@@ -916,6 +1448,7 @@ export function App() {
               dirty: isDirty,
               selectedId,
               lastRun,
+              lastRunKey,
               runError,
               showResults,
               resultsTab,
@@ -934,6 +1467,7 @@ export function App() {
     isDirty,
     selectedId,
     lastRun,
+    lastRunKey,
     runError,
     showResults,
     resultsTab,
@@ -946,6 +1480,8 @@ export function App() {
     closeFlow: () => {},
     openProject: () => {},
     newProject: () => {},
+    undo: () => {},
+    redo: () => {},
   });
 
   useEffect(() => {
@@ -953,7 +1489,20 @@ export function App() {
       const mod = event.metaKey || event.ctrlKey;
       if (!mod) return;
       const key = event.key.toLowerCase();
-      if (key === "s") {
+      const target = event.target as HTMLElement | null;
+      const editable =
+        !!target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (key === "z" && !editable) {
+        event.preventDefault();
+        if (event.shiftKey) shortcutActionsRef.current.redo();
+        else shortcutActionsRef.current.undo();
+      } else if (key === "y" && !editable) {
+        event.preventDefault();
+        shortcutActionsRef.current.redo();
+      } else if (key === "s") {
         event.preventDefault();
         shortcutActionsRef.current.save();
       } else if (key === "o" && event.shiftKey) {
@@ -1000,6 +1549,7 @@ export function App() {
       dirty: isDirty,
       selectedId,
       lastRun,
+      lastRunKey,
       runError,
       showResults,
       resultsTab,
@@ -1015,9 +1565,12 @@ export function App() {
     setSavedSnapshot(tab.savedSnapshot);
     setSelectedId(tab.selectedId);
     setLastRun(tab.lastRun);
+    setLastRunKey(tab.lastRunKey);
     setRunError(tab.runError);
     setShowResults(tab.showResults);
     setResultsTab(tab.resultsTab);
+    setSaveError(null);
+    clearHistory();
   }
 
   function resetWorkspaceState() {
@@ -1034,9 +1587,12 @@ export function App() {
     setSavedSnapshot(null);
     setSelectedId(null);
     setLastRun(null);
+    setLastRunKey(null);
     setRunError(null);
     setShowResults(false);
     setResultsTab("preview");
+    setSaveError(null);
+    clearHistory();
   }
 
   async function refreshProjects() {
@@ -1101,9 +1657,13 @@ export function App() {
     if (
       project &&
       dirtyCount > 0 &&
-      !window.confirm(
-        `Discard unsaved changes in ${dirtyCount} flow${dirtyCount === 1 ? "" : "s"} and open another project?`,
-      )
+      !(await askConfirm({
+        title: "Open another project?",
+        message: `Discard unsaved changes in ${dirtyCount} flow${
+          dirtyCount === 1 ? "" : "s"
+        } and open another project?`,
+        confirmLabel: "Discard changes",
+      }))
     ) {
       return;
     }
@@ -1115,20 +1675,41 @@ export function App() {
       const dirtyCount = dirtyTabCount();
       if (
         dirtyCount > 0 &&
-        !window.confirm(
-          `Discard unsaved changes in ${dirtyCount} flow${dirtyCount === 1 ? "" : "s"} and create a new project?`,
-        )
+        !(await askConfirm({
+          title: "Create a new project?",
+          message: `Discard unsaved changes in ${dirtyCount} flow${
+            dirtyCount === 1 ? "" : "s"
+          } and create a new project?`,
+          confirmLabel: "Discard changes",
+        }))
       ) {
         return;
       }
     }
+    setNewProjectName("");
+    setNewProjectError(null);
+    setNewProjectOpen(true);
+  }
+
+  async function submitCreateNewProject() {
+    const trimmed = newProjectName.trim();
+    if (!trimmed) {
+      setNewProjectError("Enter a project name.");
+      return;
+    }
     setCreatingProject(true);
+    setNewProjectError(null);
     setProjectError(null);
     try {
-      const created = await createProjectRequest({});
-      if (await openProject(created)) setProjectPickerOpen(false);
+      const created = await createProjectRequest({ name: trimmed });
+      if (await openProject(created)) {
+        setNewProjectOpen(false);
+        setProjectPickerOpen(false);
+      } else {
+        setNewProjectError("Could not open the new project. Check the API server and try again.");
+      }
     } catch (err) {
-      setProjectError(err instanceof Error ? err.message : "Could not create project");
+      setNewProjectError(err instanceof Error ? err.message : "Could not create project");
     } finally {
       setCreatingProject(false);
     }
@@ -1139,9 +1720,13 @@ export function App() {
     const dirtyCount = dirtyTabCount();
     if (
       dirtyCount > 0 &&
-      !window.confirm(
-        `Discard unsaved changes in ${dirtyCount} flow${dirtyCount === 1 ? "" : "s"} and close this project?`,
-      )
+      !(await askConfirm({
+        title: "Close project?",
+        message: `Discard unsaved changes in ${dirtyCount} flow${
+          dirtyCount === 1 ? "" : "s"
+        } and close this project?`,
+        confirmLabel: "Discard changes",
+      }))
     ) {
       return;
     }
@@ -1156,9 +1741,13 @@ export function App() {
   async function removeProject(id: string) {
     const target = projects.find((p) => p.id === id);
     if (
-      !window.confirm(
-        `Delete project "${target?.name ?? "Untitled project"}"? Its uploaded files, connections, and saved flows will be removed.`,
-      )
+      !(await askConfirm({
+        title: "Delete project?",
+        message: `Delete project "${
+          target?.name ?? "Untitled project"
+        }"? Its uploaded files, connections, and saved flows will be removed. This cannot be undone.`,
+        confirmLabel: "Delete project",
+      }))
     ) {
       return;
     }
@@ -1213,6 +1802,7 @@ export function App() {
   async function saveCurrentFlow(): Promise<boolean> {
     if (!project) return false;
     setSaving(true);
+    setSaveError(null);
     const previousKey = activeTabKey;
     const payload = {
       name: flowName.trim() || "Untitled flow",
@@ -1259,7 +1849,7 @@ export function App() {
       await refreshSavedFlows();
       return true;
     } catch (err) {
-      surfaceRunError(err);
+      setSaveError(err instanceof Error ? err.message : "Save failed");
       return false;
     } finally {
       setSaving(false);
@@ -1310,7 +1900,7 @@ export function App() {
     }
   }
 
-  function closeFlowTab(key: string) {
+  async function closeFlowTab(key: string) {
     const tab = tabs.find((item) => item.key === key);
     if (!tab) return;
     const active = key === activeTabKey;
@@ -1318,7 +1908,11 @@ export function App() {
     const name = active ? flowName : tab.name;
     if (
       dirty &&
-      !window.confirm(`Discard unsaved changes to "${name || "Untitled flow"}"?`)
+      !(await askConfirm({
+        title: "Close flow?",
+        message: `Discard unsaved changes to "${name || "Untitled flow"}"?`,
+        confirmLabel: "Discard changes",
+      }))
     ) {
       return;
     }
@@ -1350,9 +1944,13 @@ export function App() {
     const dirty = openTab ? (openTab.key === activeTabKey ? isDirty : openTab.dirty) : false;
     const name = summary?.name ?? openTab?.name ?? "Untitled flow";
     if (
-      !window.confirm(
-        `Delete saved flow "${name}"?${dirty ? " Unsaved changes will also be lost." : ""}`,
-      )
+      !(await askConfirm({
+        title: "Delete saved flow?",
+        message: `Delete saved flow "${name}"?${
+          dirty ? " Unsaved changes will also be lost." : ""
+        } This cannot be undone.`,
+        confirmLabel: "Delete flow",
+      }))
     ) {
       return;
     }
@@ -1539,7 +2137,7 @@ export function App() {
   }
 
   async function downloadResult(format: ExportFormat) {
-    if (!project) return;
+    if (!project || resultsStale) return;
     setExporting(true);
     try {
       const { blob, filename } = await exportFlowRequest(project.id, serializedFlow, format);
@@ -1561,9 +2159,12 @@ export function App() {
     setRunning(true);
     setShowResults(true);
     setResultsTab("preview");
+    const runFlow = serializedFlow;
+    const runKey = currentRunKey;
     try {
-      const result = await runFlowRequest(project.id, serializedFlow, nodeId, defaultPreviewRows);
+      const result = await runFlowRequest(project.id, runFlow, nodeId, defaultPreviewRows);
       setLastRun(result);
+      setLastRunKey(runKey);
       setRunError(null);
       const signals = result.signals ?? {};
       const voidSourcesByNode = new Map<string, string[]>();
@@ -1614,6 +2215,7 @@ export function App() {
       // and the Preview/Schema tabs must not keep showing stale data
       // (e.g. after rewiring a node to dependency-only, preview errors).
       setLastRun(null);
+      setLastRunKey(null);
       setNodes((prev) =>
         prev.map((n) => ({
           ...n,
@@ -1654,11 +2256,91 @@ export function App() {
       if (project) setFlowPickerOpen(true);
     },
     closeFlow: () => {
-      if (project && activeTabKey) closeFlowTab(activeTabKey);
+      if (project && activeTabKey) void closeFlowTab(activeTabKey);
     },
     openProject: () => setProjectPickerOpen(true),
     newProject: () => void createNewProject(),
+    undo,
+    redo,
   };
+
+  const confirmDialog = (
+    <Modal
+      opened={confirmRequest !== null}
+      onClose={() => settleConfirm(false)}
+      title={confirmRequest?.title}
+      centered
+      size="sm"
+      closeButtonProps={{ "aria-label": "Close" }}
+    >
+      {confirmRequest && (
+        <Stack gap="sm">
+          <Text size="sm" style={{ whiteSpace: "pre-line" }}>
+            {confirmRequest.message}
+          </Text>
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => settleConfirm(false)}>
+              Cancel
+            </Button>
+            <Button
+              color={confirmRequest.color ?? "red"}
+              onClick={() => settleConfirm(true)}
+            >
+              {confirmRequest.confirmLabel ?? "Confirm"}
+            </Button>
+          </Group>
+        </Stack>
+      )}
+    </Modal>
+  );
+
+  const trimmedPaletteQuery = paletteQuery.trim().toLowerCase();
+  const visiblePaletteCategories = PALETTE_CATEGORIES.map((category) => ({
+    ...category,
+    kinds: category.kinds.filter((kind) =>
+      KIND_META[kind].label.toLowerCase().includes(trimmedPaletteQuery),
+    ),
+  })).filter((category) => category.kinds.length > 0);
+  const saveStatus = saving
+    ? "Saving…"
+    : saveError
+      ? "Not saved"
+      : isDirty
+        ? "Unsaved changes"
+        : "Saved";
+  const runErrorSummary = runError ? describeRunError(runError, nodes) : null;
+
+  const newProjectDialog = (
+    <Modal
+      opened={newProjectOpen}
+      onClose={() => setNewProjectOpen(false)}
+      title="New project"
+      centered
+      closeButtonProps={{ "aria-label": "Close" }}
+    >
+      <Stack gap="sm">
+        <TextInput
+          label="Project name"
+          placeholder="e.g. Q4 invoices"
+          value={newProjectName}
+          onChange={(event) => setNewProjectName(event.currentTarget.value)}
+          error={newProjectError ? plainErrorMessage(newProjectError) : null}
+          autoFocus
+          onKeyDown={(event) => {
+            if (event.key === "Enter") void submitCreateNewProject();
+          }}
+        />
+        <Group justify="flex-end">
+          <Button variant="default" onClick={() => setNewProjectOpen(false)}>
+            Cancel
+          </Button>
+          <Button loading={creatingProject} onClick={() => void submitCreateNewProject()}>
+            Create project
+          </Button>
+        </Group>
+      </Stack>
+    </Modal>
+  );
 
   if (!project) {
     return (
@@ -1669,13 +2351,15 @@ export function App() {
           onClose={() => undefined}
           projects={projects}
           apiOnline={apiOnline}
-          error={projectError}
+          error={projectError ? plainErrorMessage(projectError) : null}
           creating={creatingProject}
           closable={false}
           onCreate={() => void createNewProject()}
           onOpen={(id) => void openProjectFromPicker(id)}
           onDelete={(id) => void removeProject(id)}
         />
+        {newProjectDialog}
+        {confirmDialog}
       </>
     );
   }
@@ -1697,7 +2381,6 @@ export function App() {
           <ActionIcon
             variant="subtle"
             color="gray"
-            size="sm"
             aria-label={leftPaneOpened ? "Hide left pane" : "Show left pane"}
             title={leftPaneOpened ? "Hide left pane" : "Show left pane"}
             onClick={() => setLeftPaneOpened((v) => !v)}
@@ -1719,24 +2402,24 @@ export function App() {
             </Menu.Target>
             <Menu.Dropdown>
               <Menu.Item
-                leftSection={<IconFolderOpen size={14} stroke={1.75} />}
+                leftSection={<IconFolderPlus size={14} stroke={1.75} />}
                 onClick={() => void createNewProject()}
               >
-                New Project
+                New project
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconFolderOpen size={14} stroke={1.75} />}
                 onClick={() => setProjectPickerOpen(true)}
               >
-                Open Project…
+                Open project…
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconPencil size={14} stroke={1.75} />}
                 onClick={openRenameProject}
               >
-                Rename Project…
+                Rename project…
               </Menu.Item>
-              <Menu.Item onClick={() => void closeProject()}>Close Project</Menu.Item>
+              <Menu.Item onClick={() => void closeProject()}>Close project</Menu.Item>
               <Menu.Divider />
               <Menu.Item
                 leftSection={<IconSettings size={14} stroke={1.75} />}
@@ -1749,7 +2432,7 @@ export function App() {
                 color="red"
                 onClick={() => void removeProject(project.id)}
               >
-                Delete Project…
+                Delete project…
               </Menu.Item>
             </Menu.Dropdown>
           </Menu>
@@ -1761,38 +2444,39 @@ export function App() {
             </Menu.Target>
             <Menu.Dropdown>
               <Menu.Item
-                leftSection={<IconFileUpload size={14} stroke={1.75} />}
+                leftSection={<IconFilePlus size={14} stroke={1.75} />}
                 onClick={createAndActivateNewFlow}
               >
-                New Flow
+                New flow
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconFolderOpen size={14} stroke={1.75} />}
                 rightSection={<Text size="xs" c="dimmed">Ctrl+O</Text>}
                 onClick={() => setFlowPickerOpen(true)}
               >
-                Open Flow…
+                Open flow…
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconDeviceFloppy size={14} stroke={1.75} />}
                 rightSection={<Text size="xs" c="dimmed">Ctrl+S</Text>}
+                disabled={!isDirty}
                 onClick={() => void saveCurrentFlow()}
               >
-                Save Flow
+                Save flow
               </Menu.Item>
               <Menu.Item
                 onClick={() => {
-                  if (activeTabKey) closeFlowTab(activeTabKey);
+                  if (activeTabKey) void closeFlowTab(activeTabKey);
                 }}
               >
-                Close Flow
+                Close flow
               </Menu.Item>
               <Menu.Divider />
               <Menu.Item
                 leftSection={<IconPlayerPlayFilled size={14} />}
                 onClick={() => void execute()}
               >
-                Run Flow
+                Run flow
               </Menu.Item>
               <Menu.Item
                 disabled={!selectedNode}
@@ -1800,7 +2484,14 @@ export function App() {
                   if (selectedNode) void execute(selectedNode.id);
                 }}
               >
-                Preview Selected Node
+                Preview selected node
+              </Menu.Item>
+              <Menu.Item
+                leftSection={<IconTrash size={14} stroke={1.75} />}
+                disabled={nodes.length === 0 && edges.length === 0}
+                onClick={() => void clearGraph()}
+              >
+                Clear graph
               </Menu.Item>
               <Menu.Item
                 color="red"
@@ -1809,20 +2500,20 @@ export function App() {
                   if (savedId) void deleteFlowById(savedId);
                 }}
               >
-                Delete Flow…
+                Delete flow…
               </Menu.Item>
               <Menu.Divider />
               <Menu.Item
                 leftSection={<IconFileImport size={14} stroke={1.75} />}
                 onClick={() => importRef.current?.click()}
               >
-                Import Flow…
+                Import flow…
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconFileExport size={14} stroke={1.75} />}
                 onClick={exportFlowFile}
               >
-                Export Flow…
+                Export flow
               </Menu.Item>
               <Menu.Item
                 leftSection={<IconCode size={14} stroke={1.75} />}
@@ -1831,7 +2522,7 @@ export function App() {
                   setResultsTab("code");
                 }}
               >
-                Export Code…
+                Export code
               </Menu.Item>
             </Menu.Dropdown>
           </Menu>
@@ -1842,40 +2533,88 @@ export function App() {
           <Text size="sm" c="dimmed">
             /
           </Text>
-          <TextInput
-            aria-label="Flow name"
-            placeholder="Flow name"
-            value={flowName}
-            onChange={(e) => setFlowName(e.currentTarget.value)}
-            w={160}
-            size="xs"
-            leftSection={<IconPencil size={14} stroke={1.75} />}
-          />
+          <Tooltip label="Flow name — edit to rename" withArrow>
+            <TextInput
+              aria-label="Flow name"
+              placeholder="Flow name"
+              value={flowName}
+              onChange={(e) => setFlowName(e.currentTarget.value)}
+              w={160}
+              size="xs"
+              leftSection={<IconPencil size={14} stroke={1.75} />}
+            />
+          </Tooltip>
           {(savedId !== null || isDirty) && (
-            <Badge color={isDirty ? "yellow" : "green"} variant="light">
-              {isDirty ? "Unsaved changes" : "Saved"}
-            </Badge>
+            <Text
+              size="xs"
+              c={saveError ? "red" : "dimmed"}
+              fw={isDirty || saveError ? 600 : 400}
+              aria-live="polite"
+              style={{ whiteSpace: "nowrap" }}
+            >
+              {saveStatus}
+            </Text>
           )}
           <Group ml="auto" gap="xs" wrap="nowrap">
-            <Button
-              leftSection={<IconPlayerPlayFilled size={16} />}
-              onClick={() => void execute()}
-              loading={running}
-              disabled={!hasNodes}
+            <Group gap={2} wrap="nowrap">
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                aria-label="Undo"
+                title="Undo (Ctrl+Z)"
+                disabled={!canUndo}
+                onClick={undo}
+              >
+                <IconArrowBackUp size={16} stroke={1.75} />
+              </ActionIcon>
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                aria-label="Redo"
+                title="Redo (Ctrl+Shift+Z)"
+                disabled={!canRedo}
+                onClick={redo}
+              >
+                <IconArrowForwardUp size={16} stroke={1.75} />
+              </ActionIcon>
+            </Group>
+            <Tooltip
+              label="Add at least one node to run the flow"
+              disabled={hasNodes}
+              withArrow
             >
-              Run flow
-            </Button>
-            <Button
-              variant="default"
-              leftSection={<IconDeviceFloppy size={16} stroke={1.75} />}
-              loading={saving}
-              onClick={() => void saveCurrentFlow()}
+              <span style={{ display: "inline-flex" }}>
+                <Button
+                  leftSection={<IconPlayerPlayFilled size={16} />}
+                  onClick={() => void execute()}
+                  loading={running}
+                  disabled={!hasNodes}
+                >
+                  Run flow
+                </Button>
+              </span>
+            </Tooltip>
+            <Tooltip
+              label="No unsaved changes"
+              disabled={isDirty || saving}
+              withArrow
             >
-              Save flow
-            </Button>
+              <span style={{ display: "inline-flex" }}>
+                <Button
+                  variant={isDirty ? "light" : "default"}
+                  color={isDirty ? "blue" : undefined}
+                  leftSection={<IconDeviceFloppy size={16} stroke={1.75} />}
+                  loading={saving}
+                  disabled={!isDirty}
+                  onClick={() => void saveCurrentFlow()}
+                >
+                  Save flow
+                </Button>
+              </span>
+            </Tooltip>
             <Button
-              variant={showResults ? "filled" : "default"}
-              color={showResults ? "blue" : undefined}
+              variant={showResults ? "light" : "subtle"}
+              color="gray"
               leftSection={<IconLayoutBottombar size={16} stroke={1.75} />}
               onClick={() => setShowResults((v) => !v)}
             >
@@ -1892,125 +2631,232 @@ export function App() {
                 if (file) void importFlowFile(file);
               }}
             />
+            <input
+              ref={uploadInputRef}
+              type="file"
+              accept={UPLOAD_ACCEPT.join(",")}
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void handleDrop([file]);
+              }}
+            />
           </Group>
         </Group>
       </AppShell.Header>
 
       <AppShell.Navbar p="xs">
-        <ScrollArea h="100%">
-          <Stack gap="xs">
-            {apiOnline === false && (
-              <Alert color="yellow" variant="light" title="API server offline" p="xs">
-                <Text size="xs">
-                  Start it with <code>npm run dev</code> (both servers) or <code>npm run dev:api</code>.
-                </Text>
-              </Alert>
-            )}
+        <Stack gap="xs" h="100%" style={{ minHeight: 0 }}>
+          {apiOnline === false && (
+            <Alert color="yellow" variant="light" title="API server offline" p="xs">
+              <Text size="xs">
+                Start it with <code>npm run dev</code> (both servers) or <code>npm run dev:api</code>.
+              </Text>
+            </Alert>
+          )}
+          <Tabs
+            value={leftTab}
+            onChange={(value) => setLeftTab(value ?? "nodes")}
+            variant="default"
+            style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+          >
+            <Tabs.List grow mb="xs" style={{ flexShrink: 0 }}>
+              <Tabs.Tab value="nodes" style={{ paddingInline: 6 }}>
+                Nodes
+              </Tabs.Tab>
+              <Tabs.Tab
+                value="sources"
+                title="Uploaded files and database connections"
+                style={{ paddingInline: 6 }}
+              >
+                Sources
+              </Tabs.Tab>
+              <Tabs.Tab
+                value="params"
+                title="Flow parameters"
+                style={{ paddingInline: 6 }}
+              >
+                Parameters
+              </Tabs.Tab>
+            </Tabs.List>
 
-            <SourcesVault
-              uploads={uploads}
-              connections={connections}
-              uploading={uploading}
-              uploadError={uploadError}
-              onDropFiles={(files) => void handleDrop(files)}
-              onRejectFile={() =>
-                setUploadError("File rejected: unsupported type or over the 50 MB limit.")
-              }
-              onDeleteFile={async (fileId) => {
-                if (!project) return;
-                await deleteFileRequest(project.id, fileId);
-                setUploads((prev) => prev.filter((u) => u.fileId !== fileId));
-              }}
-              onCreateConnection={async (input) => {
-                if (!project) throw new Error("No project loaded.");
-                const created = await createConnectionRequest(project.id, input);
-                setConnections((prev) => [...prev, created]);
-              }}
-              onUpdateConnection={async (id, input) => {
-                if (!project) throw new Error("No project loaded.");
-                const updated = await updateConnectionRequest(project.id, id, input);
-                setConnections((prev) => prev.map((c) => (c.id === id ? updated : c)));
-              }}
-              onDeleteConnection={async (id) => {
-                if (!project) return;
-                await deleteConnectionRequest(project.id, id);
-                setConnections((prev) => prev.filter((c) => c.id !== id));
-              }}
-              onTestDraft={(input) => {
-                if (!project) return Promise.reject(new Error("No project loaded."));
-                return testConnectionRequest(project.id, input);
-              }}
-              onTestStored={(id) => {
-                if (!project) return Promise.reject(new Error("No project loaded."));
-                return testStoredConnectionRequest(project.id, id);
-              }}
-            />
-
-            <Divider />
-            <ParametersPanel
-              parameters={parameters}
-              usedNames={usedParameterNames}
-              onChange={setParameters}
-            />
-
-            <Divider />
-            <Text fw={600}>Add node</Text>
-            <Accordion multiple defaultValue={["io", "transform", "logic"]}>
-              {PALETTE_CATEGORIES.map((category) => (
-                <Accordion.Item key={category.id} value={category.id}>
-                  <Accordion.Control>
-                    <Group justify="space-between" pr="xs">
-                      <Text size="sm" fw={600}>
-                        {category.label}
+            <Tabs.Panel value="nodes" style={{ flex: 1, minHeight: 0 }}>
+              <Stack gap="xs" h="100%" style={{ minHeight: 0 }}>
+                <Group justify="space-between" wrap="nowrap">
+                  <Text fw={600}>Add node</Text>
+                  <Tooltip
+                    multiline
+                    maw={260}
+                    position="right"
+                    withArrow
+                    label="Click a node type to add it, or drag it onto the canvas. Drag from a node's right handle to connect. Join takes a second input on its lower-left (right) handle. Select an edge or node and press Delete to remove it."
+                  >
+                    <ActionIcon
+                      variant="subtle"
+                      color="gray"
+                      aria-label="Node palette help"
+                      title="Node palette help"
+                    >
+                      <IconInfoCircle size={16} stroke={1.75} />
+                    </ActionIcon>
+                  </Tooltip>
+                </Group>
+                <TextInput
+                  aria-label="Search nodes"
+                  placeholder="Search nodes…"
+                  leftSection={<IconSearch size={14} stroke={1.75} />}
+                  value={paletteQuery}
+                  onChange={(e) => setPaletteQuery(e.currentTarget.value)}
+                  style={{ flexShrink: 0 }}
+                />
+                <ScrollArea style={{ flex: 1, minHeight: 0 }} offsetScrollbars>
+                  <div style={{ paddingRight: 14, paddingBottom: "var(--mantine-spacing-xs)" }}>
+                    {visiblePaletteCategories.length === 0 ? (
+                      <Text size="sm" c="dimmed">
+                        No nodes match “{paletteQuery.trim()}”.
                       </Text>
-                      <Badge size="xs" variant="light" color="gray">
-                        {category.kinds.length}
-                      </Badge>
-                    </Group>
-                  </Accordion.Control>
-                  <Accordion.Panel>
-                    <Stack gap="xs">
-                      {category.kinds.map((kind) => {
-                        const disabled =
-                          (kind === "source" && uploads.length === 0) ||
-                          (kind === "excelSource" && !hasExcelUpload) ||
-                          ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0);
-                        const Icon = KIND_ICONS[kind];
-                        return (
-                          <Button
-                            key={kind}
-                            variant="light"
-                            color={KIND_META[kind].color}
-                            justify="flex-start"
-                            leftSection={<Icon size={16} stroke={1.75} />}
-                            disabled={disabled}
-                            draggable={!disabled}
-                            onDragStart={(e) => onPaletteDragStart(e, kind)}
-                            style={{ cursor: disabled ? undefined : "grab" }}
-                            onClick={() => addNode(kind)}
-                          >
-                            {KIND_META[kind].label}
-                          </Button>
-                        );
-                      })}
-                    </Stack>
-                  </Accordion.Panel>
-                </Accordion.Item>
-              ))}
-            </Accordion>
+                    ) : (
+                      <Accordion
+                        multiple
+                        value={
+                          trimmedPaletteQuery
+                            ? visiblePaletteCategories.map((category) => category.id)
+                            : paletteOpen
+                        }
+                        onChange={(value) => setPaletteOpen(value)}
+                      >
+                        {visiblePaletteCategories.map((category) => (
+                          <Accordion.Item key={category.id} value={category.id}>
+                            <Accordion.Control>
+                              <Group justify="space-between" pr="xs">
+                                <Text size="sm" fw={600}>
+                                  {category.label}
+                                </Text>
+                                <Badge size="xs" variant="light" color="gray">
+                                  {category.kinds.length}
+                                </Badge>
+                              </Group>
+                            </Accordion.Control>
+                            <Accordion.Panel>
+                              <Stack gap="xs">
+                                {category.kinds.map((kind) => {
+                                  const disabledReason =
+                                    kind === "source"
+                                      ? uploads.length === 0
+                                        ? "Upload a data file in Sources first."
+                                        : null
+                                      : kind === "excelSource"
+                                        ? !hasExcelUpload
+                                          ? "Upload an Excel (.xlsx) file in Sources first."
+                                          : null
+                                        : (kind === "dbQuery" ||
+                                              kind === "insert" ||
+                                              kind === "executeSql") &&
+                                            connections.length === 0
+                                          ? "Add a database connection in Sources first."
+                                          : null;
+                                  const Icon = KIND_ICONS[kind];
+                                  const button = (
+                                    <Button
+                                      key={kind}
+                                      variant="default"
+                                      justify="flex-start"
+                                      leftSection={
+                                        <Icon
+                                          size={16}
+                                          stroke={1.75}
+                                          style={{
+                                            color: `var(--mantine-color-${KIND_META[kind].color}-6)`,
+                                          }}
+                                        />
+                                      }
+                                      aria-disabled={disabledReason ? "true" : undefined}
+                                      draggable={!disabledReason}
+                                      onDragStart={(e) => onPaletteDragStart(e, kind)}
+                                      style={{
+                                        cursor: disabledReason ? "not-allowed" : "grab",
+                                        opacity: disabledReason ? 0.55 : 1,
+                                      }}
+                                      onClick={() => {
+                                        if (!disabledReason) addNode(kind);
+                                      }}
+                                    >
+                                      {KIND_META[kind].label}
+                                    </Button>
+                                  );
+                                  return disabledReason ? (
+                                    <Tooltip
+                                      key={kind}
+                                      label={disabledReason}
+                                      withArrow
+                                      position="right"
+                                      withinPortal
+                                    >
+                                      {button}
+                                    </Tooltip>
+                                  ) : (
+                                    button
+                                  );
+                                })}
+                              </Stack>
+                            </Accordion.Panel>
+                          </Accordion.Item>
+                        ))}
+                      </Accordion>
+                    )}
+                  </div>
+                </ScrollArea>
+              </Stack>
+            </Tabs.Panel>
 
-            <Divider />
-            <Text size="xs" c="dimmed">
-              Click a node type to add it, or drag it onto the canvas. Drag
-              from a node's right handle to connect. Join takes a second
-              input on its lower-left (right) handle. Select an edge or node
-              and press Delete to remove it.
-            </Text>
-            <Button variant="subtle" color="gray" onClick={clearGraph}>
-              Clear graph
-            </Button>
-          </Stack>
-        </ScrollArea>
+            <Tabs.Panel value="sources" style={{ flex: 1, minHeight: 0 }}>
+              <ScrollArea h="100%" offsetScrollbars>
+                <SourcesVault
+                  uploads={uploads}
+                  connections={connections}
+                  uploading={uploading}
+                  uploadError={uploadError}
+                  onDropFiles={(files) => void handleDrop(files)}
+                  onRejectFile={() =>
+                    setUploadError("File rejected: unsupported type or over the 50 MB limit.")
+                  }
+                  onDeleteFile={handleDeleteFile}
+                  onCreateConnection={async (input) => {
+                    if (!project) throw new Error("No project loaded.");
+                    const created = await createConnectionRequest(project.id, input);
+                    setConnections((prev) => [...prev, created]);
+                  }}
+                  onUpdateConnection={async (id, input) => {
+                    if (!project) throw new Error("No project loaded.");
+                    const updated = await updateConnectionRequest(project.id, id, input);
+                    setConnections((prev) => prev.map((c) => (c.id === id ? updated : c)));
+                  }}
+                  onDeleteConnection={handleDeleteConnection}
+                  onTestDraft={(input) => {
+                    if (!project) return Promise.reject(new Error("No project loaded."));
+                    return testConnectionRequest(project.id, input);
+                  }}
+                  onTestStored={(id) => {
+                    if (!project) return Promise.reject(new Error("No project loaded."));
+                    return testStoredConnectionRequest(project.id, id);
+                  }}
+                />
+              </ScrollArea>
+            </Tabs.Panel>
+
+            <Tabs.Panel value="params" style={{ flex: 1, minHeight: 0 }}>
+              <ScrollArea h="100%" offsetScrollbars>
+                <ParametersPanel
+                  parameters={parameters}
+                  usedNames={usedParameterNames}
+                  onChange={updateParameters}
+                  onRequestDelete={handleDeleteParameter}
+                />
+              </ScrollArea>
+            </Tabs.Panel>
+          </Tabs>
+        </Stack>
       </AppShell.Navbar>
 
       <AppShell.Aside p="xs">
@@ -2032,21 +2878,147 @@ export function App() {
             />
           ) : (
             <Stack gap="sm">
-              <Text fw={600}>Inspector</Text>
-              <Text size="sm" c="dimmed">
-                Select a node to edit its settings. Upload a file to create a
-                source node, add transform nodes from the palette, connect
-                them left-to-right, then Run flow.
-              </Text>
-              <Text size="xs" c="dimmed">
-                {nodes.length} nodes · {edges.length} edges
-              </Text>
+              <Text fw={600}>Flow overview</Text>
+              {nodes.length > 0 && (
+                <Stack gap={4}>
+                  <Text size="xs" fw={600} c="dimmed">
+                    NODES ({nodes.length})
+                  </Text>
+                  {nodes.map((node) => {
+                    const kind = node.data.kind;
+                    const Icon = KIND_ICONS[kind];
+                    const summary = summarizeFlowData(
+                      kind,
+                      node.data.flowData as Record<string, unknown>,
+                      uploadsById,
+                      connectionsById,
+                    );
+                    return (
+                      <UnstyledButton
+                        key={node.id}
+                        aria-label={`Select ${nodeDisplayName(node.id, nodes)}`}
+                        onClick={() => {
+                          setNodes((prev) =>
+                            prev.map((n) => ({ ...n, selected: n.id === node.id })),
+                          );
+                          setSelectedId(node.id);
+                          focusNode(node.id);
+                        }}
+                        style={{
+                          padding: "6px 8px",
+                          borderRadius: "var(--mantine-radius-sm)",
+                          border: "1px solid var(--mantine-color-default-border)",
+                        }}
+                      >
+                        <Group gap="xs" wrap="nowrap">
+                          <Icon
+                            size={16}
+                            stroke={1.75}
+                            style={{
+                              flexShrink: 0,
+                              color: `var(--mantine-color-${KIND_META[kind].color}-6)`,
+                            }}
+                          />
+                          <Stack gap={0} miw={0} flex={1}>
+                            <Text size="sm" fw={600} lineClamp={1}>
+                              {KIND_META[kind].label}
+                            </Text>
+                            <Text size="xs" c="dimmed" lineClamp={1}>
+                              {summary || "—"}
+                            </Text>
+                          </Stack>
+                        </Group>
+                      </UnstyledButton>
+                    );
+                  })}
+                </Stack>
+              )}
+              <Divider />
+              <Stack gap={4}>
+                <Group justify="space-between">
+                  <Text size="xs" c="dimmed">
+                    Nodes
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    {nodes.length}
+                  </Text>
+                </Group>
+                <Group justify="space-between">
+                  <Text size="xs" c="dimmed">
+                    Edges
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    {edges.length}
+                  </Text>
+                </Group>
+                <Group justify="space-between">
+                  <Text size="xs" c="dimmed">
+                    Parameters
+                  </Text>
+                  <Text size="xs" c="dimmed">
+                    {parameters.length}
+                  </Text>
+                </Group>
+              </Stack>
             </Stack>
           )}
         </ScrollArea>
       </AppShell.Aside>
 
       <AppShell.Main style={{ display: "flex", flexDirection: "column", height: "calc(100dvh - 44px)" }}>
+        {saveError && (
+          <Alert
+            color="red"
+            variant="light"
+            p="xs"
+            radius={0}
+            style={{ flexShrink: 0 }}
+          >
+            <Group gap="xs" justify="space-between" wrap="nowrap">
+              <Stack gap={2} miw={0}>
+                <Text size="sm">Save failed — {plainErrorMessage(saveError)}</Text>
+                <details>
+                  <summary
+                    style={{
+                      cursor: "pointer",
+                      fontSize: "var(--mantine-font-size-xs)",
+                      color: "var(--mantine-color-dimmed)",
+                    }}
+                  >
+                    Technical details
+                  </summary>
+                  <Text
+                    size="xs"
+                    component="pre"
+                    style={{ whiteSpace: "pre-wrap", margin: "4px 0 0" }}
+                  >
+                    {saveError}
+                  </Text>
+                </details>
+              </Stack>
+              <Group gap={4} wrap="nowrap">
+                <Button
+                  size="xs"
+                  variant="subtle"
+                  color="red"
+                  loading={saving}
+                  onClick={() => void saveCurrentFlow()}
+                >
+                  Retry
+                </Button>
+                <ActionIcon
+                  variant="subtle"
+                  color="red"
+                  aria-label="Dismiss save error"
+                  title="Dismiss save error"
+                  onClick={() => setSaveError(null)}
+                >
+                  <IconX size={14} />
+                </ActionIcon>
+              </Group>
+            </Group>
+          </Alert>
+        )}
         <Group
           gap="xs"
           wrap="nowrap"
@@ -2062,7 +3034,7 @@ export function App() {
             onChange={(key) => {
               if (key) switchFlowTab(key);
             }}
-            variant="pills"
+            variant="default"
             style={{ flex: 1, minWidth: 0 }}
           >
             <Scroller>
@@ -2071,61 +3043,37 @@ export function App() {
                   const active = tab.key === activeTabKey;
                   const name = active ? flowName : tab.name;
                   const dirty = active ? isDirty : tab.dirty;
+                  const displayName = name || "Untitled flow";
                   return (
-                    <Tabs.Tab
-                      key={tab.key}
-                      value={tab.key}
-                      rightSection={
-                        <Group gap={4} wrap="nowrap" component="span">
-                          {dirty && (
+                    <Group key={tab.key} gap={2} wrap="nowrap" style={{ flexShrink: 0 }}>
+                      <Tabs.Tab
+                        value={tab.key}
+                        rightSection={
+                          dirty ? (
                             <span
-                              aria-label="Unsaved changes"
                               style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: "50%",
-                                background: "var(--mantine-color-yellow-6)",
-                                display: "inline-block",
+                                fontSize: "var(--mantine-font-size-xs)",
+                                fontWeight: 500,
+                                marginInlineStart: 2,
                               }}
-                            />
-                          )}
-                          <span
-                            role="button"
-                            tabIndex={-1}
-                            aria-label={`Close ${name || "Untitled flow"}`}
-                            title="Close flow"
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              width: 14,
-                              height: 14,
-                              borderRadius: 3,
-                              cursor: "pointer",
-                              lineHeight: 1,
-                              opacity: 0.6,
-                            }}
-                            onMouseEnter={(e) => {
-                              e.currentTarget.style.opacity = "1";
-                              e.currentTarget.style.background =
-                                "var(--mantine-color-default-hover)";
-                            }}
-                            onMouseLeave={(e) => {
-                              e.currentTarget.style.opacity = "0.6";
-                              e.currentTarget.style.background = "transparent";
-                            }}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              closeFlowTab(tab.key);
-                            }}
-                          >
-                            <IconX size={11} stroke={2} />
-                          </span>
-                        </Group>
-                      }
-                    >
-                      {name || "Untitled flow"}
-                    </Tabs.Tab>
+                            >
+                              Unsaved
+                            </span>
+                          ) : undefined
+                        }
+                      >
+                        {displayName}
+                      </Tabs.Tab>
+                      <ActionIcon
+                        variant="subtle"
+                        color="gray"
+                        aria-label={`Close ${displayName}`}
+                        title={`Close ${displayName}`}
+                        onClick={() => void closeFlowTab(tab.key)}
+                      >
+                        <IconX size={14} stroke={1.75} />
+                      </ActionIcon>
+                    </Group>
                   );
                 })}
               </Tabs.List>
@@ -2138,12 +3086,13 @@ export function App() {
 
         <Splitter
           orientation="vertical"
-          splitterRef={splitterRef}
+          sizes={splitterSizes}
           style={{ flex: 1, minHeight: 0 }}
           step="10px"
           shiftStep="50px"
           handleColor="gray.3"
           onSizeChange={(sizes) => {
+            setSplitterSizes(sizes);
             const height = resultsHeightFromSizes(sizes);
             if (height === null) return;
             resultsHeightRef.current = height;
@@ -2163,9 +3112,6 @@ export function App() {
               resultsHeightPersistTimerRef.current = null;
             }
             persistResultsHeight(resultsHeightRef.current);
-          }}
-          onCollapseChange={(panelIndex, collapsed) => {
-            if (panelIndex === 1) setShowResults(!collapsed);
           }}
           getHandleProps={() => ({
             "aria-label": "Resize results panel",
@@ -2187,9 +3133,11 @@ export function App() {
               <ReactFlow
                 nodes={nodes}
                 edges={edges}
-                onNodesChange={onNodesChange}
-                onEdgesChange={onEdgesChange}
+                onNodesChange={handleNodesChange}
+                onEdgesChange={handleEdgesChange}
                 onConnect={onConnect}
+                onConnectEnd={onConnectEnd}
+                onNodeDragStart={handleNodeDragStart}
                 isValidConnection={isValidConnection}
                 onSelectionChange={({ nodes: selected }) =>
                   setSelectedId(selected[0]?.id ?? null)
@@ -2206,21 +3154,95 @@ export function App() {
                 <Background />
                 <Controls />
               </ReactFlow>
-              {nodes.length <= 1 && (
+              {nodes.length === 0 && (
                 <div
                   style={{
                     position: "absolute",
-                    left: "50%",
-                    top: 24,
-                    transform: "translateX(-50%)",
+                    inset: 0,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    padding: "var(--mantine-spacing-lg)",
                     pointerEvents: "none",
                   }}
                 >
-                  <Text c="dimmed" ta="center">
-                    Drag a node from the palette to get started — upload a
-                    file to create a wired source node.
-                  </Text>
+                  <Stack
+                    align="center"
+                    gap="xs"
+                    maw={340}
+                    p="lg"
+                    style={{
+                      pointerEvents: "auto",
+                      textAlign: "center",
+                      background: "var(--mantine-color-body)",
+                      border: "1px solid var(--mantine-color-default-border)",
+                      borderRadius: "var(--mantine-radius-md)",
+                    }}
+                  >
+                    <Text fw={600}>Upload a data file to begin</Text>
+                    <Text size="sm" c="dimmed">
+                      or choose a node type in the Nodes panel to start from scratch.
+                    </Text>
+                    <Button
+                      variant="light"
+                      leftSection={<IconFileUpload size={16} stroke={1.75} />}
+                      loading={uploading}
+                      onClick={() => uploadInputRef.current?.click()}
+                    >
+                      Upload data file
+                    </Button>
+                  </Stack>
                 </div>
+              )}
+              <div
+                role="group"
+                aria-label="Port type legend"
+                style={{
+                  position: "absolute",
+                  right: 12,
+                  bottom: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  padding: "4px 8px",
+                  borderRadius: "var(--mantine-radius-sm)",
+                  border: "1px solid var(--mantine-color-default-border)",
+                  background: "var(--mantine-color-body)",
+                  pointerEvents: "none",
+                  zIndex: 3,
+                }}
+              >
+                {(Object.keys(PORT_TYPE_META) as Array<keyof typeof PORT_TYPE_META>).map(
+                  (type) => (
+                    <Group key={type} gap={4} wrap="nowrap">
+                      <PortGlyph type={type} size={12} withIcon={false} />
+                      <Text size="xs" c="dimmed">
+                        {PORT_TYPE_META[type].label}
+                      </Text>
+                    </Group>
+                  ),
+                )}
+              </div>
+              {connectionNotice && (
+                <Alert
+                  color="yellow"
+                  variant="light"
+                  p="xs"
+                  withCloseButton
+                  closeButtonLabel="Dismiss connection message"
+                  onClose={() => setConnectionNotice(null)}
+                  style={{
+                    position: "absolute",
+                    top: 12,
+                    left: "50%",
+                    transform: "translateX(-50%)",
+                    width: "min(440px, calc(100% - 24px))",
+                    zIndex: 6,
+                    pointerEvents: "auto",
+                  }}
+                >
+                  <Text size="sm">{connectionNotice}</Text>
+                </Alert>
               )}
             </div>
           </Splitter.Pane>
@@ -2244,7 +3266,12 @@ export function App() {
                 <Tabs.Tab value="errors">Errors</Tabs.Tab>
                 {lastRun && (
                   <Badge variant="light" ml="sm" my="auto">
-                    node: {lastRun.previewedNodeId} · {lastRun.timingMs} ms
+                    {nodeDisplayName(lastRun.previewedNodeId, nodes)} · {lastRun.timingMs} ms
+                  </Badge>
+                )}
+                {resultsStale && (
+                  <Badge color="yellow" variant="light" ml="sm" my="auto">
+                    Stale
                   </Badge>
                 )}
               </Tabs.List>
@@ -2252,20 +3279,59 @@ export function App() {
               <Tabs.Panel value="preview" style={{ flex: 1, minHeight: 0 }}>
                 <Stack h="100%" gap={0}>
                   {lastRun ? (
-                    <div
-                      style={{
-                        flex: 1,
-                        minHeight: 0,
-                        overflow: "hidden",
-                        padding: "var(--mantine-spacing-sm)",
-                      }}
-                    >
-                      <ResultPreview
-                        payload={lastRun.preview}
-                        exporting={exporting}
-                        onExport={(format) => void downloadResult(format)}
-                      />
-                    </div>
+                    <>
+                      {(resultsStale || lastRun.truncated) && (
+                        <Stack gap={4} px="sm" pt="xs" style={{ flexShrink: 0 }}>
+                          {resultsStale && (
+                            <Alert color="yellow" variant="light" p="xs">
+                              <Text size="xs">
+                                Results are stale — the flow changed since this run. Rerun to
+                                refresh; export is disabled until then.
+                              </Text>
+                            </Alert>
+                          )}
+                          {lastRun.truncated && (
+                            <Alert color="blue" variant="light" p="xs">
+                              <Group gap="xs" justify="space-between" wrap="nowrap">
+                                <Text size="xs">
+                                  Showing the first{" "}
+                                  {lastRun.preview.rows.length.toLocaleString()}
+                                  {lastRun.totalRows !== undefined
+                                    ? ` of ${lastRun.totalRows.toLocaleString()}`
+                                    : ""}{" "}
+                                  rows — preview is capped at{" "}
+                                  {effectivePreviewLimit.toLocaleString()} rows. Export
+                                  downloads the full result.
+                                </Text>
+                                <Button
+                                  size="xs"
+                                  variant="subtle"
+                                  style={{ flexShrink: 0 }}
+                                  onClick={() => setSettingsOpen(true)}
+                                >
+                                  Change limit
+                                </Button>
+                              </Group>
+                            </Alert>
+                          )}
+                        </Stack>
+                      )}
+                      <div
+                        style={{
+                          flex: 1,
+                          minHeight: 0,
+                          overflow: "hidden",
+                          padding: "var(--mantine-spacing-sm)",
+                        }}
+                      >
+                        <ResultPreview
+                          payload={lastRun.preview}
+                          exporting={exporting}
+                          stale={resultsStale}
+                          onExport={(format) => void downloadResult(format)}
+                        />
+                      </div>
+                    </>
                   ) : (
                     <Text p="md" c="dimmed">
                       Run the flow (or preview a node) to see its result here.
@@ -2282,20 +3348,30 @@ export function App() {
                 <ScrollArea h="100%" p="sm">
                   {lastRun ? (
                     <Stack gap="xs">
-                      {Object.entries(lastRun.nodeSchemas).map(([nodeId, schema]) => (
-                        <Group key={nodeId} gap="xs" align="flex-start">
-                          <Text size="sm" fw={600} w={110}>
-                            {nodeId}
+                      {resultsStale && (
+                        <Alert color="yellow" variant="light" p="xs">
+                          <Text size="xs">
+                            Schema results are stale — the flow changed since this run. Rerun
+                            to refresh.
                           </Text>
-                          <Group gap={4}>
-                            {schema.map((c) => (
-                              <Badge key={c.name} size="xs" variant="light" color="gray">
-                                {c.name}: {c.dtype}
-                              </Badge>
-                            ))}
+                        </Alert>
+                      )}
+                      <Stack gap="xs" style={{ opacity: resultsStale ? 0.55 : 1 }}>
+                        {Object.entries(lastRun.nodeSchemas).map(([nodeId, schema]) => (
+                          <Group key={nodeId} gap="xs" align="flex-start">
+                            <Text size="sm" fw={600} w={110}>
+                              {nodeDisplayName(nodeId, nodes)}
+                            </Text>
+                            <Group gap={4}>
+                              {schema.map((c) => (
+                                <Badge key={c.name} size="xs" variant="light" color="gray">
+                                  {c.name}: {c.dtype}
+                                </Badge>
+                              ))}
+                            </Group>
                           </Group>
-                        </Group>
-                      ))}
+                        ))}
+                      </Stack>
                     </Stack>
                   ) : (
                     <Text c="dimmed">Node schemas appear here after a run.</Text>
@@ -2305,13 +3381,29 @@ export function App() {
 
               <Tabs.Panel value="errors" style={{ flex: 1, minHeight: 0 }}>
                 <ScrollArea h="100%" p="sm">
-                  {runError ? (
-                    <Alert
-                      color="red"
-                      variant="light"
-                      title={runError.nodeId ? `Error at node ${runError.nodeId}` : "Run failed"}
-                    >
-                      {runError.message}
+                  {runError && runErrorSummary ? (
+                    <Alert color="red" variant="light" title={runErrorSummary.title}>
+                      <Stack gap="xs">
+                        <Text size="sm">{runErrorSummary.next}</Text>
+                        <details>
+                          <summary
+                            style={{
+                              cursor: "pointer",
+                              fontSize: "var(--mantine-font-size-xs)",
+                              color: "var(--mantine-color-dimmed)",
+                            }}
+                          >
+                            Technical details
+                          </summary>
+                          <Text
+                            size="xs"
+                            component="pre"
+                            style={{ whiteSpace: "pre-wrap", margin: "4px 0 0" }}
+                          >
+                            {runErrorSummary.raw}
+                          </Text>
+                        </details>
+                      </Stack>
                     </Alert>
                   ) : (
                     <Text c="dimmed">No errors. Validation and execution errors appear here.</Text>
@@ -2335,7 +3427,7 @@ export function App() {
         onClose={() => setProjectPickerOpen(false)}
         projects={projects}
         apiOnline={apiOnline}
-        error={projectError}
+        error={projectError ? plainErrorMessage(projectError) : null}
         creating={creatingProject}
         closable
         onCreate={() => void createNewProject()}
@@ -2352,11 +3444,16 @@ export function App() {
         onDelete={(id) => void deleteFlowById(id)}
       />
 
+      {confirmDialog}
+
+      {newProjectDialog}
+
       <Modal
         opened={renameProjectOpen}
         onClose={() => setRenameProjectOpen(false)}
         title="Rename project"
         centered
+        closeButtonProps={{ "aria-label": "Close" }}
       >
         <Stack gap="sm">
           <TextInput
@@ -2364,7 +3461,7 @@ export function App() {
             placeholder="Untitled project"
             value={renameProjectDraft}
             onChange={(e) => setRenameProjectDraft(e.currentTarget.value)}
-            error={renameProjectError}
+            error={renameProjectError ? plainErrorMessage(renameProjectError) : null}
             onKeyDown={(e) => {
               if (e.key === "Enter") void submitRenameProject();
             }}

@@ -1,5 +1,16 @@
-import { Button, Group, Modal, ScrollArea, Stack, Text } from "@mantine/core";
-import { IconFileUpload } from "@tabler/icons-react";
+import {
+  ActionIcon,
+  Button,
+  Group,
+  Modal,
+  ScrollArea,
+  Stack,
+  Text,
+  TextInput,
+  UnstyledButton,
+} from "@mantine/core";
+import { IconFilePlus, IconSearch, IconTrash } from "@tabler/icons-react";
+import { useState } from "react";
 
 interface FlowPickerDialogProps {
   opened: boolean;
@@ -19,18 +30,38 @@ export function FlowPickerDialog({
   onOpen,
   onDelete,
 }: FlowPickerDialogProps) {
+  const [query, setQuery] = useState("");
+  const trimmedQuery = query.trim().toLowerCase();
+  const visibleFlows = trimmedQuery
+    ? flows.filter((flow) => flow.name.toLowerCase().includes(trimmedQuery))
+    : flows;
+
   return (
-    <Modal opened={opened} onClose={onClose} title="Open flow" centered size="lg">
+    <Modal
+      opened={opened}
+      onClose={onClose}
+      title="Open flow"
+      centered
+      size="lg"
+      closeButtonProps={{ "aria-label": "Close" }}
+    >
       <Stack gap="md">
         <Group justify="space-between" wrap="nowrap">
           <Text fw={600}>Saved flows</Text>
-          <Button
-            leftSection={<IconFileUpload size={16} stroke={1.75} />}
-            onClick={onNew}
-          >
+          <Button leftSection={<IconFilePlus size={16} stroke={1.75} />} onClick={onNew}>
             New flow
           </Button>
         </Group>
+
+        {flows.length > 0 && (
+          <TextInput
+            aria-label="Search saved flows"
+            placeholder="Search saved flows…"
+            leftSection={<IconSearch size={14} stroke={1.75} />}
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+          />
+        )}
 
         <ScrollArea.Autosize mah="50vh" type="auto">
           <Stack gap="xs">
@@ -38,8 +69,12 @@ export function FlowPickerDialog({
               <Text size="sm" c="dimmed">
                 No saved flows in this project yet.
               </Text>
+            ) : visibleFlows.length === 0 ? (
+              <Text size="sm" c="dimmed">
+                No flows match “{query.trim()}”.
+              </Text>
             ) : (
-              flows.map((flow) => (
+              visibleFlows.map((flow) => (
                 <div
                   key={flow.id}
                   style={{
@@ -49,30 +84,40 @@ export function FlowPickerDialog({
                   }}
                 >
                   <Group justify="space-between" wrap="nowrap">
-                    <Stack
-                      gap={0}
-                      style={{ minWidth: 0, cursor: "pointer" }}
+                    <UnstyledButton
+                      aria-label={`Open flow ${flow.name}`}
+                      title={`Open flow ${flow.name}`}
                       onClick={() => onOpen(flow.id)}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        textAlign: "left",
+                        borderRadius: "var(--mantine-radius-xs)",
+                        paddingBlock: 2,
+                      }}
                     >
-                      <Text fw={600} truncate>
-                        {flow.name}
-                      </Text>
-                      <Text size="xs" c="dimmed">
-                        Updated {new Date(flow.updatedAt).toLocaleString()}
-                      </Text>
-                    </Stack>
+                      <Stack gap={0} style={{ minWidth: 0 }}>
+                        <Text fw={600} truncate>
+                          {flow.name}
+                        </Text>
+                        <Text size="xs" c="dimmed">
+                          Updated {new Date(flow.updatedAt).toLocaleString()}
+                        </Text>
+                      </Stack>
+                    </UnstyledButton>
                     <Group gap="xs" wrap="nowrap">
                       <Button size="xs" variant="light" onClick={() => onOpen(flow.id)}>
                         Open
                       </Button>
-                      <Button
-                        size="xs"
+                      <ActionIcon
                         variant="subtle"
                         color="red"
+                        aria-label={`Delete flow ${flow.name}`}
+                        title="Delete flow"
                         onClick={() => onDelete(flow.id)}
                       >
-                        Delete
-                      </Button>
+                        <IconTrash size={16} stroke={1.75} />
+                      </ActionIcon>
                     </Group>
                   </Group>
                 </div>

@@ -1,21 +1,15 @@
 import { Badge, Group, Text } from "@mantine/core";
 import { Handle, Position } from "@xyflow/react";
 import type { NodeProps } from "@xyflow/react";
+import type { CSSProperties } from "react";
 import { Icon123, IconArrowRight, IconChartLine, IconTable } from "@tabler/icons-react";
 import type { TablerIcon } from "@tabler/icons-react";
 import { PORTS } from "@polar-sextant/flow";
 import type { FileInfo, PortDef, PortType } from "@polar-sextant/flow";
 import type { GraphNode } from "./flowGraph";
-import { KIND_META, summarizeFlowData } from "./flowGraph";
+import { KIND_META, PORT_TYPE_META, summarizeFlowData } from "./flowGraph";
 
 const EMPTY_UPLOADS = new Map<string, FileInfo>();
-
-const PORT_COLORS: Record<PortType, string> = {
-  table: "#228be6",
-  series: "#7048e8",
-  scalar: "#f08c00",
-  void: "#2f9e44",
-};
 
 const PORT_ICONS: Record<PortType, TablerIcon> = {
   table: IconTable,
@@ -24,30 +18,75 @@ const PORT_ICONS: Record<PortType, TablerIcon> = {
   void: IconArrowRight,
 };
 
+/** Distinct port silhouettes: square table, hexagonal series, diamond scalar, circular dependency. */
+const PORT_SHAPES: Record<PortType, CSSProperties> = {
+  table: { borderRadius: 4 },
+  series: {
+    clipPath: "polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%)",
+  },
+  scalar: { borderRadius: 2, transform: "rotate(45deg)" },
+  void: { borderRadius: "50%" },
+};
+
+/** Colored + shaped port token, reused by canvas handles and the port legend. */
+export function PortGlyph({
+  type,
+  size = 18,
+  inactive = false,
+  withIcon = true,
+}: {
+  type: PortType;
+  size?: number;
+  inactive?: boolean;
+  withIcon?: boolean;
+}) {
+  const meta = PORT_TYPE_META[type];
+  const Icon = PORT_ICONS[type];
+  const shapeSize = type === "scalar" ? Math.round(size * 0.78) : size;
+  const shapeStyle: CSSProperties = {
+    width: shapeSize,
+    height: shapeSize,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    background: inactive ? "var(--mantine-color-body)" : meta.color,
+    color: inactive ? "var(--mantine-color-gray-5)" : "#fff",
+    boxShadow: inactive ? "inset 0 0 0 2px var(--mantine-color-gray-5)" : undefined,
+    ...PORT_SHAPES[type],
+  };
+  return (
+    <span
+      aria-hidden="true"
+      style={{
+        width: size,
+        height: size,
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        pointerEvents: "none",
+      }}
+    >
+      <span style={shapeStyle}>
+        {withIcon && (
+          <span
+            style={{
+              display: "inline-flex",
+              transform: type === "scalar" ? "rotate(-45deg)" : undefined,
+            }}
+          >
+            <Icon size={Math.max(8, Math.round(size * 0.58))} stroke={2.25} />
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
+
 function stackedTop(index: number, count: number): string {
   if (count <= 1) return "50%";
   if (count === 2) return index === 0 ? "35%" : "75%";
   return `${20 + index * (60 / (count - 1))}%`;
-}
-
-function handleStyle(
-  port: PortDef,
-  top: string,
-  voidActive?: boolean,
-): React.CSSProperties {
-  const inactiveVoid = port.type === "void" && voidActive === false;
-  return {
-    top,
-    width: 18,
-    height: 18,
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: "50%",
-    background: inactiveVoid ? "var(--mantine-color-body)" : PORT_COLORS[port.type],
-    border: `2px solid ${inactiveVoid ? "var(--mantine-color-gray-5)" : "var(--mantine-color-body)"}`,
-    color: inactiveVoid ? "var(--mantine-color-gray-5)" : "#fff",
-  };
 }
 
 function PortHandle({
@@ -62,21 +101,36 @@ function PortHandle({
   /** Last-run dependency signal for this port (void ports only). */
   voidActive?: boolean;
 }) {
-  const Icon = PORT_ICONS[port.type];
-  const title =
+  const typeMeta = PORT_TYPE_META[port.type];
+  const portName = port.id === "main" || port.id === "out" ? "" : ` (${port.id})`;
+  const status =
     port.type === "void" && voidActive !== undefined
-      ? `${port.id}: ${port.type} (${voidActive ? "active" : "inactive"})`
-      : `${port.id}: ${port.type}`;
+      ? ` — ${voidActive ? "active" : "inactive"}`
+      : "";
+  const label = `${typeMeta.label} ${side}${portName}${status}`;
   return (
     <Handle
       type={side === "input" ? "target" : "source"}
       position={side === "input" ? Position.Left : Position.Right}
       id={port.id}
       isConnectable
-      title={title}
-      style={handleStyle(port, top, voidActive)}
+      title={label}
+      aria-label={label}
+      style={{
+        top,
+        width: 24,
+        height: 24,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 0,
+        borderRadius: 0,
+        background: "transparent",
+        border: "none",
+        color: "inherit",
+      }}
     >
-      <Icon size={11} stroke={2.5} />
+      <PortGlyph type={port.type} size={18} inactive={port.type === "void" && voidActive === false} />
     </Handle>
   );
 }

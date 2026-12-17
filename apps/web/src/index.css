@@ -4,6 +4,59 @@ body {
   min-width: 1024px;
 }
 
+/* Secondary text and placeholders need AA contrast in both schemes; the
+   default light dimmed gray only reaches 3.8:1 on white. */
+html:root[data-mantine-color-scheme="light"] {
+  --mantine-color-dimmed: var(--mantine-color-gray-7);
+  --mantine-color-placeholder: var(--mantine-color-gray-7);
+}
+
+html:root[data-mantine-color-scheme="dark"] {
+  --mantine-color-placeholder: var(--mantine-color-dark-2);
+}
+
+/* Keep Mantine's built-in helper/error copy at the 11px metadata floor. */
+.mantine-InputWrapper-description,
+.mantine-InputWrapper-error,
+.mantine-InputWrapper-success {
+  font-size: 11px;
+}
+
+/* Badge labels were 9–10px; lift them to the 11px metadata floor. */
+html .mantine-Badge-root {
+  --badge-fz-xs: 11px;
+  --badge-fz-sm: 11px;
+  --badge-fz-md: 11px;
+  --badge-fz-lg: 11px;
+  --badge-fz-xl: 11px;
+}
+
+/* DataGrid's compact toolbar/footer controls resolve to 22px; keep them at
+   the 24px hit-target floor without growing the grid rows. */
+html .mantine-DataGrid-root {
+  --dg-footer-control-height: 24px;
+  --dg-toolbar-control-height: 24px;
+}
+
+html .mantine-DataGrid-headerCell {
+  min-height: 24px;
+  align-items: center;
+}
+
+/* Keep all toolbar controls on one row at the 1024px canvas minimum. */
+html .mantine-DataGrid-root .mantine-DataGrid-globalFilter {
+  flex-basis: 10rem;
+}
+
+/* Text controls otherwise signal focus with only a 1px border swap. */
+input:not([type="hidden"]):focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[contenteditable="true"]:focus-visible {
+  outline: 2px solid var(--mantine-color-focus-ring);
+  outline-offset: 1px;
+}
+
 /* Slim scrollbars to match the compact density. */
 *::-webkit-scrollbar {
   width: 8px;

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import {
   ActionIcon,
   Alert,
   Autocomplete,
   Button,
+  Divider,
   Group,
   Loader,
   MultiSelect,
@@ -36,7 +38,12 @@ import { IconRefresh } from "@tabler/icons-react";
 import { InsertTableSchema } from "@polar-sextant/flow";
 import { fetchConnectionColumns, fetchConnectionTables } from "./api";
 import type { GraphNode } from "./flowGraph";
-import { KIND_META, connectionDetail, connectionKindLabel } from "./flowGraph";
+import {
+  KIND_META,
+  connectionDetail,
+  connectionKindLabel,
+  nodeDisplayName,
+} from "./flowGraph";
 
 export interface NodeInspectorProps {
   projectId: string;
@@ -57,17 +64,52 @@ export interface NodeInspectorProps {
 
 type DataOf<K extends FlowNode["type"]> = Extract<FlowNode, { type: K }>["data"];
 
-function ApplyButton({ onClick }: { onClick: () => void }) {
-  return (
-    <Button fullWidth onClick={onClick}>
-      Apply settings
-    </Button>
-  );
+/**
+ * Local editable buffer that commits every change immediately via `onApply`.
+ * The buffer preserves transient text states (e.g. a trailing comma while
+ * typing a list); it only re-syncs from props when the node data changed
+ * externally (undo/redo, preview reset) rather than from our own apply.
+ */
+function useAutoAppliedState<T>(
+  initial: T,
+  toData: (draft: T) => Record<string, unknown>,
+  onApply: (data: Record<string, unknown>) => void,
+) {
+  const [draft, setDraft] = useState<T>(initial);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const initialJsonRef = useRef(JSON.stringify(initial));
+  const committedJsonRef = useRef<string | null>(null);
+  useEffect(() => {
+    const incoming = JSON.stringify(initial);
+    if (incoming === initialJsonRef.current) return;
+    initialJsonRef.current = incoming;
+    if (incoming !== committedJsonRef.current) {
+      draftRef.current = initial;
+      setDraft(initial);
+    }
+  }, [initial]);
+  const update = (next: T | ((prev: T) => T)) => {
+    const value =
+      typeof next === "function" ? (next as (prev: T) => T)(draftRef.current) : next;
+    draftRef.current = value;
+    setDraft(value);
+    const data = toData(value);
+    committedJsonRef.current = JSON.stringify(data);
+    onApply(data);
+  };
+  return [draft, update] as const;
 }
 
 function RemoveButton({ onClick, label }: { onClick: () => void; label: string }) {
   return (
-    <ActionIcon variant="light" color="red" onClick={onClick} aria-label={label}>
+    <ActionIcon
+      variant="light"
+      color="red"
+      onClick={onClick}
+      aria-label={label}
+      title={label}
+    >
       ✕
     </ActionIcon>
   );
@@ -94,17 +136,24 @@ function ColumnPicker({
   options,
   label,
   placeholder,
+  ariaLabel,
+  style,
 }: {
   value: string;
   onChange: (value: string) => void;
   options: string[];
   label?: string;
   placeholder?: string;
+  ariaLabel?: string;
+  style?: CSSProperties;
 }) {
+  const accessibleName = ariaLabel ?? label ?? placeholder ?? "Column";
   if (options.length === 0) {
     return (
       <TextInput
+        style={style}
         label={label}
+        aria-label={accessibleName}
         placeholder={placeholder ?? "column"}
         value={value}
         onChange={(e) => onChange(e.currentTarget.value)}
@@ -113,7 +162,9 @@ function ColumnPicker({
   }
   return (
     <Select
+      style={style}
       label={label}
+      aria-label={accessibleName}
       placeholder={placeholder ?? "column"}
       searchable
       data={options}
@@ -298,7 +349,7 @@ function ConditionsEditor({
     onChange(drafts.map((c, i) => (i === index ? { ...c, ...patch } : c)));
 
   return (
-    <Stack gap="sm">
+    <Stack gap="xs">
       {drafts.map((condition, i) => {
         const allowedOps = opsForColumn(inputSchema, condition.column);
         const effectiveOp =
@@ -309,98 +360,143 @@ function ConditionsEditor({
           condition.source !== "param" ||
           condition.paramName === "" ||
           compatible.some((p) => p.name === condition.paramName);
+        const conditionNumber = i + 1;
         return (
-          <Stack key={i} gap={4}>
-            <Group gap="xs" align="flex-end" wrap="nowrap">
-              <ColumnPicker
-                value={condition.column}
-                options={columnNames}
-                onChange={(v) => {
-                  const allowed = opsForColumn(inputSchema, v);
-                  update(i, {
-                    column: v,
-                    op: allowed === null || allowed.includes(condition.op) ? condition.op : "eq",
-                  });
-                }}
-              />
-              <Select
-                w={130}
-                aria-label="Operator"
-                data={
-                  allowedOps ? OP_OPTIONS.filter((o) => allowedOps.includes(o.value)) : OP_OPTIONS
-                }
-                value={effectiveOp}
-                onChange={(v) => {
-                  const op = (v as FilterOp) ?? "eq";
-                  const fits =
-                    condition.source !== "param" ||
-                    compatibleParameters(parameters, op).some(
-                      (p) => p.name === condition.paramName,
-                    );
-                  update(i, { op, ...(fits ? {} : { paramName: "" }) });
-                }}
-              />
-              <RemoveButton
-                label="Remove condition"
-                onClick={() => onChange(drafts.filter((_, j) => j !== i))}
-              />
-            </Group>
-            {!noValue && (
+          <Stack key={i} gap={6}>
+            {i > 0 && (
+              <Group gap="xs" wrap="nowrap" aria-hidden="true">
+                <Divider style={{ flex: 1 }} />
+                <Text size="xs" fw={600} c="dimmed">
+                  AND
+                </Text>
+                <Divider style={{ flex: 1 }} />
+              </Group>
+            )}
+            <Stack
+              gap="xs"
+              p="xs"
+              role="group"
+              aria-label={`Condition ${conditionNumber}${
+                i > 0 ? ", combined with previous condition using AND" : ""
+              }`}
+              style={{
+                border: "1px solid var(--mantine-color-default-border)",
+                borderRadius: "var(--mantine-radius-sm)",
+              }}
+            >
+              <Group justify="space-between" align="center" wrap="nowrap">
+                <Text size="xs" fw={600} c="dimmed">
+                  Condition {conditionNumber}
+                </Text>
+                <RemoveButton
+                  label={`Remove condition ${conditionNumber}`}
+                  onClick={() => onChange(drafts.filter((_, j) => j !== i))}
+                />
+              </Group>
               <Group gap="xs" align="flex-end" wrap="nowrap">
-                <Select
-                  w={105}
-                  aria-label="Value source"
-                  data={[
-                    { value: "literal", label: "Literal" },
-                    { value: "param", label: "Parameter" },
-                  ]}
-                  value={condition.source}
+                <ColumnPicker
+                  label="Column"
+                  ariaLabel={`Condition ${conditionNumber} column`}
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={condition.column}
+                  options={columnNames}
                   onChange={(v) => {
-                    const source = (v as ConditionDraft["source"]) ?? "literal";
+                    const allowed = opsForColumn(inputSchema, v);
                     update(i, {
-                      source,
-                      paramName:
-                        source === "param" && !paramStillCompatible
-                          ? (compatible[0]?.name ?? "")
-                          : condition.paramName,
+                      column: v,
+                      op:
+                        allowed === null || allowed.includes(condition.op)
+                          ? condition.op
+                          : "eq",
                     });
                   }}
                 />
-                {condition.source === "param" ? (
-                  compatible.length > 0 ? (
-                    <Select
-                      style={{ flex: 1 }}
-                      aria-label="Parameter"
-                      searchable
-                      placeholder="Pick a parameter"
-                      data={compatible.map((p) => ({
-                        value: p.name,
-                        label: `$${p.name} · ${p.type}`,
-                      }))}
-                      value={condition.paramName || null}
-                      onChange={(v) => update(i, { paramName: v ?? "" })}
-                    />
-                  ) : (
-                    <Text size="xs" c="dimmed" style={{ flex: 1 }}>
-                      {parameters.length === 0
-                        ? "No parameters defined — add one in the Parameters panel."
-                        : `No ${effectiveOp === "in" ? "list" : effectiveOp === "contains" || STRING_ONLY_OPS.has(effectiveOp) ? "string" : "scalar"} parameter available for this operator.`}
-                    </Text>
-                  )
-                ) : (
-                  <TextInput
-                    style={{ flex: 1 }}
-                    aria-label="Value"
-                    placeholder={effectiveOp === "in" ? "a, b, c" : "value"}
-                    value={condition.valueText}
-                    onChange={(e) => update(i, { valueText: e.currentTarget.value })}
-                  />
-                )}
+                <Select
+                  label="Operator"
+                  aria-label={`Condition ${conditionNumber} operator`}
+                  w={130}
+                  data={
+                    allowedOps
+                      ? OP_OPTIONS.filter((o) => allowedOps.includes(o.value))
+                      : OP_OPTIONS
+                  }
+                  value={effectiveOp}
+                  onChange={(v) => {
+                    const op = (v as FilterOp) ?? "eq";
+                    const fits =
+                      condition.source !== "param" ||
+                      compatibleParameters(parameters, op).some(
+                        (p) => p.name === condition.paramName,
+                      );
+                    update(i, { op, ...(fits ? {} : { paramName: "" }) });
+                  }}
+                />
               </Group>
-            )}
+              {!noValue && (
+                <Group gap="xs" align="flex-end" wrap="nowrap">
+                  <Select
+                    label="Value source"
+                    aria-label={`Condition ${conditionNumber} value source`}
+                    w={105}
+                    data={[
+                      { value: "literal", label: "Literal" },
+                      { value: "param", label: "Parameter" },
+                    ]}
+                    value={condition.source}
+                    onChange={(v) => {
+                      const source = (v as ConditionDraft["source"]) ?? "literal";
+                      update(i, {
+                        source,
+                        paramName:
+                          source === "param" && !paramStillCompatible
+                            ? (compatible[0]?.name ?? "")
+                            : condition.paramName,
+                      });
+                    }}
+                  />
+                  {condition.source === "param" ? (
+                    compatible.length > 0 ? (
+                      <Select
+                        style={{ flex: 1, minWidth: 0 }}
+                        label="Parameter"
+                        aria-label={`Condition ${conditionNumber} parameter`}
+                        searchable
+                        placeholder="Pick a parameter"
+                        data={compatible.map((p) => ({
+                          value: p.name,
+                          label: `$${p.name} · ${p.type}`,
+                        }))}
+                        value={condition.paramName || null}
+                        onChange={(v) => update(i, { paramName: v ?? "" })}
+                      />
+                    ) : (
+                      <Text size="xs" c="dimmed" style={{ flex: 1, paddingBottom: 6 }}>
+                        {parameters.length === 0
+                          ? "No parameters defined — add one in the Parameters tab."
+                          : `No ${effectiveOp === "in" ? "list" : effectiveOp === "contains" || STRING_ONLY_OPS.has(effectiveOp) ? "string" : "scalar"} parameter available for this operator.`}
+                      </Text>
+                    )
+                  ) : (
+                    <TextInput
+                      style={{ flex: 1, minWidth: 0 }}
+                      label="Value"
+                      aria-label={`Condition ${conditionNumber} value`}
+                      placeholder={effectiveOp === "in" ? "a, b, c" : "value"}
+                      value={condition.valueText}
+                      onChange={(e) => update(i, { valueText: e.currentTarget.value })}
+                    />
+                  )}
+                </Group>
+              )}
+            </Stack>
           </Stack>
         );
       })}
+      {drafts.length === 0 && (
+        <Text size="sm" c="dimmed">
+          No conditions yet. Add a condition below to filter rows.
+        </Text>
+      )}
       <Button
         variant="light"
         onClick={() =>
@@ -435,20 +531,19 @@ function FilterForm({
   parameters: FlowParameter[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
+  const [drafts, setDrafts] = useAutoAppliedState<ConditionDraft[]>(
     conditionsToDrafts(initial.conditions, inputSchema),
+    (next) => ({ conditions: draftsToConditions(next) }),
+    onApply,
   );
   return (
-    <Stack gap="sm">
-      <ConditionsEditor
-        drafts={drafts}
-        onChange={setDrafts}
-        columnNames={columnNames}
-        inputSchema={inputSchema}
-        parameters={parameters}
-      />
-      <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
-    </Stack>
+    <ConditionsEditor
+      drafts={drafts}
+      onChange={setDrafts}
+      columnNames={columnNames}
+      inputSchema={inputSchema}
+      parameters={parameters}
+    />
   );
 }
 
@@ -465,8 +560,10 @@ function SplitForm({
   parameters: FlowParameter[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [drafts, setDrafts] = useState<ConditionDraft[]>(() =>
+  const [drafts, setDrafts] = useAutoAppliedState<ConditionDraft[]>(
     conditionsToDrafts(initial.conditions, inputSchema),
+    (next) => ({ conditions: draftsToConditions(next) }),
+    onApply,
   );
   return (
     <Stack gap="sm">
@@ -482,7 +579,6 @@ function SplitForm({
         inputSchema={inputSchema}
         parameters={parameters}
       />
-      <ApplyButton onClick={() => onApply({ conditions: draftsToConditions(drafts) })} />
     </Stack>
   );
 }
@@ -496,7 +592,17 @@ function SelectForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [columns, setColumns] = useState(initial.columns.map((c) => ({ ...c, alias: c.alias ?? "" })));
+  const [columns, setColumns] = useAutoAppliedState<
+    Array<{ name: string; alias: string }>
+  >(
+    initial.columns.map((c) => ({ ...c, alias: c.alias ?? "" })),
+    (next) => ({
+      columns: next.map((c) =>
+        c.alias.trim() ? { name: c.name, alias: c.alias.trim() } : { name: c.name },
+      ),
+    }),
+    onApply,
+  );
   const update = (index: number, patch: Partial<{ name: string; alias: string }>) =>
     setColumns((prev) => prev.map((c, i) => (i === index ? { ...c, ...patch } : c)));
 
@@ -505,18 +611,23 @@ function SelectForm({
       {columns.map((column, i) => (
         <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
           <ColumnPicker
+            label="Column"
+            ariaLabel={`Selected column ${i + 1}`}
+            style={{ flex: 1, minWidth: 0 }}
             value={column.name}
             options={columnNames}
             onChange={(v) => update(i, { name: v })}
           />
           <TextInput
-            style={{ flex: 1 }}
+            style={{ flex: 1, minWidth: 0 }}
+            label="Alias (optional)"
+            aria-label={`Alias for selected column ${i + 1}`}
             placeholder="alias (optional)"
             value={column.alias}
             onChange={(e) => update(i, { alias: e.currentTarget.value })}
           />
           <RemoveButton
-            label="Remove column"
+            label={`Remove column ${i + 1}`}
             onClick={() => setColumns((prev) => prev.filter((_, j) => j !== i))}
           />
         </Group>
@@ -527,13 +638,6 @@ function SelectForm({
       >
         + Add column
       </Button>
-      <ApplyButton
-        onClick={() =>
-          onApply({
-            columns: columns.map((c) => (c.alias.trim() ? { name: c.name, alias: c.alias.trim() } : { name: c.name })),
-          })
-        }
-      />
     </Stack>
   );
 }
@@ -581,13 +685,18 @@ function OperandEditor({
       />
       {draft.kind === "column" ? (
         <ColumnPicker
+          label="Column"
+          ariaLabel={`${label} column`}
+          style={{ flex: 1, minWidth: 0 }}
           value={draft.column}
           options={options}
           onChange={(column) => onChange({ ...draft, column })}
         />
       ) : (
         <TextInput
-          style={{ flex: 1 }}
+          style={{ flex: 1, minWidth: 0 }}
+          label="Value"
+          aria-label={`${label} literal value`}
           placeholder="value"
           value={draft.text}
           onChange={(e) => onChange({ ...draft, text: e.currentTarget.value })}
@@ -684,8 +793,10 @@ function WithColumnForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [rows, setRows] = useState<DerivedDraft[]>(() =>
+  const [rows, setRows] = useAutoAppliedState<DerivedDraft[]>(
     initial.columns.map((c) => derivedToDraft(c, columnNames[0] ?? "")),
+    (next) => ({ columns: next.map(draftToDerived) }),
+    onApply,
   );
   const update = (index: number, patch: Partial<DerivedDraft>) =>
     setRows((prev) => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)));
@@ -809,7 +920,6 @@ function WithColumnForm({
       >
         + Add derived column
       </Button>
-      <ApplyButton onClick={() => onApply({ columns: rows.map(draftToDerived) })} />
     </Stack>
   );
 }
@@ -823,7 +933,11 @@ function SortForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [by, setBy] = useState(initial.by.map((k) => ({ ...k })));
+  const [by, setBy] = useAutoAppliedState<Array<{ column: string; descending: boolean }>>(
+    initial.by.map((k) => ({ ...k })),
+    (next) => ({ by: next }),
+    onApply,
+  );
   const update = (index: number, patch: Partial<{ column: string; descending: boolean }>) =>
     setBy((prev) => prev.map((k, i) => (i === index ? { ...k, ...patch } : k)));
 
@@ -832,17 +946,21 @@ function SortForm({
       {by.map((key, i) => (
         <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
           <ColumnPicker
+            label="Column"
+            ariaLabel={`Sort column ${i + 1}`}
+            style={{ flex: 1, minWidth: 0 }}
             value={key.column}
             options={columnNames}
             onChange={(v) => update(i, { column: v })}
           />
           <Switch
             label="Desc"
+            aria-label={`Sort column ${i + 1} descending`}
             checked={key.descending}
             onChange={(e) => update(i, { descending: e.currentTarget.checked })}
           />
           <RemoveButton
-            label="Remove sort key"
+            label={`Remove sort key ${i + 1}`}
             onClick={() => setBy((prev) => prev.filter((_, j) => j !== i))}
           />
         </Group>
@@ -853,7 +971,6 @@ function SortForm({
       >
         + Add sort key
       </Button>
-      <ApplyButton onClick={() => onApply({ by })} />
     </Stack>
   );
 }
@@ -883,12 +1000,31 @@ function GroupByForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [keys, setKeys] = useState<string[]>(initial.keys ?? []);
-  const [aggs, setAggs] = useState<AggDraft[]>(
-    initial.aggregations.map((a) => ({ column: a.column ?? "", fn: a.fn, alias: a.alias })),
+  const [state, setState] = useAutoAppliedState<{ keys: string[]; aggs: AggDraft[] }>(
+    {
+      keys: initial.keys ?? [],
+      aggs: initial.aggregations.map((a) => ({
+        column: a.column ?? "",
+        fn: a.fn,
+        alias: a.alias,
+      })),
+    },
+    (next) => ({
+      keys: next.keys,
+      aggregations: next.aggs.map((a) => ({
+        fn: a.fn,
+        alias: a.alias,
+        ...(a.column ? { column: a.column } : {}),
+      })),
+    }),
+    onApply,
   );
+  const { keys, aggs } = state;
   const update = (index: number, patch: Partial<AggDraft>) =>
-    setAggs((prev) => prev.map((a, i) => (i === index ? { ...a, ...patch } : a)));
+    setState((prev) => ({
+      ...prev,
+      aggs: prev.aggs.map((a, i) => (i === index ? { ...a, ...patch } : a)),
+    }));
 
   return (
     <Stack gap="sm">
@@ -898,57 +1034,79 @@ function GroupByForm({
         searchable
         data={columnNames}
         value={keys}
-        onChange={setKeys}
+        onChange={(v) => setState((prev) => ({ ...prev, keys: v }))}
       />
       <Text size="sm" fw={600}>
         Aggregations
       </Text>
-      {aggs.map((agg, i) => (
-        <Group key={i} gap="xs" align="flex-end" wrap="nowrap">
-          <Select
-            w={95}
-            data={AGG_OPTIONS}
-            value={agg.fn}
-            onChange={(v) => update(i, { fn: (v as AggFn) ?? "count" })}
-          />
-          <ColumnPicker
-            value={agg.column}
-            options={columnNames}
-            placeholder={agg.fn === "count" ? "count (*)" : "column"}
-            onChange={(v) => update(i, { column: v })}
-          />
-          <TextInput
-            style={{ flex: 1 }}
-            placeholder="alias"
-            value={agg.alias}
-            onChange={(e) => update(i, { alias: e.currentTarget.value })}
-          />
-          <RemoveButton
-            label="Remove aggregation"
-            onClick={() => setAggs((prev) => prev.filter((_, j) => j !== i))}
-          />
-        </Group>
-      ))}
+      {aggs.map((agg, i) => {
+        const aggregationNumber = i + 1;
+        return (
+          <Stack
+            key={i}
+            gap="xs"
+            p="xs"
+            role="group"
+            aria-label={`Aggregation ${aggregationNumber}`}
+            style={{
+              border: "1px solid var(--mantine-color-default-border)",
+              borderRadius: "var(--mantine-radius-sm)",
+            }}
+          >
+            <Group justify="space-between" align="center" wrap="nowrap">
+              <Text size="xs" fw={600} c="dimmed">
+                Aggregation {aggregationNumber}
+              </Text>
+              <RemoveButton
+                label={`Remove aggregation ${aggregationNumber}`}
+                onClick={() =>
+                  setState((prev) => ({
+                    ...prev,
+                    aggs: prev.aggs.filter((_, j) => j !== i),
+                  }))
+                }
+              />
+            </Group>
+            <Group gap="xs" align="flex-end" wrap="nowrap">
+              <Select
+                label="Function"
+                aria-label={`Aggregation ${aggregationNumber} function`}
+                w={100}
+                data={AGG_OPTIONS}
+                value={agg.fn}
+                onChange={(v) => update(i, { fn: (v as AggFn) ?? "count" })}
+              />
+              <ColumnPicker
+                label="Column"
+                ariaLabel={`Aggregation ${aggregationNumber} column`}
+                style={{ flex: 1, minWidth: 0 }}
+                value={agg.column}
+                options={columnNames}
+                placeholder={agg.fn === "count" ? "count (*)" : "column"}
+                onChange={(v) => update(i, { column: v })}
+              />
+            </Group>
+            <TextInput
+              label="Alias"
+              aria-label={`Aggregation ${aggregationNumber} alias`}
+              placeholder="alias"
+              value={agg.alias}
+              onChange={(e) => update(i, { alias: e.currentTarget.value })}
+            />
+          </Stack>
+        );
+      })}
       <Button
         variant="light"
         onClick={() =>
-          setAggs((prev) => [...prev, { column: columnNames[0] ?? "", fn: "count", alias: "n" }])
+          setState((prev) => ({
+            ...prev,
+            aggs: [...prev.aggs, { column: columnNames[0] ?? "", fn: "count", alias: "n" }],
+          }))
         }
       >
         + Add aggregation
       </Button>
-      <ApplyButton
-        onClick={() =>
-          onApply({
-            keys,
-            aggregations: aggs.map((a) => ({
-              fn: a.fn,
-              alias: a.alias,
-              ...(a.column ? { column: a.column } : {}),
-            })),
-          })
-        }
-      />
     </Stack>
   );
 }
@@ -973,12 +1131,28 @@ function PivotForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [index, setIndex] = useState<string[]>(initial.index ?? []);
-  const [on, setOn] = useState<string[]>(initial.on ?? []);
-  const [values, setValues] = useState<string[]>(initial.values ?? []);
-  const [aggregateFn, setAggregateFn] = useState<PivotAggFn>(initial.aggregateFn ?? "first");
-  const [maintainOrder, setMaintainOrder] = useState(initial.maintainOrder ?? false);
-  const [sortColumns, setSortColumns] = useState(initial.sortColumns ?? false);
+  const [draft, setDraft] = useAutoAppliedState<{
+    index: string[];
+    on: string[];
+    values: string[];
+    aggregateFn: PivotAggFn;
+    maintainOrder: boolean;
+    sortColumns: boolean;
+  }>(
+    {
+      index: initial.index ?? [],
+      on: initial.on ?? [],
+      values: initial.values ?? [],
+      aggregateFn: initial.aggregateFn ?? "first",
+      maintainOrder: initial.maintainOrder ?? false,
+      sortColumns: initial.sortColumns ?? false,
+    },
+    (next) => ({ ...next }),
+    onApply,
+  );
+  const { index, on, values, aggregateFn, maintainOrder, sortColumns } = draft;
+  const patch = (next: Partial<typeof draft>) =>
+    setDraft((prev) => ({ ...prev, ...next }));
   return (
     <Stack gap="sm">
       <MultiSelect
@@ -988,7 +1162,7 @@ function PivotForm({
         searchable
         data={columnNames}
         value={index}
-        onChange={setIndex}
+        onChange={(v) => patch({ index: v })}
       />
       <MultiSelect
         label="Pivot columns (values become columns)"
@@ -996,7 +1170,7 @@ function PivotForm({
         searchable
         data={columnNames}
         value={on}
-        onChange={setOn}
+        onChange={(v) => patch({ on: v })}
       />
       <MultiSelect
         label="Value columns"
@@ -1004,33 +1178,28 @@ function PivotForm({
         searchable
         data={columnNames}
         value={values}
-        onChange={setValues}
+        onChange={(v) => patch({ values: v })}
       />
       <Select
         label="Aggregation (duplicate combinations)"
         data={PIVOT_AGG_OPTIONS}
         value={aggregateFn}
-        onChange={(v) => setAggregateFn((v as PivotAggFn) ?? "first")}
+        onChange={(v) => patch({ aggregateFn: (v as PivotAggFn) ?? "first" })}
       />
       <Switch
         label="Sort new columns by name"
         checked={sortColumns}
-        onChange={(e) => setSortColumns(e.currentTarget.checked)}
+        onChange={(e) => patch({ sortColumns: e.currentTarget.checked })}
       />
       <Switch
         label="Maintain discovery order"
         checked={maintainOrder}
-        onChange={(e) => setMaintainOrder(e.currentTarget.checked)}
+        onChange={(e) => patch({ maintainOrder: e.currentTarget.checked })}
       />
       <Text size="xs" c="dimmed">
         Several value columns produce <code>value_column</code> names (e.g.{" "}
         <code>price_2024</code>).
       </Text>
-      <ApplyButton
-        onClick={() =>
-          onApply({ index, on, values, aggregateFn, maintainOrder, sortColumns })
-        }
-      />
     </Stack>
   );
 }
@@ -1044,10 +1213,29 @@ function UnpivotForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [index, setIndex] = useState<string[]>(initial.index ?? []);
-  const [values, setValues] = useState<string[]>(initial.values ?? []);
-  const [variableName, setVariableName] = useState(initial.variableName ?? "variable");
-  const [valueName, setValueName] = useState(initial.valueName ?? "value");
+  const [draft, setDraft] = useAutoAppliedState<{
+    index: string[];
+    values: string[];
+    variableName: string;
+    valueName: string;
+  }>(
+    {
+      index: initial.index ?? [],
+      values: initial.values ?? [],
+      variableName: initial.variableName ?? "variable",
+      valueName: initial.valueName ?? "value",
+    },
+    (next) => ({
+      index: next.index,
+      values: next.values,
+      variableName: next.variableName.trim() || "variable",
+      valueName: next.valueName.trim() || "value",
+    }),
+    onApply,
+  );
+  const { index, values, variableName, valueName } = draft;
+  const patch = (next: Partial<typeof draft>) =>
+    setDraft((prev) => ({ ...prev, ...next }));
   return (
     <Stack gap="sm">
       <MultiSelect
@@ -1056,7 +1244,7 @@ function UnpivotForm({
         searchable
         data={columnNames}
         value={index}
-        onChange={setIndex}
+        onChange={(v) => patch({ index: v })}
       />
       <MultiSelect
         label="Value columns (melt to rows)"
@@ -1064,34 +1252,24 @@ function UnpivotForm({
         searchable
         data={columnNames}
         value={values}
-        onChange={setValues}
+        onChange={(v) => patch({ values: v })}
       />
       <Group grow>
         <TextInput
           label="Variable column name"
           value={variableName}
-          onChange={(e) => setVariableName(e.currentTarget.value)}
+          onChange={(e) => patch({ variableName: e.currentTarget.value })}
         />
         <TextInput
           label="Value column name"
           value={valueName}
-          onChange={(e) => setValueName(e.currentTarget.value)}
+          onChange={(e) => patch({ valueName: e.currentTarget.value })}
         />
       </Group>
       <Text size="xs" c="dimmed">
         Wide to long: each value column becomes rows carrying its name in the
         variable column.
       </Text>
-      <ApplyButton
-        onClick={() =>
-          onApply({
-            index,
-            values,
-            variableName: variableName.trim() || "variable",
-            valueName: valueName.trim() || "value",
-          })
-        }
-      />
     </Stack>
   );
 }
@@ -1105,8 +1283,14 @@ function JoinForm({
   columnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [on, setOn] = useState<string[]>(initial.on ?? []);
-  const [how, setHow] = useState<JoinHow>(initial.how ?? "left");
+  const [draft, setDraft] = useAutoAppliedState<{ on: string[]; how: JoinHow }>(
+    { on: initial.on ?? [], how: initial.how ?? "left" },
+    (next) => ({ on: next.on, how: next.how }),
+    onApply,
+  );
+  const { on, how } = draft;
+  const patch = (next: Partial<typeof draft>) =>
+    setDraft((prev) => ({ ...prev, ...next }));
   return (
     <Stack gap="sm">
       <MultiSelect
@@ -1115,7 +1299,7 @@ function JoinForm({
         searchable
         data={columnNames}
         value={on}
-        onChange={setOn}
+        onChange={(v) => patch({ on: v })}
       />
       <Select
         label="Join type"
@@ -1126,12 +1310,11 @@ function JoinForm({
           { value: "full", label: "full (outer)" },
         ]}
         value={how}
-        onChange={(v) => setHow((v as JoinHow) ?? "left")}
+        onChange={(v) => patch({ how: (v as JoinHow) ?? "left" })}
       />
       <Text size="xs" c="dimmed">
         Main input: left handle. Right input: bottom handle of the join node.
       </Text>
-      <ApplyButton onClick={() => onApply({ on, how })} />
     </Stack>
   );
 }
@@ -1143,16 +1326,19 @@ function LimitForm({
   initial: DataOf<"limit">;
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [n, setN] = useState<number>(initial.n ?? 100);
+  const [n, setN] = useAutoAppliedState<number | "">(
+    initial.n ?? 100,
+    (next) => ({ n: next === "" ? (initial.n ?? 100) : Math.max(1, Math.floor(next)) }),
+    onApply,
+  );
   return (
     <Stack gap="sm">
       <NumberInput
         label="Max rows"
         min={1}
         value={n}
-        onChange={(v) => setN(typeof v === "number" ? v : Number(v) || 0)}
+        onChange={(v) => setN(typeof v === "number" ? v : v === "" ? "" : Number(v) || "")}
       />
-      <ApplyButton onClick={() => onApply({ n })} />
     </Stack>
   );
 }
@@ -1166,11 +1352,15 @@ function SourceFileForm({
   uploads: FileInfo[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [entryKey, setEntryKey] = useState(`file:${initial.fileId}`);
+  const [entryKey, setEntryKey] = useAutoAppliedState(
+    `file:${initial.fileId}`,
+    (next) => ({ fileId: next.slice(5) }),
+    onApply,
+  );
   if (uploads.length === 0) {
     return (
       <Text size="sm">
-        Upload a data file in the Sources vault (left panel) first.
+        Upload a data file in the Sources tab first.
       </Text>
     );
   }
@@ -1185,9 +1375,10 @@ function SourceFileForm({
           label: `${u.fileName} (${u.shape.rows}×${u.shape.columns})`,
         }))}
         value={known ? entryKey : null}
-        onChange={(v) => setEntryKey(v ?? "")}
+        onChange={(v) => {
+          if (v) setEntryKey(v);
+        }}
       />
-      <ApplyButton onClick={() => onApply({ fileId: entryKey.slice(5) })} />
     </Stack>
   );
 }
@@ -1202,17 +1393,42 @@ function ExcelSourceForm({
   onApply: (data: Record<string, unknown>) => void;
 }) {
   const excelUploads = uploads.filter((u) => u.format === "xlsx");
-  const [entryKey, setEntryKey] = useState(`file:${initial.fileId}`);
-  const [sheet, setSheet] = useState<string>(initial.sheet ?? "");
-  const [hasHeader, setHasHeader] = useState(initial.hasHeader ?? true);
-  const [skipRows, setSkipRows] = useState<number>(initial.skipRows ?? 0);
-  const [nRows, setNRrows] = useState<number | "">(initial.nRows ?? "");
-  const [dropEmptyRows, setDropEmptyRows] = useState(initial.dropEmptyRows ?? true);
-  const [dropEmptyCols, setDropEmptyCols] = useState(initial.dropEmptyCols ?? true);
+  const [draft, setDraft] = useAutoAppliedState<{
+    entryKey: string;
+    sheet: string;
+    hasHeader: boolean;
+    skipRows: number;
+    nRows: number | "";
+    dropEmptyRows: boolean;
+    dropEmptyCols: boolean;
+  }>(
+    {
+      entryKey: `file:${initial.fileId}`,
+      sheet: initial.sheet ?? "",
+      hasHeader: initial.hasHeader ?? true,
+      skipRows: initial.skipRows ?? 0,
+      nRows: initial.nRows ?? "",
+      dropEmptyRows: initial.dropEmptyRows ?? true,
+      dropEmptyCols: initial.dropEmptyCols ?? true,
+    },
+    (next) => ({
+      fileId: next.entryKey.slice(5),
+      ...(next.sheet.trim() ? { sheet: next.sheet.trim() } : {}),
+      hasHeader: next.hasHeader,
+      skipRows: next.skipRows,
+      ...(next.nRows !== "" ? { nRows: next.nRows } : {}),
+      dropEmptyRows: next.dropEmptyRows,
+      dropEmptyCols: next.dropEmptyCols,
+    }),
+    onApply,
+  );
+  const { entryKey, sheet, hasHeader, skipRows, nRows, dropEmptyRows, dropEmptyCols } = draft;
+  const patch = (next: Partial<typeof draft>) =>
+    setDraft((prev) => ({ ...prev, ...next }));
   if (excelUploads.length === 0) {
     return (
       <Text size="sm">
-        Upload an Excel (.xlsx) file in the Sources vault (left panel) first.
+        Upload an Excel (.xlsx) file in the Sources tab first.
       </Text>
     );
   }
@@ -1231,8 +1447,8 @@ function ExcelSourceForm({
         }))}
         value={known ? entryKey : null}
         onChange={(v) => {
-          setEntryKey(v ?? "");
-          setSheet(""); // sheet names belong to the previously selected workbook
+          // sheet names belong to the previously selected workbook
+          if (v) patch({ entryKey: v, sheet: "" });
         }}
       />
       {sheetNames.length > 0 ? (
@@ -1244,7 +1460,7 @@ function ExcelSourceForm({
           searchable
           data={sheetNames}
           value={sheet || null}
-          onChange={(v) => setSheet(v ?? "")}
+          onChange={(v) => patch({ sheet: v ?? "" })}
         />
       ) : (
         <TextInput
@@ -1252,49 +1468,40 @@ function ExcelSourceForm({
           placeholder="First sheet"
           description="Leave empty for the first worksheet"
           value={sheet}
-          onChange={(e) => setSheet(e.currentTarget.value)}
+          onChange={(e) => patch({ sheet: e.currentTarget.value })}
         />
       )}
       <Switch
         label="First row is a header"
         checked={hasHeader}
-        onChange={(e) => setHasHeader(e.currentTarget.checked)}
+        onChange={(e) => patch({ hasHeader: e.currentTarget.checked })}
       />
       <NumberInput
         label="Skip rows (before header)"
         min={0}
         value={skipRows}
-        onChange={(v) => setSkipRows(typeof v === "number" ? v : Number(v) || 0)}
+        onChange={(v) =>
+          patch({ skipRows: typeof v === "number" ? v : Math.max(0, Number(v) || 0) })
+        }
       />
       <NumberInput
         label="Max rows (optional)"
         description="Leave empty to read all rows"
         min={1}
         value={nRows}
-        onChange={(v) => setNRrows(typeof v === "number" ? v : v === "" ? "" : Number(v) || "")}
+        onChange={(v) =>
+          patch({ nRows: typeof v === "number" ? v : v === "" ? "" : Number(v) || "" })
+        }
       />
       <Switch
         label="Drop empty rows"
         checked={dropEmptyRows}
-        onChange={(e) => setDropEmptyRows(e.currentTarget.checked)}
+        onChange={(e) => patch({ dropEmptyRows: e.currentTarget.checked })}
       />
       <Switch
         label="Drop empty columns"
         checked={dropEmptyCols}
-        onChange={(e) => setDropEmptyCols(e.currentTarget.checked)}
-      />
-      <ApplyButton
-        onClick={() =>
-          onApply({
-            fileId: selectedId,
-            ...(sheet.trim() ? { sheet: sheet.trim() } : {}),
-            hasHeader,
-            skipRows,
-            ...(nRows !== "" ? { nRows } : {}),
-            dropEmptyRows,
-            dropEmptyCols,
-          })
-        }
+        onChange={(e) => patch({ dropEmptyCols: e.currentTarget.checked })}
       />
     </Stack>
   );
@@ -1341,7 +1548,7 @@ function SqlParameterHint({
       )}
       {undefinedNames.length > 0 && (
         <Text size="xs" c="red">
-          {`Unknown parameter(s): ${undefinedNames.map((n) => `{{${n}}}`).join(", ")} — define them in the Parameters panel.`}
+          {`Unknown parameter(s): ${undefinedNames.map((n) => `{{${n}}}`).join(", ")} — define them in the Parameters tab.`}
         </Text>
       )}
     </Stack>
@@ -1381,13 +1588,17 @@ function DbQueryForm({
   parameters: FlowParameter[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
-  const [query, setQuery] = useState(initial.query);
+  const [draft, setDraft] = useAutoAppliedState<{ entryKey: string; query: string }>(
+    { entryKey: `db:${initial.connectionId}`, query: initial.query },
+    (next) => ({ connectionId: next.entryKey.slice(3), query: next.query.trim() }),
+    onApply,
+  );
+  const { entryKey, query } = draft;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   if (connections.length === 0) {
     return (
       <Text size="sm">
-        Add a database connection in the Sources vault (left panel) first.
+        Add a database connection in the Sources tab first.
       </Text>
     );
   }
@@ -1402,7 +1613,9 @@ function DbQueryForm({
           label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
         }))}
         value={known ? entryKey : null}
-        onChange={(v) => setEntryKey(v ?? "")}
+        onChange={(v) => {
+          if (v) setDraft((prev) => ({ ...prev, entryKey: v }));
+        }}
       />
       <Textarea
         ref={textareaRef}
@@ -1410,15 +1623,15 @@ function DbQueryForm({
         autosize
         minRows={3}
         value={query}
-        onChange={(e) => setQuery(e.currentTarget.value)}
+        onChange={(e) => setDraft((prev) => ({ ...prev, query: e.currentTarget.value }))}
       />
       <SqlParameterHint
         parameters={parameters}
         undefinedNames={undefinedSqlParams(query, parameters)}
-        onInsert={(name) => insertSqlParam(textareaRef.current, query, setQuery, name)}
-      />
-      <ApplyButton
-        onClick={() => onApply({ connectionId: entryKey.slice(3), query: query.trim() })}
+        onInsert={(name) =>
+          insertSqlParam(textareaRef.current, query, (next) =>
+            setDraft((prev) => ({ ...prev, query: next })), name)
+        }
       />
     </Stack>
   );
@@ -1439,6 +1652,16 @@ function DbInsertForm({
   lastInserted?: number;
   onApply: (data: Record<string, unknown>) => void;
 }) {
+  const initialFingerprint = (data: {
+    connectionId: string;
+    table: string;
+    columns?: Array<{ source: string; target: string }>;
+  }) =>
+    JSON.stringify({
+      connectionId: data.connectionId,
+      table: data.table,
+      columns: data.columns ?? null,
+    });
   const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
   const [table, setTable] = useState(initial.table);
   const [committedTable, setCommittedTable] = useState(initial.table);
@@ -1448,6 +1671,28 @@ function DbInsertForm({
       : columnNames.map((c) => ({ source: c, target: c })),
   );
   const [addSource, setAddSource] = useState("");
+  const initialJsonRef = useRef(initialFingerprint(initial));
+  const committedJsonRef = useRef<string | null>(null);
+  useEffect(() => {
+    const incoming = JSON.stringify({
+      connectionId: initial.connectionId,
+      table: initial.table,
+      columns: initial.columns ?? null,
+    });
+    if (incoming === initialJsonRef.current) return;
+    initialJsonRef.current = incoming;
+    if (incoming !== committedJsonRef.current) {
+      setEntryKey(`db:${initial.connectionId}`);
+      setTable(initial.table);
+      setCommittedTable(initial.table);
+      setRows(
+        initial.columns
+          ? initial.columns.map((c) => ({ ...c }))
+          : columnNames.map((c) => ({ source: c, target: c })),
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- columnNames is only read on external reset
+  }, [initial]);
   const selectedConnectionId = entryKey.startsWith("db:") ? entryKey.slice(3) : "";
   const [tables, setTables] = useState<string[] | null>(null);
   const [tablesLoading, setTablesLoading] = useState(false);
@@ -1518,13 +1763,18 @@ function DbInsertForm({
   if (connections.length === 0) {
     return (
       <Text size="sm">
-        Add a database connection in the Sources vault (left panel) first.
+        Add a database connection in the Sources tab first.
       </Text>
     );
   }
   const known = connections.some((c) => `db:${c.id}` === entryKey);
-  const commit = (connectionId: string, tableValue: string) => {
-    const cleaned = rows
+  const commit = (
+    connectionKey: string,
+    tableValue: string,
+    rowsValue: Array<{ source: string; target: string }>,
+  ) => {
+    const connectionId = connectionKey.startsWith("db:") ? connectionKey.slice(3) : "";
+    const cleaned = rowsValue
       .map((r) => ({ source: r.source.trim(), target: r.target.trim() }))
       .filter((r) => r.source.length > 0 && r.target.length > 0);
     const isIdentity =
@@ -1532,28 +1782,34 @@ function DbInsertForm({
       columnNames.length > 0 &&
       cleaned.length === columnNames.length &&
       cleaned.every((r, i) => r.source === columnNames[i] && r.target === r.source);
-    onApply({
+    const data = {
       connectionId,
-      table: tableValue,
+      table: tableValue.trim(),
       ...(cleaned.length > 0 && !isIdentity ? { columns: cleaned } : {}),
-    });
+    };
+    committedJsonRef.current = initialFingerprint(data);
+    onApply(data);
   };
-  const apply = () => commit(entryKey.slice(3), table.trim());
-  // Table edits persist immediately (lookup pick / leaving the field), so the
-  // name is never stranded in a draft the way a forgotten Apply would leave it.
+  const updateRows = (next: Array<{ source: string; target: string }>) => {
+    setRows(next);
+    commit(entryKey, committedTable, next);
+  };
+  // Table edits persist immediately (lookup pick / leaving the field), so an
+  // incomplete table name never overwrites the last valid one.
   const commitTable = (tableValue: string) => {
     const trimmed = tableValue.trim();
     if (!InsertTableSchema.safeParse(trimmed).success) return;
-    if (trimmed === initial.table && entryKey.slice(3) === initial.connectionId) return;
-    commit(entryKey.slice(3), trimmed);
+    if (trimmed === committedTable) return;
     setCommittedTable(trimmed);
+    setTable(trimmed);
+    commit(entryKey, trimmed, rows);
   };
   const mappedSources = new Set(rows.map((r) => r.source));
   const unmappedColumns = columnNames.filter((c) => !mappedSources.has(c));
   const addRow = (sourceValue: string = addSource) => {
     const src = sourceValue.trim();
     if (!src || mappedSources.has(src)) return;
-    setRows((prev) => [...prev, { source: src, target: src }]);
+    updateRows([...rows, { source: src, target: src }]);
     setAddSource("");
   };
   return (
@@ -1562,8 +1818,8 @@ function DbInsertForm({
         Terminal sink: <b>running the flow</b> appends these rows to the table
         in one transaction. Previewing this node shows the rows that would be
         inserted — with the column mapping below applied — and writes
-        nothing. Picking a table (or leaving the table
-        field) saves it immediately.
+        nothing. Changes apply immediately. Connections and table changes are
+        saved once a valid table name is picked (or on blur).
         {typeof lastInserted === "number" && (
           <>
             {" "}
@@ -1579,7 +1835,11 @@ function DbInsertForm({
           label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
         }))}
         value={known ? entryKey : null}
-        onChange={(v) => setEntryKey(v ?? "")}
+        onChange={(v) => {
+          if (!v) return;
+          setEntryKey(v);
+          commit(v, committedTable, rows);
+        }}
       />
       <Autocomplete
         label="Table (name or schema.name)"
@@ -1606,7 +1866,13 @@ function DbInsertForm({
         onKeyDown={(e) => {
           if (e.key === "Enter") e.currentTarget.blur();
         }}
-        error={tablesError ?? undefined}
+        error={
+          tablesError ? (
+            <span title={tablesError}>
+              Could not load tables — type a table name instead.
+            </span>
+          ) : undefined
+        }
         limit={100}
         rightSection={
           tablesLoading ? (
@@ -1626,13 +1892,17 @@ function DbInsertForm({
       />
       {rows.length > 0 ? (
         <Stack gap={4}>
-          <Text size="xs" c="dimmed">
+          <Text
+            size="xs"
+            c="dimmed"
+            title={columnsError ?? undefined}
+          >
             Column mapping (input → target); remove a row to skip that column.
             Identity mapping over all input columns is saved implicit.
             {tableColumns && tableColumns.length > 0
               ? ` Target suggestions loaded from ${committedTable.trim()}.`
               : columnsError
-                ? ` Could not load ${committedTable.trim()} columns (${columnsError}) — type targets manually.`
+                ? ` Could not load columns for ${committedTable.trim()} — type targets below.`
                 : ""}
           </Text>
           {rows.map((row, i) => (
@@ -1645,7 +1915,7 @@ function DbInsertForm({
                 aria-label={`Target column for ${row.source}`}
                 value={row.target}
                 onChange={(v) =>
-                  setRows((prev) => prev.map((r, j) => (j === i ? { ...r, target: v } : r)))
+                  updateRows(rows.map((r, j) => (j === i ? { ...r, target: v } : r)))
                 }
                 data={tableColumns ?? []}
                 placeholder={columnsLoading ? "Loading columns…" : "target column"}
@@ -1654,7 +1924,7 @@ function DbInsertForm({
               />
               <RemoveButton
                 label={`Remove mapping for ${row.source}`}
-                onClick={() => setRows((prev) => prev.filter((_, j) => j !== i))}
+                onClick={() => updateRows(rows.filter((_, j) => j !== i))}
               />
             </Group>
           ))}
@@ -1694,7 +1964,6 @@ function DbInsertForm({
           All input columns are mapped.
         </Text>
       )}
-      <ApplyButton onClick={apply} />
     </Stack>
   );
 }
@@ -1714,13 +1983,17 @@ function DbExecuteForm({
   lastRowsAffected?: number;
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [entryKey, setEntryKey] = useState(`db:${initial.connectionId}`);
-  const [sql, setSql] = useState(initial.sql);
+  const [draft, setDraft] = useAutoAppliedState<{ entryKey: string; sql: string }>(
+    { entryKey: `db:${initial.connectionId}`, sql: initial.sql },
+    (next) => ({ connectionId: next.entryKey.slice(3), sql: next.sql.trim() }),
+    onApply,
+  );
+  const { entryKey, sql } = draft;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   if (connections.length === 0) {
     return (
       <Text size="sm">
-        Add a database connection in the Sources vault (left panel) first.
+        Add a database connection in the Sources tab first.
       </Text>
     );
   }
@@ -1749,7 +2022,9 @@ function DbExecuteForm({
           label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
         }))}
         value={known ? entryKey : null}
-        onChange={(v) => setEntryKey(v ?? "")}
+        onChange={(v) => {
+          if (v) setDraft((prev) => ({ ...prev, entryKey: v }));
+        }}
       />
       <Textarea
         ref={textareaRef}
@@ -1757,15 +2032,15 @@ function DbExecuteForm({
         autosize
         minRows={4}
         value={sql}
-        onChange={(e) => setSql(e.currentTarget.value)}
+        onChange={(e) => setDraft((prev) => ({ ...prev, sql: e.currentTarget.value }))}
       />
       <SqlParameterHint
         parameters={parameters}
         undefinedNames={undefinedSqlParams(sql, parameters)}
-        onInsert={(name) => insertSqlParam(textareaRef.current, sql, setSql, name)}
-      />
-      <ApplyButton
-        onClick={() => onApply({ connectionId: entryKey.slice(3), sql: sql.trim() })}
+        onInsert={(name) =>
+          insertSqlParam(textareaRef.current, sql, (next) =>
+            setDraft((prev) => ({ ...prev, sql: next })), name)
+        }
       />
     </Stack>
   );
@@ -1793,9 +2068,12 @@ export function NodeInspector({
       <Group justify="space-between">
         <Text fw={700}>{KIND_META[kind].label}</Text>
         <Text size="xs" c="dimmed">
-          {node.id}
+          {nodeDisplayName(node.id, [{ id: node.id, data: { kind } }])}
         </Text>
       </Group>
+      <Text size="xs" c="dimmed">
+        Changes apply immediately — press Ctrl+Z (Cmd+Z on macOS) to undo.
+      </Text>
 
       {kind === "source" && (
         <SourceFileForm initial={flowData as DataOf<"source">} uploads={uploads} onApply={apply} />

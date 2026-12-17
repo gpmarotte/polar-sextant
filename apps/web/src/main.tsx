@@ -28,8 +28,8 @@ const theme = createTheme({
   fontFamilyMonospace:
     "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
   fontSizes: {
-    xs: "10px",
-    sm: "11px",
+    xs: "12px",
+    sm: "12px",
     md: "12px",
     lg: "14px",
     xl: "16px",
@@ -59,7 +59,9 @@ const theme = createTheme({
     MultiSelect: MultiSelect.extend({ defaultProps: { size: "xs" } }),
     SegmentedControl: SegmentedControl.extend({ defaultProps: { size: "xs" } }),
     Badge: Badge.extend({ defaultProps: { size: "xs" } }),
-    ActionIcon: ActionIcon.extend({ defaultProps: { size: "xs" } }),
+    // 28px default keeps icon-only controls above a 24px hit target without
+    // growing the 14–16px glyphs.
+    ActionIcon: ActionIcon.extend({ defaultProps: { size: "md" } }),
     Modal: Modal.extend({ defaultProps: { size: "sm" } }),
   },
 });

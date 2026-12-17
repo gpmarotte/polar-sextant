@@ -7,6 +7,7 @@ import type {
   FlowNode,
   FlowNodeKind,
   FileInfo,
+  PortType,
 } from "@polar-sextant/flow";
 import { normalizeFilterValue } from "@polar-sextant/flow";
 
@@ -47,29 +48,78 @@ export interface GraphNodeData {
 
 export type GraphNode = Node<GraphNodeData, "flowNode">;
 
+/** Semantic port types: label + accent shared by handles, legend and validation copy. */
+export const PORT_TYPE_META: Record<
+  PortType,
+  { label: string; color: string; description: string }
+> = {
+  table: {
+    label: "Table",
+    color: "#228be6",
+    description: "Table / DataFrame — rows and columns",
+  },
+  series: {
+    label: "Series",
+    color: "#7048e8",
+    description: "Series — a single column of values",
+  },
+  scalar: {
+    label: "Scalar",
+    color: "#f08c00",
+    description: "Scalar — one value",
+  },
+  void: {
+    label: "Dependency",
+    color: "#2f9e44",
+    description: "Dependency — ordering signal only, no data",
+  },
+};
+
+/**
+ * Category accents instead of per-kind rainbow colors: blue = table I/O,
+ * violet = transform, cyan = combine, orange = database side effect, green =
+ * dependency logic. Red stays reserved for errors and destructive actions.
+ */
 export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> = {
   source: { label: "Source file", color: "blue" },
-  excelSource: { label: "Excel source", color: "green" },
-  dbQuery: { label: "Source query", color: "cyan" },
-  filter: { label: "Filter", color: "orange" },
-  select: { label: "Select", color: "teal" },
-  withColumn: { label: "With column", color: "pink" },
+  excelSource: { label: "Excel source", color: "blue" },
+  dbQuery: { label: "Source query", color: "blue" },
+  filter: { label: "Filter", color: "violet" },
+  select: { label: "Select", color: "violet" },
+  withColumn: { label: "With column", color: "violet" },
   sort: { label: "Sort", color: "violet" },
-  groupBy: { label: "Group by", color: "grape" },
-  pivot: { label: "Pivot", color: "teal" },
-  unpivot: { label: "Unpivot", color: "blue" },
+  groupBy: { label: "Group by", color: "violet" },
+  pivot: { label: "Pivot", color: "violet" },
+  unpivot: { label: "Unpivot", color: "violet" },
   join: { label: "Join", color: "cyan" },
-  union: { label: "Union", color: "lime" },
-  split: { label: "Split", color: "yellow" },
-  and: { label: "And", color: "indigo" },
-  or: { label: "Or", color: "violet" },
-  xor: { label: "Xor", color: "grape" },
-  not: { label: "Not", color: "red" },
-  limit: { label: "Limit", color: "gray" },
-  insert: { label: "Insert", color: "red" },
+  union: { label: "Union", color: "cyan" },
+  split: { label: "Split", color: "violet" },
+  and: { label: "And", color: "green" },
+  or: { label: "Or", color: "green" },
+  xor: { label: "Xor", color: "green" },
+  not: { label: "Not", color: "green" },
+  limit: { label: "Limit", color: "violet" },
+  insert: { label: "Insert", color: "orange" },
   executeSql: { label: "Execute SQL", color: "orange" },
-  output: { label: "Output", color: "green" },
+  output: { label: "Output", color: "blue" },
 };
+
+/** Human-readable node name (`Filter 1`) instead of a raw graph id (`filter-1`). */
+export function nodeDisplayName(
+  nodeId: string,
+  nodes?: ReadonlyArray<{ id: string; data: { kind: FlowNodeKind } }>,
+): string {
+  const node = nodes?.find((item) => item.id === nodeId);
+  const match = /^(.*)-(\d+)$/.exec(nodeId);
+  const kind =
+    node?.data.kind ??
+    (match && Object.prototype.hasOwnProperty.call(KIND_META, match[1])
+      ? (match[1] as FlowNodeKind)
+      : undefined);
+  if (!kind) return "Node";
+  const label = KIND_META[kind].label;
+  return match ? `${label} ${match[2]}` : label;
+}
 
 /** Deterministic ids (`filter-1`, `filter-2`, …) — handy for tests/debugging. */
 export function makeNodeId(kind: FlowNodeKind, existing: ReadonlySet<string>): string {

@@ -1,6 +1,22 @@
-import { Alert, Button, Group, Modal, ScrollArea, Stack, Text } from "@mantine/core";
-import { IconFolderOpen } from "@tabler/icons-react";
+import {
+  ActionIcon,
+  Alert,
+  Button,
+  Group,
+  Modal,
+  ScrollArea,
+  Stack,
+  Text,
+  TextInput,
+  UnstyledButton,
+} from "@mantine/core";
+import { IconFolderPlus, IconSearch, IconTrash } from "@tabler/icons-react";
+import { useState } from "react";
 import type { Project } from "@polar-sextant/flow";
+
+function formatTimestamp(iso: string): string {
+  return new Date(iso).toLocaleString();
+}
 
 interface ProjectPickerDialogProps {
   opened: boolean;
@@ -29,6 +45,12 @@ export function ProjectPickerDialog({
   onOpen,
   onDelete,
 }: ProjectPickerDialogProps) {
+  const [query, setQuery] = useState("");
+  const trimmedQuery = query.trim().toLowerCase();
+  const visibleProjects = trimmedQuery
+    ? projects.filter((project) => project.name.toLowerCase().includes(trimmedQuery))
+    : projects;
+
   return (
     <Modal
       opened={opened}
@@ -39,6 +61,7 @@ export function ProjectPickerDialog({
       closeOnClickOutside={closable}
       closeOnEscape={closable}
       size="lg"
+      closeButtonProps={{ "aria-label": "Close" }}
     >
       <Stack gap="md">
         {apiOnline === false && (
@@ -58,7 +81,7 @@ export function ProjectPickerDialog({
         <Group justify="space-between" wrap="nowrap">
           <Text fw={600}>Projects</Text>
           <Button
-            leftSection={<IconFolderOpen size={16} stroke={1.75} />}
+            leftSection={<IconFolderPlus size={16} stroke={1.75} />}
             loading={creating}
             disabled={apiOnline === false}
             onClick={onCreate}
@@ -67,51 +90,79 @@ export function ProjectPickerDialog({
           </Button>
         </Group>
 
+        {projects.length > 0 && (
+          <TextInput
+            aria-label="Search projects"
+            placeholder="Search projects…"
+            leftSection={<IconSearch size={14} stroke={1.75} />}
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+          />
+        )}
+
         <ScrollArea.Autosize mah="50vh" type="auto">
           <Stack gap="xs">
             {projects.length === 0 ? (
               <Text size="sm" c="dimmed">
                 No projects yet. Create one to get started.
               </Text>
+            ) : visibleProjects.length === 0 ? (
+              <Text size="sm" c="dimmed">
+                No projects match “{query.trim()}”.
+              </Text>
             ) : (
-              projects.map((project) => (
-                <div
-                  key={project.id}
-                  style={{
-                    border: "1px solid var(--mantine-color-default-border)",
-                    borderRadius: "var(--mantine-radius-sm)",
-                    padding: "var(--mantine-spacing-sm)",
-                  }}
-                >
-                  <Group justify="space-between" wrap="nowrap">
-                    <Stack
-                      gap={0}
-                      style={{ minWidth: 0, cursor: "pointer" }}
-                      onClick={() => onOpen(project.id)}
-                    >
-                      <Text fw={600} truncate>
-                        {project.name}
-                      </Text>
-                      <Text size="xs" c="dimmed">
-                        Updated {new Date(project.updatedAt).toLocaleString()}
-                      </Text>
-                    </Stack>
-                    <Group gap="xs" wrap="nowrap">
-                      <Button size="xs" variant="light" onClick={() => onOpen(project.id)}>
-                        Open
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="subtle"
-                        color="red"
-                        onClick={() => onDelete(project.id)}
+              visibleProjects.map((project) => {
+                const created = formatTimestamp(project.createdAt);
+                const updated = formatTimestamp(project.updatedAt);
+                return (
+                  <div
+                    key={project.id}
+                    style={{
+                      border: "1px solid var(--mantine-color-default-border)",
+                      borderRadius: "var(--mantine-radius-sm)",
+                      padding: "var(--mantine-spacing-sm)",
+                    }}
+                  >
+                    <Group justify="space-between" wrap="nowrap">
+                      <UnstyledButton
+                        aria-label={`Open project ${project.name}`}
+                        title={`Open project ${project.name}`}
+                        onClick={() => onOpen(project.id)}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          textAlign: "left",
+                          borderRadius: "var(--mantine-radius-xs)",
+                          paddingBlock: 2,
+                        }}
                       >
-                        Delete
-                      </Button>
+                        <Stack gap={0} style={{ minWidth: 0 }}>
+                          <Text fw={600} truncate>
+                            {project.name}
+                          </Text>
+                          <Text size="xs" c="dimmed" truncate title={`Created ${created} · Updated ${updated}`}>
+                            Updated {updated} · Created {created}
+                          </Text>
+                        </Stack>
+                      </UnstyledButton>
+                      <Group gap="xs" wrap="nowrap">
+                        <Button size="xs" variant="light" onClick={() => onOpen(project.id)}>
+                          Open
+                        </Button>
+                        <ActionIcon
+                          variant="subtle"
+                          color="red"
+                          aria-label={`Delete project ${project.name}`}
+                          title="Delete project"
+                          onClick={() => onDelete(project.id)}
+                        >
+                          <IconTrash size={16} stroke={1.75} />
+                        </ActionIcon>
+                      </Group>
                     </Group>
-                  </Group>
-                </div>
-              ))
+                  </div>
+                );
+              })
             )}
           </Stack>
         </ScrollArea.Autosize>

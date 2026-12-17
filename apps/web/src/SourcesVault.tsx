@@ -34,7 +34,7 @@ import type {
 } from "@polar-sextant/flow";
 import { connectionDetail, connectionKindLabel } from "./flowGraph";
 
-const ACCEPT = [
+export const UPLOAD_ACCEPT = [
   "text/csv",
   "application/json",
   "text/x-ndjson",
@@ -289,7 +289,7 @@ export function SourcesVault({
       <Dropzone
         onDrop={onDropFiles}
         onReject={onRejectFile}
-        accept={ACCEPT}
+        accept={UPLOAD_ACCEPT}
         maxSize={MAX_FILE_BYTES}
         multiple={false}
         loading={uploading}
@@ -333,6 +333,7 @@ export function SourcesVault({
                 variant="subtle"
                 color="red"
                 title="Delete file"
+                aria-label={`Delete file ${u.fileName}`}
                 onClick={() => void handleDeleteFile(u.fileId)}
               >
                 <IconTrash size={16} stroke={1.75} />
@@ -368,6 +369,7 @@ export function SourcesVault({
               variant="subtle"
               color="gray"
               title="Test connection"
+              aria-label={`Test connection ${c.name}`}
               loading={testingId === c.id}
               onClick={() => void handleTestStored(c.id)}
             >
@@ -377,6 +379,7 @@ export function SourcesVault({
               variant="subtle"
               color="gray"
               title="Edit connection"
+              aria-label={`Edit connection ${c.name}`}
               onClick={() => {
                 setEditing(c);
                 setFormOpen(true);
@@ -388,6 +391,7 @@ export function SourcesVault({
               variant="subtle"
               color="red"
               title="Delete connection"
+              aria-label={`Delete connection ${c.name}`}
               onClick={() => void handleDelete(c.id)}
             >
               <IconTrash size={16} stroke={1.75} />
@@ -418,6 +422,7 @@ export function SourcesVault({
         onClose={closeForm}
         title={editing ? `Edit "${editing.name}"` : "New database connection"}
         size="md"
+        closeButtonProps={{ "aria-label": "Close" }}
       >
         <ConnectionForm
           editing={editing}

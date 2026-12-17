@@ -65,11 +65,14 @@ export function ResultPreview({
   payload,
   onExport,
   exporting = false,
+  stale = false,
 }: {
   payload: PreviewPayload;
   /** Download the full flow result in the chosen format (server export). */
   onExport?: (format: ExportFormat) => void;
   exporting?: boolean;
+  /** Flow changed since this result was produced; dim + disable export. */
+  stale?: boolean;
 }) {
   // Filter state is controlled here (rather than living only inside the
   // grid) so the facet cards below re-render with fresh counts whenever
@@ -246,6 +249,7 @@ export function ResultPreview({
         minHeight: 0,
         overflowY: "auto",
         gap: 8,
+        opacity: stale ? 0.55 : 1,
       }}
     >
       <FacetCardsStrip
@@ -272,7 +276,10 @@ export function ResultPreview({
           style={PREVIEW_GRID_STYLE}
         >
           <DataGrid.Toolbar>
-            <DataGrid.GlobalFilter placeholder="Filter preview…" />
+            <DataGrid.GlobalFilter
+              placeholder="Filter preview…"
+              textInputProps={{ "aria-label": "Filter preview rows" }}
+            />
             <div style={{ flex: 1 }} />
             <DataGrid.ColumnVisibilityToggle />
             <Button
@@ -286,31 +293,42 @@ export function ResultPreview({
             >
               Values
             </Button>
-            {onExport && (
-              <Menu withinPortal position="bottom-end">
-                <Menu.Target>
-                  <Button
-                    variant="default"
-                    size="grid-toolbar"
-                    leftSection={<IconDownload size={16} />}
-                    loading={exporting}
-                  >
-                    Export
-                  </Button>
-                </Menu.Target>
-                <Menu.Dropdown>
-                  {EXPORT_FORMATS.map((format) => (
-                    <Menu.Item
-                      key={format.value}
-                      disabled={exporting}
-                      onClick={() => onExport(format.value)}
+            {onExport &&
+              (stale ? (
+                <Button
+                  variant="default"
+                  size="grid-toolbar"
+                  leftSection={<IconDownload size={16} />}
+                  disabled
+                  title="Flow changed since this run — rerun to export"
+                >
+                  Export
+                </Button>
+              ) : (
+                <Menu withinPortal position="bottom-end">
+                  <Menu.Target>
+                    <Button
+                      variant="default"
+                      size="grid-toolbar"
+                      leftSection={<IconDownload size={16} />}
+                      loading={exporting}
                     >
-                      {format.label}
-                    </Menu.Item>
-                  ))}
-                </Menu.Dropdown>
-              </Menu>
-            )}
+                      Export
+                    </Button>
+                  </Menu.Target>
+                  <Menu.Dropdown>
+                    {EXPORT_FORMATS.map((format) => (
+                      <Menu.Item
+                        key={format.value}
+                        disabled={exporting}
+                        onClick={() => onExport(format.value)}
+                      >
+                        {format.label}
+                      </Menu.Item>
+                    ))}
+                  </Menu.Dropdown>
+                </Menu>
+              ))}
           </DataGrid.Toolbar>
           <DataGrid.Footer statusFormat="long" />
         </DataGrid>
@@ -1072,7 +1090,7 @@ const ColumnFacetCard = memo(function ColumnFacetCard({
                           display: "flex",
                           alignItems: "center",
                           gap: 4,
-                          fontSize: 10,
+                          fontSize: 12,
                           lineHeight: 1.35,
                         }}
                       >
