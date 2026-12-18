@@ -3,15 +3,17 @@ import type { CSSProperties, ReactNode, RefObject } from "react";
 import {
   Button,
   Group,
+  HoverCard,
   Menu,
   NumberFormatter,
   Paper,
   Skeleton,
+  Stack,
   Text,
   UnstyledButton,
 } from "@mantine/core";
 import { DataGrid, useDataGrid } from "@mantine/data-grid";
-import { IconCheck, IconDownload, IconListDetails } from "@tabler/icons-react";
+import { IconCheck, IconDownload, IconInfoCircle, IconListDetails } from "@tabler/icons-react";
 import type { ColumnFiltersState } from "@tanstack/react-table";
 import type { ExportFormat, PreviewPayload } from "@polar-sextant/flow";
 
@@ -61,11 +63,19 @@ const EXPORT_FORMATS: Array<{ value: ExportFormat; label: string }> = [
  * sorts/filters/paginates that preview in-browser. Grid sort/filter is a
  * view operation only and never modifies the flow IR.
  */
+interface PreviewTruncation {
+  rows: number;
+  totalRows?: number;
+  limit: number;
+  onChangeLimit: () => void;
+}
+
 export function ResultPreview({
   payload,
   onExport,
   exporting = false,
   stale = false,
+  truncation,
 }: {
   payload: PreviewPayload;
   /** Download the full flow result in the chosen format (server export). */
@@ -73,7 +83,10 @@ export function ResultPreview({
   exporting?: boolean;
   /** Flow changed since this result was produced; dim + disable export. */
   stale?: boolean;
+  /** Present when the returned preview was capped below the full result. */
+  truncation?: PreviewTruncation;
 }) {
+  const [truncationHoverKey, setTruncationHoverKey] = useState(0);
   // Filter state is controlled here (rather than living only inside the
   // grid) so the facet cards below re-render with fresh counts whenever
   // any filter changes.
@@ -280,6 +293,68 @@ export function ResultPreview({
               placeholder="Filter preview…"
               textInputProps={{ "aria-label": "Filter preview rows" }}
             />
+            {truncation && (
+              <HoverCard
+                key={truncationHoverKey}
+                width={340}
+                position="bottom-start"
+                withArrow
+                shadow="md"
+                openDelay={150}
+                closeDelay={100}
+                interactive
+                events={{ hover: true, focus: true, touch: true }}
+                withinPortal
+                zIndex={150}
+              >
+                <HoverCard.Target>
+                  <UnstyledButton
+                    aria-label={`Preview truncated to ${truncation.rows.toLocaleString()} rows`}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      height: 24,
+                      padding: "0 8px",
+                      borderRadius: "var(--mantine-radius-sm)",
+                      background: "var(--mantine-color-blue-light)",
+                      color: "var(--mantine-color-blue-light-color)",
+                      fontSize: "var(--mantine-font-size-xs)",
+                      fontWeight: 500,
+                      lineHeight: 1,
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <IconInfoCircle size={14} stroke={1.75} />
+                    Preview {truncation.rows.toLocaleString()} rows
+                  </UnstyledButton>
+                </HoverCard.Target>
+                <HoverCard.Dropdown>
+                  <Stack gap="xs">
+                    <Text size="sm">
+                      Showing the first {truncation.rows.toLocaleString()}
+                      {truncation.totalRows !== undefined
+                        ? ` of ${truncation.totalRows.toLocaleString()}`
+                        : ""}{" "}
+                      rows — preview is capped at {truncation.limit.toLocaleString()} rows.
+                      Export downloads the full result.
+                    </Text>
+                    <Button
+                      size="xs"
+                      variant="subtle"
+                      style={{ alignSelf: "flex-start", paddingInline: 0 }}
+                      onClick={() => {
+                        truncation.onChangeLimit();
+                        setTruncationHoverKey((key) => key + 1);
+                      }}
+                    >
+                      Change limit
+                    </Button>
+                  </Stack>
+                </HoverCard.Dropdown>
+              </HoverCard>
+            )}
             <div style={{ flex: 1 }} />
             <DataGrid.ColumnVisibilityToggle />
             <Button

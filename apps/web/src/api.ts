@@ -6,6 +6,7 @@ import type {
   ExportFormat,
   FileInfo,
   Flow,
+  ParameterValues,
   Project,
   ProjectCreateInput,
   ProjectUpdateInput,
@@ -67,13 +68,20 @@ export async function runFlowRequest(
   nodeId?: string,
   /** Rows per preview; 0 = no limit (server caps at MAX_PREVIEW_ROWS). */
   previewLimit = DEFAULT_PREVIEW_ROWS,
+  /** Overrides for parameters declared with `input: true`. */
+  parameters?: ParameterValues,
 ): Promise<RunResponse> {
   let res: Response;
   try {
     res = await fetch(`${projectBase(projectId)}/flows/run`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ flow, previewLimit, ...(nodeId ? { nodeId } : {}) }),
+      body: JSON.stringify({
+        flow,
+        previewLimit,
+        ...(nodeId ? { nodeId } : {}),
+        ...(parameters && Object.keys(parameters).length > 0 ? { parameters } : {}),
+      }),
     });
   } catch {
     throw new Error(`Could not reach the API server. ${API_HINT}`);
@@ -329,13 +337,18 @@ export async function exportFlowRequest(
   projectId: string,
   flow: Flow,
   format: ExportFormat,
+  parameters?: ParameterValues,
 ): Promise<{ blob: Blob; filename: string }> {
   let res: Response;
   try {
     res = await fetch(`${projectBase(projectId)}/flows/export`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ flow, format }),
+      body: JSON.stringify({
+        flow,
+        format,
+        ...(parameters && Object.keys(parameters).length > 0 ? { parameters } : {}),
+      }),
     });
   } catch {
     throw new Error(`Could not reach the API server. ${API_HINT}`);

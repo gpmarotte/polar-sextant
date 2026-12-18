@@ -37,6 +37,7 @@ import type {
   ExportFormat,
   FileInfo,
   Flow,
+  FlowNode,
   FlowNodeKind,
   FlowParameter,
   Project,
@@ -52,6 +53,7 @@ import {
   IconArrowsSplit,
   IconCode,
   IconColumnInsertRight,
+  IconColumns2,
   IconColumns3,
   IconDatabase,
   IconDatabaseImport,
@@ -71,6 +73,8 @@ import {
   IconLayoutGrid,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarLeftExpand,
+  IconLayoutSidebarRightCollapse,
+  IconLayoutSidebarRightExpand,
   IconListNumbers,
   IconLogicAnd,
   IconLogicNot,
@@ -78,6 +82,7 @@ import {
   IconLogicXor,
   IconPencil,
   IconPlayerPlayFilled,
+  IconRepeat,
   IconSearch,
   IconSettings,
   IconSql,
@@ -95,6 +100,8 @@ import {
   defaultSourcePort,
   extractSqlParameterRefs,
   filterValueParamName,
+  forEachRowBindingParamNames,
+  runFlowBindingParamNames,
 } from "@polar-sextant/flow";
 import {
   checkApiHealth,
@@ -123,6 +130,9 @@ import type { RunError } from "./api";
 import { CodePanel } from "./CodePanel";
 import { FlowPickerDialog } from "./FlowPickerDialog";
 import { ParametersPanel } from "./ParametersPanel";
+import { RunInputsPanel } from "./RunInputsPanel";
+import { resolveRunInputs } from "./runInputs";
+import type { RunInputDrafts } from "./runInputs";
 import { ProjectPickerDialog } from "./ProjectPicker";
 import { SourcesVault, UPLOAD_ACCEPT } from "./SourcesVault";
 import { SettingsModal } from "./SettingsModal";
@@ -146,10 +156,21 @@ const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[]
   {
     id: "transform",
     label: "Transform",
-    kinds: ["filter", "split", "select", "withColumn", "sort", "groupBy", "pivot", "unpivot", "limit"],
+    kinds: [
+      "filter",
+      "columnFilter",
+      "split",
+      "select",
+      "withColumn",
+      "sort",
+      "groupBy",
+      "pivot",
+      "unpivot",
+      "limit",
+    ],
   },
   { id: "combine", label: "Combine", kinds: ["join", "union"] },
-  { id: "logic", label: "Logic & control", kinds: ["and", "or", "xor", "not"] },
+  { id: "logic", label: "Logic & control", kinds: ["and", "or", "xor", "not", "runFlow", "forEachRow"] },
 ];
 
 const PALETTE_KINDS: FlowNodeKind[] = PALETTE_CATEGORIES.flatMap((c) => c.kinds);
@@ -173,6 +194,7 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   insert: IconDatabaseImport,
   executeSql: IconSql,
   filter: IconFilter,
+  columnFilter: IconColumns2,
   select: IconColumns3,
   withColumn: IconColumnInsertRight,
   sort: IconArrowsSort,
@@ -187,6 +209,8 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   xor: IconLogicXor,
   not: IconLogicNot,
   limit: IconListNumbers,
+  runFlow: IconPlayerPlayFilled,
+  forEachRow: IconRepeat,
   output: IconFlag,
 };
 
@@ -276,6 +300,9 @@ function nextStepForError(message: string): string {
   if (lower.includes("unknown connection")) {
     return "Reconnect the database in Sources, then rerun.";
   }
+  if (message.startsWith("Run inputs:") || lower.includes("run input")) {
+    return "Fix the highlighted value in the Parameters tab's Run inputs section, then rerun.";
+  }
   if (lower.includes("unknown parameter")) {
     return "Define the parameter in Parameters or update the node.";
   }
@@ -338,6 +365,8 @@ interface FlowTab {
   nodes: GraphNode[];
   edges: Edge[];
   parameters: FlowParameter[];
+  /** Raw run-input overrides (not part of the saved flow). */
+  runInputs: RunInputDrafts;
   savedSnapshot: string | null;
   dirty: boolean;
   selectedId: string | null;
@@ -380,7 +409,11 @@ function nodeMatchesReference(
       (node.data as { connectionId?: string }).connectionId === target
     );
   }
-  if (node.kind === "filter" || node.kind === "split") {
+  if (
+    node.kind === "filter" ||
+    node.kind === "columnFilter" ||
+    node.kind === "split"
+  ) {
     const conditions =
       (node.data as { conditions?: Array<{ value?: unknown }> }).conditions ?? [];
     return conditions.some((condition) => filterValueParamName(condition.value) === target);
@@ -389,6 +422,20 @@ function nodeMatchesReference(
     const data = node.data as { query?: string; sql?: string };
     const text = node.kind === "dbQuery" ? (data.query ?? "") : (data.sql ?? "");
     return extractSqlParameterRefs(text).includes(target);
+  }
+  if (node.kind === "runFlow") {
+    if (kind !== "parameter") return false;
+    const bindings = (node.data as { bindings?: Record<string, unknown> }).bindings;
+    return runFlowBindingParamNames(
+      bindings as Parameters<typeof runFlowBindingParamNames>[0],
+    ).includes(target);
+  }
+  if (node.kind === "forEachRow") {
+    if (kind !== "parameter") return false;
+    const bindings = (node.data as { bindings?: Record<string, unknown> }).bindings;
+    return forEachRowBindingParamNames(
+      bindings as Parameters<typeof forEachRowBindingParamNames>[0],
+    ).includes(target);
   }
   return false;
 }
@@ -487,6 +534,7 @@ function makeFlowTab(input: {
     nodes,
     edges,
     parameters,
+    runInputs: {},
     savedSnapshot,
     dirty,
     selectedId: null,
@@ -525,6 +573,84 @@ function newEmptyFlowTab(
   });
 }
 
+type SavedFlowSummary = { id: string; name: string; updatedAt: string };
+
+/** Load saved-flow summaries plus each flow's definition for codegen/runFlow pickers. */
+async function loadSavedFlows(projectId: string): Promise<{
+  summaries: SavedFlowSummary[];
+  definitions: Record<string, Flow>;
+}> {
+  const summaries = await listSavedFlows(projectId);
+  const records = await Promise.all(
+    summaries.map(async (summary) => {
+      try {
+        const record = await fetchSavedFlow(projectId, summary.id);
+        return [summary.id, record.flow] as const;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  const definitions: Record<string, Flow> = {};
+  for (const record of records) {
+    if (record) definitions[record[0]] = record[1];
+  }
+  return { summaries, definitions };
+}
+
+/** Referenced saved flows in dependency order (callees before callers). */
+function collectFlowClosure(
+  root: Flow,
+  definitions: Readonly<Record<string, Flow>>,
+  namesById: ReadonlyMap<string, string>,
+): Array<{ flowId: string; name: string; flow: Flow }> {
+  const ordered: Array<{ flowId: string; name: string; flow: Flow }> = [];
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (flow: Flow): void => {
+    for (const node of flow.nodes) {
+      if (node.type !== "runFlow" && node.type !== "forEachRow") continue;
+      const flowId = node.data.flowId;
+      if (!flowId || visited.has(flowId) || visiting.has(flowId)) continue;
+      const definition = definitions[flowId];
+      if (!definition) continue;
+      visiting.add(flowId);
+      visit(definition);
+      visiting.delete(flowId);
+      visited.add(flowId);
+      ordered.push({
+        flowId,
+        name: namesById.get(flowId) ?? flowId,
+        flow: definition,
+      });
+    }
+  };
+  visit(root);
+  return ordered;
+}
+
+/** Rewrite `runFlow`/`forEachRow` node references using an old→new saved-flow id map. */
+function remapFlowReferences(flow: Flow, ids: ReadonlyMap<string, string>): Flow {
+  if (ids.size === 0) return flow;
+  let changed = false;
+  const nodes = flow.nodes.map((node): FlowNode => {
+    if (node.type === "runFlow") {
+      const mapped = ids.get(node.data.flowId);
+      if (!mapped || mapped === node.data.flowId) return node;
+      changed = true;
+      return { ...node, data: { ...node.data, flowId: mapped } };
+    }
+    if (node.type === "forEachRow") {
+      const mapped = ids.get(node.data.flowId);
+      if (!mapped || mapped === node.data.flowId) return node;
+      changed = true;
+      return { ...node, data: { ...node.data, flowId: mapped } };
+    }
+    return node;
+  });
+  return changed ? { ...flow, nodes } : flow;
+}
+
 export function App() {
   const [nodes, setNodes, applyNodesChange] = useNodesState<GraphNode>([]);
   const [edges, setEdges, applyEdgesChange] = useEdgesState<Edge>([]);
@@ -550,8 +676,10 @@ export function App() {
 
   const [uploads, setUploads] = useState<FileInfo[]>([]);
   const [connections, setConnections] = useState<DbConnectionInfo[]>([]);
-  /** Flow-global parameters (`$name` refs in filter/split conditions). */
+  /** Flow-global parameters (`$name` refs in filter, split, and column filter rules). */
   const [parameters, setParameters] = useState<FlowParameter[]>([]);
+  /** Per-tab run-input overrides for parameters declared with `input: true`. */
+  const [runInputs, setRunInputs] = useState<RunInputDrafts>({});
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
@@ -629,6 +757,7 @@ export function App() {
   // firing `onResizeEnd`, so the effect below drops the stored width then.
   const [initialInspectorWidth] = useState(readStoredInspectorWidth);
   const [leftPaneOpened, setLeftPaneOpened] = useState(true);
+  const [inspectorOpened, setInspectorOpened] = useState(true);
   const [leftTab, setLeftTab] = useState<string>("nodes");
   const [paletteQuery, setPaletteQuery] = useState("");
   const [paletteOpen, setPaletteOpen] = useState<string[]>([
@@ -684,9 +813,27 @@ export function App() {
   };
   const effectivePreviewLimit =
     defaultPreviewRows === 0 ? MAX_PREVIEW_ROWS : Math.min(defaultPreviewRows, MAX_PREVIEW_ROWS);
-  const [savedFlows, setSavedFlows] = useState<
-    Array<{ id: string; name: string; updatedAt: string }>
-  >([]);
+  const [savedFlows, setSavedFlows] = useState<SavedFlowSummary[]>([]);
+  const [flowDefinitions, setFlowDefinitions] = useState<Record<string, Flow>>({});
+  const flowNameById = useMemo(
+    () => new Map(savedFlows.map((flow) => [flow.id, flow.name])),
+    [savedFlows],
+  );
+
+  useEffect(() => {
+    setNodes((prev) => {
+      let changed = false;
+      const next = prev.map((node) => {
+        if (node.data.kind !== "runFlow" && node.data.kind !== "forEachRow") return node;
+        const flowId = (node.data.flowData as { flowId?: string }).flowId ?? "";
+        const label = flowId ? (flowNameById.get(flowId) ?? "missing flow") : undefined;
+        if (node.data.flowLabel === label) return node;
+        changed = true;
+        return { ...node, data: { ...node.data, flowLabel: label } };
+      });
+      return changed ? next : prev;
+    });
+  }, [nodes, flowNameById, setNodes]);
 
   // Latest graph snapshot for callbacks that React Flow invokes internally.
   const nodesRef = useRef(nodes);
@@ -703,7 +850,19 @@ export function App() {
   const canvasWrapRef = useRef<HTMLDivElement>(null);
 
   const serializedFlow = useMemo<Flow>(() => buildFlow(), [nodes, edges, parameters]);
-  const currentRunKey = useMemo(() => JSON.stringify(serializedFlow), [serializedFlow]);
+  const resolvedRunInputs = useMemo(
+    () => resolveRunInputs(parameters, runInputs),
+    [parameters, runInputs],
+  );
+  const hasRunInputErrors = Object.keys(resolvedRunInputs.errors).length > 0;
+  const currentRunKey = useMemo(
+    () =>
+      JSON.stringify({
+        flow: serializedFlow,
+        parameters: resolvedRunInputs.values,
+      }),
+    [serializedFlow, resolvedRunInputs.values],
+  );
   const resultsStale = lastRun !== null && lastRunKey !== currentRunKey;
 
   interface EditorSnapshot {
@@ -1223,7 +1382,11 @@ export function App() {
   const usedParameterNames = useMemo(() => {
     const names = new Set<string>();
     for (const node of nodes) {
-      if (node.data.kind === "filter" || node.data.kind === "split") {
+      if (
+        node.data.kind === "filter" ||
+        node.data.kind === "columnFilter" ||
+        node.data.kind === "split"
+      ) {
         const conditions =
           (node.data.flowData as { conditions?: Array<{ value?: unknown }> }).conditions ?? [];
         for (const condition of conditions) {
@@ -1234,6 +1397,20 @@ export function App() {
         const data = node.data.flowData as { query?: string; sql?: string };
         const text = node.data.kind === "dbQuery" ? (data.query ?? "") : (data.sql ?? "");
         for (const name of extractSqlParameterRefs(text)) names.add(name);
+      } else if (node.data.kind === "runFlow") {
+        const bindings = (node.data.flowData as { bindings?: Record<string, unknown> }).bindings;
+        for (const name of runFlowBindingParamNames(
+          bindings as Parameters<typeof runFlowBindingParamNames>[0],
+        )) {
+          names.add(name);
+        }
+      } else if (node.data.kind === "forEachRow") {
+        const bindings = (node.data.flowData as { bindings?: Record<string, unknown> }).bindings;
+        for (const name of forEachRowBindingParamNames(
+          bindings as Parameters<typeof forEachRowBindingParamNames>[0],
+        )) {
+          names.add(name);
+        }
       }
     }
     return names;
@@ -1443,6 +1620,7 @@ export function App() {
               nodes,
               edges,
               parameters,
+              runInputs,
               savedId,
               savedSnapshot,
               dirty: isDirty,
@@ -1462,6 +1640,7 @@ export function App() {
     nodes,
     edges,
     parameters,
+    runInputs,
     savedId,
     savedSnapshot,
     isDirty,
@@ -1544,6 +1723,7 @@ export function App() {
       nodes,
       edges,
       parameters,
+      runInputs,
       savedId,
       savedSnapshot,
       dirty: isDirty,
@@ -1560,6 +1740,7 @@ export function App() {
     setNodes(tab.nodes);
     setEdges(tab.edges);
     setParameters(tab.parameters);
+    setRunInputs(tab.runInputs);
     setFlowName(tab.name);
     setSavedId(tab.savedId);
     setSavedSnapshot(tab.savedSnapshot);
@@ -1579,9 +1760,11 @@ export function App() {
     setUploads([]);
     setConnections([]);
     setSavedFlows([]);
+    setFlowDefinitions({});
     setNodes([]);
     setEdges([]);
     setParameters([]);
+    setRunInputs({});
     setFlowName("Untitled flow");
     setSavedId(null);
     setSavedSnapshot(null);
@@ -1601,12 +1784,13 @@ export function App() {
 
   async function openProject(target: Project): Promise<boolean> {
     try {
-      const [files, conns, all, summaries] = await Promise.all([
+      const [files, conns, all, saved] = await Promise.all([
         fetchFiles(target.id),
         fetchConnections(target.id),
         fetchProjects(),
-        listSavedFlows(target.id),
+        loadSavedFlows(target.id),
       ]);
+      const { summaries, definitions } = saved;
       let initial: FlowTab;
       if (summaries.length > 0) {
         try {
@@ -1625,6 +1809,7 @@ export function App() {
       setUploads(files);
       setConnections(conns);
       setSavedFlows(summaries);
+      setFlowDefinitions(definitions);
       setTabs([initial]);
       setActiveTabKey(initial.key);
       loadTabIntoActiveState(initial);
@@ -1796,7 +1981,9 @@ export function App() {
 
   async function refreshSavedFlows() {
     if (!project) return;
-    setSavedFlows(await listSavedFlows(project.id));
+    const { summaries, definitions } = await loadSavedFlows(project.id);
+    setSavedFlows(summaries);
+    setFlowDefinitions(definitions);
   }
 
   async function saveCurrentFlow(): Promise<boolean> {
@@ -2031,6 +2218,7 @@ export function App() {
         return connectionId && name ? { connectionId, name } : null;
       })
       .filter((s): s is { connectionId: string; name: string } => s !== null);
+    const flowRefs = collectFlowClosure(serializedFlow, flowDefinitions, flowNameById);
     const fileObj = {
       format: "polar-sextant-flow" as const,
       version: 1 as const,
@@ -2039,6 +2227,7 @@ export function App() {
       positions,
       ...(sources.length > 0 ? { sources } : {}),
       ...(connectionRefs.length > 0 ? { connections: connectionRefs } : {}),
+      ...(flowRefs.length > 0 ? { flows: flowRefs } : {}),
     };
     const blob = new Blob([JSON.stringify(fileObj, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -2063,6 +2252,9 @@ export function App() {
     let filePositions: Record<string, { x: number; y: number }> | undefined;
     let sourcesMeta: Array<{ fileId: string; fileName: string }> | undefined;
     let connectionsMeta: Array<{ connectionId: string; name: string }> | undefined;
+    let flowsMeta:
+      | Array<{ flowId: string; name: string; flow?: Flow }>
+      | undefined;
 
     const asFile = FlowFileSchema.safeParse(parsed);
     if (asFile.success) {
@@ -2071,6 +2263,7 @@ export function App() {
       filePositions = asFile.data.positions;
       sourcesMeta = asFile.data.sources;
       connectionsMeta = asFile.data.connections;
+      flowsMeta = asFile.data.flows;
     } else {
       const asFlow = FlowSchema.safeParse(parsed);
       if (!asFlow.success) {
@@ -2133,14 +2326,76 @@ export function App() {
       };
     }
 
+    // Remap referenced saved flows by name; recreate missing ones from the
+    // exported closure (dependency order: callees before callers).
+    if (flowsMeta && flowsMeta.length > 0) {
+      const byName = new Map(savedFlows.map((saved) => [saved.name, saved.id]));
+      const idMap = new Map<string, string>();
+      for (const entry of flowsMeta) {
+        const entryName = entry.name.trim();
+        const existing = entryName ? byName.get(entryName) : undefined;
+        if (existing) idMap.set(entry.flowId, existing);
+      }
+      try {
+        let created = false;
+        for (const entry of flowsMeta) {
+          if (idMap.has(entry.flowId) || !entry.flow) continue;
+          const entryName = entry.name.trim() || "Imported flow";
+          const existing = byName.get(entryName);
+          if (existing) {
+            idMap.set(entry.flowId, existing);
+            continue;
+          }
+          if (!project) throw new Error("No project loaded.");
+          const saved = await saveFlowRequest(project.id, {
+            name: entryName,
+            flow: remapFlowReferences(entry.flow, idMap),
+          });
+          idMap.set(entry.flowId, saved.id);
+          byName.set(entryName, saved.id);
+          created = true;
+        }
+        flow = remapFlowReferences(flow, idMap);
+        if (created) await refreshSavedFlows();
+      } catch (err) {
+        surfaceRunError(
+          new Error(
+            `Import failed: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+        return;
+      }
+    }
+
     addImportedFlowTab(name, flow, filePositions);
+  }
+
+  function runInputErrorMessage(): string | null {
+    const entries = Object.entries(resolvedRunInputs.errors);
+    if (entries.length === 0) return null;
+    return `Run inputs: ${entries.map(([name, error]) => `$${name} — ${error}`).join("; ")}`;
+  }
+
+  function blockOnRunInputErrors(): boolean {
+    const message = runInputErrorMessage();
+    if (!message) return false;
+    setRunError({ message });
+    setShowResults(true);
+    setResultsTab("errors");
+    return true;
   }
 
   async function downloadResult(format: ExportFormat) {
     if (!project || resultsStale) return;
+    if (blockOnRunInputErrors()) return;
     setExporting(true);
     try {
-      const { blob, filename } = await exportFlowRequest(project.id, serializedFlow, format);
+      const { blob, filename } = await exportFlowRequest(
+        project.id,
+        serializedFlow,
+        format,
+        resolvedRunInputs.values,
+      );
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -2156,13 +2411,20 @@ export function App() {
 
   async function execute(nodeId?: string) {
     if (!project) return;
+    if (blockOnRunInputErrors()) return;
     setRunning(true);
     setShowResults(true);
     setResultsTab("preview");
     const runFlow = serializedFlow;
     const runKey = currentRunKey;
     try {
-      const result = await runFlowRequest(project.id, runFlow, nodeId, defaultPreviewRows);
+      const result = await runFlowRequest(
+        project.id,
+        runFlow,
+        nodeId,
+        defaultPreviewRows,
+        resolvedRunInputs.values,
+      );
       setLastRun(result);
       setLastRunKey(runKey);
       setRunError(null);
@@ -2372,7 +2634,11 @@ export function App() {
         breakpoint: "sm",
         collapsed: { desktop: !leftPaneOpened, mobile: !leftPaneOpened },
       }}
-      aside={{ width: 300, breakpoint: "sm" }}
+      aside={{
+        width: 300,
+        breakpoint: "sm",
+        collapsed: { desktop: !inspectorOpened, mobile: !inspectorOpened },
+      }}
       padding={0}
       resize={resize}
     >
@@ -2391,6 +2657,14 @@ export function App() {
               <IconLayoutSidebarLeftExpand size={16} stroke={1.75} />
             )}
           </ActionIcon>
+          <img
+            src="/polar-sextant.svg"
+            alt=""
+            width={24}
+            height={24}
+            draggable={false}
+            style={{ display: "block", flexShrink: 0 }}
+          />
           <Text size="lg" fw={700} mr="xs">
             Polar Sextant
           </Text>
@@ -2620,6 +2894,20 @@ export function App() {
             >
               {showResults ? "Hide preview" : "Show preview"}
             </Button>
+            <ActionIcon
+              variant="subtle"
+              color="gray"
+              aria-label={inspectorOpened ? "Hide inspector" : "Show inspector"}
+              aria-expanded={inspectorOpened}
+              title={inspectorOpened ? "Hide inspector" : "Show inspector"}
+              onClick={() => setInspectorOpened((v) => !v)}
+            >
+              {inspectorOpened ? (
+                <IconLayoutSidebarRightCollapse size={16} stroke={1.75} />
+              ) : (
+                <IconLayoutSidebarRightExpand size={16} stroke={1.75} />
+              )}
+            </ActionIcon>
             <input
               ref={importRef}
               type="file"
@@ -2847,12 +3135,21 @@ export function App() {
 
             <Tabs.Panel value="params" style={{ flex: 1, minHeight: 0 }}>
               <ScrollArea h="100%" offsetScrollbars>
-                <ParametersPanel
-                  parameters={parameters}
-                  usedNames={usedParameterNames}
-                  onChange={updateParameters}
-                  onRequestDelete={handleDeleteParameter}
-                />
+                <Stack gap="md">
+                  <ParametersPanel
+                    parameters={parameters}
+                    usedNames={usedParameterNames}
+                    onChange={updateParameters}
+                    onRequestDelete={handleDeleteParameter}
+                  />
+                  <Divider />
+                  <RunInputsPanel
+                    parameters={parameters}
+                    drafts={runInputs}
+                    errors={resolvedRunInputs.errors}
+                    onChange={setRunInputs}
+                  />
+                </Stack>
               </ScrollArea>
             </Tabs.Panel>
           </Tabs>
@@ -2875,6 +3172,8 @@ export function App() {
               onPreview={(id) => void execute(id)}
               onDelete={deleteNode}
               previewLoading={running}
+              savedFlows={savedFlows}
+              flowDefinitions={flowDefinitions}
             />
           ) : (
             <Stack gap="sm">
@@ -2892,6 +3191,7 @@ export function App() {
                       node.data.flowData as Record<string, unknown>,
                       uploadsById,
                       connectionsById,
+                      flowNameById,
                     );
                     return (
                       <UnstyledButton
@@ -3280,40 +3580,14 @@ export function App() {
                 <Stack h="100%" gap={0}>
                   {lastRun ? (
                     <>
-                      {(resultsStale || lastRun.truncated) && (
+                      {resultsStale && (
                         <Stack gap={4} px="sm" pt="xs" style={{ flexShrink: 0 }}>
-                          {resultsStale && (
-                            <Alert color="yellow" variant="light" p="xs">
-                              <Text size="xs">
-                                Results are stale — the flow changed since this run. Rerun to
-                                refresh; export is disabled until then.
-                              </Text>
-                            </Alert>
-                          )}
-                          {lastRun.truncated && (
-                            <Alert color="blue" variant="light" p="xs">
-                              <Group gap="xs" justify="space-between" wrap="nowrap">
-                                <Text size="xs">
-                                  Showing the first{" "}
-                                  {lastRun.preview.rows.length.toLocaleString()}
-                                  {lastRun.totalRows !== undefined
-                                    ? ` of ${lastRun.totalRows.toLocaleString()}`
-                                    : ""}{" "}
-                                  rows — preview is capped at{" "}
-                                  {effectivePreviewLimit.toLocaleString()} rows. Export
-                                  downloads the full result.
-                                </Text>
-                                <Button
-                                  size="xs"
-                                  variant="subtle"
-                                  style={{ flexShrink: 0 }}
-                                  onClick={() => setSettingsOpen(true)}
-                                >
-                                  Change limit
-                                </Button>
-                              </Group>
-                            </Alert>
-                          )}
+                          <Alert color="yellow" variant="light" p="xs">
+                            <Text size="xs">
+                              Results are stale — the flow changed since this run. Rerun to
+                              refresh; export is disabled until then.
+                            </Text>
+                          </Alert>
                         </Stack>
                       )}
                       <div
@@ -3328,6 +3602,16 @@ export function App() {
                           payload={lastRun.preview}
                           exporting={exporting}
                           stale={resultsStale}
+                          truncation={
+                            lastRun.truncated
+                              ? {
+                                  rows: lastRun.preview.rows.length,
+                                  totalRows: lastRun.totalRows,
+                                  limit: effectivePreviewLimit,
+                                  onChangeLimit: () => setSettingsOpen(true),
+                                }
+                              : undefined
+                          }
                           onExport={(format) => void downloadResult(format)}
                         />
                       </div>
@@ -3341,7 +3625,13 @@ export function App() {
               </Tabs.Panel>
 
               <Tabs.Panel value="code" style={{ flex: 1, minHeight: 0 }}>
-                <CodePanel flow={serializedFlow} uploads={uploads} connections={connections} />
+                <CodePanel
+                  flow={serializedFlow}
+                  uploads={uploads}
+                  connections={connections}
+                  parameterValues={resolvedRunInputs.values}
+                  flowDefinitions={flowDefinitions}
+                />
               </Tabs.Panel>
 
               <Tabs.Panel value="schema" style={{ flex: 1, minHeight: 0 }}>

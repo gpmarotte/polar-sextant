@@ -28,9 +28,10 @@ New flows start empty; an output node is optional.
   plus `void` dependency ports carrying boolean signals — logic nodes
   (`and`/`or`/`xor`/`not`) fold those signals to gate downstream work.
 - **Node kinds**: `source` (uploaded file), `dbQuery` (SQL select),
-  `filter`, `select`, `withColumn`, `sort`, `groupBy`, `join`, `union`,
-  `split`, `and`/`or`/`xor`/`not`, `limit`, `insert`, `executeSql`, and
-  optional `output`. `withColumn` expressions are a closed set (copy
+  `filter` (filter rows by values), `columnFilter` (keep/drop columns by
+  name rules, with string parameters), `select`, `withColumn`, `sort`,
+  `groupBy`, `join`, `union`, `split`, `and`/`or`/`xor`/`not`, `limit`,
+  `insert`, `executeSql`, and optional `output`. `withColumn` expressions are a closed set (copy
   column, literal, binary `+ − × ÷`, cast) — no arbitrary code in
   transforms.
 - **Sources vault**: drag & drop uploads (CSV/JSON/NDJSON/Parquet,

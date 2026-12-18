@@ -80,9 +80,11 @@ describe("generateTypeScriptCode", () => {
     expect(srcIdx).toBeGreaterThan(-1);
     expect(srcIdx).toBeLessThan(filterIdx);
     expect(filterIdx).toBeLessThan(joinIdx);
+    expect(ts).toContain("async function polarSextantFlow() {");
     expect(ts).toContain("const lim = g.limit(5);");
     expect(ts).toContain("const out = lim;");
-    expect(ts).toContain("const result = await out.collect();");
+    expect(ts).toContain("return out;");
+    expect(ts).toContain("const result = await (await polarSextantFlow()).collect();");
     expect(ts).toContain("console.log(result.toString());");
   });
 
@@ -102,7 +104,9 @@ describe("generateTypeScriptCode", () => {
     const empty: Flow = { version: 1, nodes: [], edges: [] };
     const code = generateTypeScriptCode(empty);
     expect(code).toContain('import pl from "nodejs-polars";');
+    expect(code).toContain("async function polarSextantFlow() {");
     expect(code).toContain("(empty flow");
+    expect(code).not.toContain("console.log(result.toString());");
   });
 });
 
@@ -126,10 +130,20 @@ describe("generatePythonCode", () => {
     expect(py).toContain('pl.len().alias("n")');
   });
 
-  it("ends with result assignment and print", () => {
+  it("ends with a flow function, result assignment, and print", () => {
+    expect(py).toContain("def polar_sextant_flow():");
     expect(py).toContain("g.head(5)");
-    expect(py).toContain("result = out");
+    expect(py).toContain("    return out");
+    expect(py).toContain("result = polar_sextant_flow()");
     expect(py).toContain("print(result)");
+  });
+
+  it("handles an empty flow without an entrypoint", () => {
+    const empty: Flow = { version: 1, nodes: [], edges: [] };
+    const code = generatePythonCode(empty);
+    expect(code).toContain("def polar_sextant_flow():");
+    expect(code).toContain("(empty flow");
+    expect(code).not.toContain("result = polar_sextant_flow()");
   });
 });
 

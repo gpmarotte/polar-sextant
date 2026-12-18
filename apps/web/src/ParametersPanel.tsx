@@ -4,6 +4,7 @@ import {
   Alert,
   Badge,
   Button,
+  Checkbox,
   Group,
   Modal,
   Select,
@@ -13,6 +14,7 @@ import {
 } from "@mantine/core";
 import { IconPencil, IconPlus, IconTrash, IconVariable } from "@tabler/icons-react";
 import type { FlowParameter, FlowParameterType } from "@polar-sextant/flow";
+import { formatParameterValue, parseParameterText } from "./runInputs";
 
 const PARAM_TYPES: Array<{ value: FlowParameterType; label: string }> = [
   { value: "string", label: "string" },
@@ -28,51 +30,22 @@ interface ParamDraft {
   /** Unparsed default text (comma-separated for list types). */
   defaultText: string;
   description: string;
-}
-
-function valueToText(value: FlowParameter["defaultValue"]): string {
-  if (Array.isArray(value)) return value.join(", ");
-  return String(value);
+  input: boolean;
 }
 
 function toDraft(param: FlowParameter): ParamDraft {
   return {
     name: param.name,
     type: param.type,
-    defaultText: valueToText(param.defaultValue),
+    defaultText: formatParameterValue(param.defaultValue),
     description: param.description ?? "",
+    input: param.input === true,
   };
 }
 
-const NUMBER_TEXT = /^-?\d+(\.\d+)?$/;
-
 /** Parse a draft's default text under its type; null when it doesn't parse. */
 function parseDefault(draft: ParamDraft): FlowParameter["defaultValue"] | null {
-  const text = draft.defaultText;
-  switch (draft.type) {
-    case "string":
-      return text;
-    case "number": {
-      const trimmed = text.trim();
-      return NUMBER_TEXT.test(trimmed) ? Number(trimmed) : null;
-    }
-    case "boolean":
-      return text.trim() === "true" ? true : text.trim() === "false" ? false : null;
-    case "string[]":
-      return text
-        .split(",")
-        .map((part) => part.trim())
-        .filter((part) => part !== "");
-    case "number[]": {
-      const parts = text
-        .split(",")
-        .map((part) => part.trim())
-        .filter((part) => part !== "");
-      return parts.every((part) => NUMBER_TEXT.test(part))
-        ? parts.map(Number)
-        : null;
-    }
-  }
+  return parseParameterText(draft.type, draft.defaultText);
 }
 
 function draftError(draft: ParamDraft, otherNames: readonly string[]): string | null {
@@ -91,7 +64,13 @@ function draftError(draft: ParamDraft, otherNames: readonly string[]): string | 
 
 /** Best-effort default text when the declared type changes. */
 function defaultTextForType(type: FlowParameterType, previousText: string): string {
-  const probe: ParamDraft = { name: "x", type, defaultText: previousText, description: "" };
+  const probe: ParamDraft = {
+    name: "x",
+    type,
+    defaultText: previousText,
+    description: "",
+    input: false,
+  };
   if (parseDefault(probe) !== null) return previousText;
   switch (type) {
     case "number":
@@ -110,6 +89,7 @@ function draftToParameter(draft: ParamDraft): FlowParameter {
     // Caller validated with draftError, so this never parses to null.
     defaultValue: parseDefault(draft) ?? "",
     ...(draft.description.trim() ? { description: draft.description.trim() } : {}),
+    ...(draft.input ? { input: true } : {}),
   };
 }
 
@@ -133,7 +113,13 @@ function ParameterForm({
   const [draft, setDraft] = useState<ParamDraft>(() =>
     editing
       ? toDraft(editing)
-      : { name: suggestedName, type: "string", defaultText: "", description: "" },
+      : {
+          name: suggestedName,
+          type: "string",
+          defaultText: "",
+          description: "",
+          input: false,
+        },
   );
   const update = (patch: Partial<ParamDraft>) =>
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -146,7 +132,7 @@ function ParameterForm({
     <Stack gap="xs">
       <TextInput
         label="Name"
-        description="Referenced in filter/split conditions as $name"
+        description="Referenced in filter, split, or column filter rules as $name"
         placeholder="minPrice"
         value={draft.name}
         onChange={(e) => update({ name: e.currentTarget.value })}
@@ -192,6 +178,12 @@ function ParameterForm({
         value={draft.description}
         onChange={(e) => update({ description: e.currentTarget.value })}
       />
+      <Checkbox
+        label="Expose as run input"
+        description="Overridable per run and export (and bindable by a calling flow); defaults still apply when unset."
+        checked={draft.input}
+        onChange={(e) => update({ input: e.currentTarget.checked })}
+      />
       {renamingInUse && (
         <Alert color="yellow" variant="light">
           This parameter is in use — renaming it breaks conditions referencing{" "}
@@ -217,7 +209,7 @@ function ParameterForm({
 
 interface ParametersPanelProps {
   parameters: FlowParameter[];
-  /** Names referenced by a filter/split condition (`$name`). */
+  /** Names referenced by filter, split, or column filter rules (`$name`). */
   usedNames?: ReadonlySet<string>;
   onChange: (next: FlowParameter[]) => void;
   /** App-level delete request (scans all flows and confirms consequences). */
@@ -269,8 +261,9 @@ export function ParametersPanel({
         )}
       </Group>
       <Text size="xs" c="dimmed">
-        Named values referenced as <code>$name</code> in filter/split conditions. Define
-        once, reuse everywhere.
+        Named values referenced as <code>$name</code> in filter, split, and column
+        filter rules. Define once, reuse everywhere; mark them as inputs to override
+        them per run.
       </Text>
       {parameters.length === 0 && (
         <Text size="xs" c="dimmed">
@@ -283,7 +276,8 @@ export function ParametersPanel({
             const inUse = usedNames?.has(param.name) ?? false;
             const subtitle = [
               param.type,
-              valueToText(param.defaultValue) || "∅",
+              ...(param.input === true ? ["input"] : []),
+              formatParameterValue(param.defaultValue) || "∅",
               ...(param.description ? [param.description] : []),
               ...(inUse ? ["in use"] : []),
             ].join(" · ");
@@ -318,7 +312,7 @@ export function ParametersPanel({
                     color="red"
                     title={
                       inUse
-                        ? "In use by a filter/split condition — deleting it will break runs until the reference is changed"
+                        ? "In use by a filter, split, or column filter rule — deleting it will break runs until the reference is changed"
                         : "Delete parameter"
                     }
                     aria-label={`Delete parameter ${param.name}`}

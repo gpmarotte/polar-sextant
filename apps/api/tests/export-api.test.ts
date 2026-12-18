@@ -104,4 +104,49 @@ describe("POST /api/projects/:projectId/flows/export", () => {
     const body = (await res.json()) as { error: string };
     expect(body.error).toContain("Invalid export request");
   });
+
+  it("applies declared run input overrides when exporting", async () => {
+    const fileId = await uploadCsv("id,val\n1,1\n2,5\n3,9\n");
+    const flow = {
+      version: 1,
+      parameters: [
+        { name: "minVal", type: "number", defaultValue: 0, input: true },
+        { name: "internal", type: "number", defaultValue: 0 },
+      ],
+      nodes: [
+        { id: "s", type: "source", data: { fileId } },
+        {
+          id: "f",
+          type: "filter",
+          data: {
+            conditions: [
+              { column: "val", op: "gt", value: { kind: "param", name: "minVal" } },
+            ],
+          },
+        },
+        { id: "out", type: "output", data: {} },
+      ],
+      edges: [
+        { source: "s", target: "f" },
+        { source: "f", target: "out" },
+      ],
+    };
+
+    const res = await fetch(`${projectPath}/flows/export`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ flow, format: "csv", parameters: { minVal: 4 } }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.text()).trim().split("\n")).toEqual(["id,val", "2,5", "3,9"]);
+
+    const rejected = await fetch(`${projectPath}/flows/export`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ flow, format: "csv", parameters: { internal: 1 } }),
+    });
+    expect(rejected.status).toBe(400);
+    const rejectedBody = (await rejected.json()) as { error: string };
+    expect(rejectedBody.error).toContain("not declared as a run input");
+  });
 });

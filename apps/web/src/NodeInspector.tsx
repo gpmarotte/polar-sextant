@@ -10,6 +10,7 @@ import {
   Loader,
   MultiSelect,
   NumberInput,
+  SegmentedControl,
   Select,
   Stack,
   Switch,
@@ -21,17 +22,27 @@ import type {
   AggFn,
   BinaryOp,
   CastDtype,
+  ColumnFilterCondition,
+  ColumnFilterMode,
+  ColumnFilterOp,
   ColumnSchema,
   DbConnectionInfo,
   DerivedColumn,
   FilterCondition,
   FilterOp,
+  Flow,
   FlowNode,
+  FlowParameter,
+  FlowParameterType,
+  FlowParameterValue,
+  ForEachRowBinding,
+  ForEachRowData,
   JoinHow,
   FileInfo,
-  FlowParameter,
   Operand,
   PivotAggFn,
+  RunFlowBinding,
+  RunFlowData,
 } from "@polar-sextant/flow";
 import { extractSqlParameterRefs, normalizeFilterValue } from "@polar-sextant/flow";
 import { IconRefresh } from "@tabler/icons-react";
@@ -50,7 +61,7 @@ export interface NodeInspectorProps {
   node: GraphNode;
   uploads: FileInfo[];
   connections: DbConnectionInfo[];
-  /** Flow-global parameters available as filter/split `$param` values. */
+  /** Flow-global parameters available as filter, split, or column filter `$param` values. */
   parameters: FlowParameter[];
   /** Column names available at this node's input (for pickers). */
   columnNames: string[];
@@ -60,6 +71,10 @@ export interface NodeInspectorProps {
   onPreview: (nodeId: string) => void;
   onDelete: (nodeId: string) => void;
   previewLoading: boolean;
+  /** Saved flows in the active project (picker for Run Flow nodes). */
+  savedFlows?: Array<{ id: string; name: string; updatedAt: string }>;
+  /** Saved flow definitions keyed by id (drives Run Flow binding editors). */
+  flowDefinitions?: Readonly<Record<string, Flow>>;
 }
 
 type DataOf<K extends FlowNode["type"]> = Extract<FlowNode, { type: K }>["data"];
@@ -544,6 +559,261 @@ function FilterForm({
       inputSchema={inputSchema}
       parameters={parameters}
     />
+  );
+}
+
+const COLUMN_FILTER_OP_OPTIONS: Array<{ value: ColumnFilterOp; label: string }> = [
+  { value: "eq", label: "= equals" },
+  { value: "neq", label: "≠ not equals" },
+  { value: "contains", label: "contains" },
+  { value: "notContains", label: "doesn't contain" },
+  { value: "startsWith", label: "starts with" },
+  { value: "endsWith", label: "ends with" },
+];
+
+interface ColumnFilterDraft {
+  op: ColumnFilterOp;
+  source: "literal" | "param";
+  paramName: string;
+  valueText: string;
+}
+
+function columnConditionsToDrafts(
+  conditions: ColumnFilterCondition[],
+): ColumnFilterDraft[] {
+  return conditions.map((condition) => {
+    const normalized = normalizeFilterValue(condition.value);
+    if (normalized?.kind === "param") {
+      return {
+        op: condition.op,
+        source: "param" as const,
+        paramName: normalized.name,
+        valueText: "",
+      };
+    }
+    return {
+      op: condition.op,
+      source: "literal" as const,
+      paramName: "",
+      valueText: valueToText(normalized?.value),
+    };
+  });
+}
+
+function columnDraftsToConditions(drafts: ColumnFilterDraft[]): ColumnFilterCondition[] {
+  return drafts.map((draft) => {
+    if (draft.source === "param" && draft.paramName.trim()) {
+      return {
+        op: draft.op,
+        value: { kind: "param", name: draft.paramName.trim() },
+      };
+    }
+    return {
+      op: draft.op,
+      value: { kind: "literal", value: draft.valueText },
+    };
+  });
+}
+
+function ColumnFilterConditionsEditor({
+  drafts,
+  onChange,
+  parameters,
+}: {
+  drafts: ColumnFilterDraft[];
+  onChange: (drafts: ColumnFilterDraft[]) => void;
+  parameters: FlowParameter[];
+}) {
+  const update = (index: number, patch: Partial<ColumnFilterDraft>) =>
+    onChange(drafts.map((c, i) => (i === index ? { ...c, ...patch } : c)));
+  const stringParams = parameters.filter((param) => param.type === "string");
+
+  return (
+    <Stack gap="xs">
+      {drafts.map((condition, i) => {
+        const ruleNumber = i + 1;
+        const paramFits =
+          condition.source !== "param" ||
+          condition.paramName === "" ||
+          stringParams.some((param) => param.name === condition.paramName);
+        return (
+          <Stack key={i} gap={6}>
+            {i > 0 && (
+              <Group gap="xs" wrap="nowrap" aria-hidden="true">
+                <Divider style={{ flex: 1 }} />
+                <Text size="xs" fw={600} c="dimmed">
+                  AND
+                </Text>
+                <Divider style={{ flex: 1 }} />
+              </Group>
+            )}
+            <Stack
+              gap="xs"
+              p="xs"
+              role="group"
+              aria-label={`Rule ${ruleNumber}${
+                i > 0 ? ", combined with previous rule using AND" : ""
+              }`}
+              style={{
+                border: "1px solid var(--mantine-color-default-border)",
+                borderRadius: "var(--mantine-radius-sm)",
+              }}
+            >
+              <Group justify="space-between" align="center" wrap="nowrap">
+                <Text size="xs" fw={600} c="dimmed">
+                  Rule {ruleNumber}
+                </Text>
+                <RemoveButton
+                  label={`Remove rule ${ruleNumber}`}
+                  onClick={() => onChange(drafts.filter((_, j) => j !== i))}
+                />
+              </Group>
+              <Select
+                label="Operator"
+                aria-label={`Rule ${ruleNumber} operator`}
+                data={COLUMN_FILTER_OP_OPTIONS}
+                value={condition.op}
+                onChange={(value) =>
+                  update(i, { op: (value as ColumnFilterOp) ?? "contains" })
+                }
+              />
+              <Group gap="xs" align="flex-end" wrap="nowrap">
+                <Select
+                  label="Value source"
+                  aria-label={`Rule ${ruleNumber} value source`}
+                  w={105}
+                  data={[
+                    { value: "literal", label: "Literal" },
+                    { value: "param", label: "Parameter" },
+                  ]}
+                  value={condition.source}
+                  onChange={(value) => {
+                    const source = (value as ColumnFilterDraft["source"]) ?? "literal";
+                    update(i, {
+                      source,
+                      paramName:
+                        source === "param" && !paramFits
+                          ? (stringParams[0]?.name ?? "")
+                          : condition.paramName,
+                    });
+                  }}
+                />
+                {condition.source === "param" ? (
+                  stringParams.length > 0 ? (
+                    <Select
+                      style={{ flex: 1, minWidth: 0 }}
+                      label="Parameter"
+                      aria-label={`Rule ${ruleNumber} parameter`}
+                      searchable
+                      placeholder="Pick a string parameter"
+                      data={stringParams.map((param) => ({
+                        value: param.name,
+                        label: `$${param.name} · ${param.type}`,
+                      }))}
+                      value={condition.paramName || null}
+                      onChange={(value) => update(i, { paramName: value ?? "" })}
+                    />
+                  ) : (
+                    <Text size="xs" c="dimmed" style={{ flex: 1, paddingBottom: 6 }}>
+                      No string parameters defined — add one in the Parameters tab.
+                    </Text>
+                  )
+                ) : (
+                  <TextInput
+                    style={{ flex: 1, minWidth: 0 }}
+                    label="Value"
+                    aria-label={`Rule ${ruleNumber} value`}
+                    placeholder="column name text"
+                    value={condition.valueText}
+                    onChange={(event) =>
+                      update(i, { valueText: event.currentTarget.value })
+                    }
+                  />
+                )}
+              </Group>
+            </Stack>
+          </Stack>
+        );
+      })}
+      {drafts.length === 0 && (
+        <Text size="sm" c="dimmed">
+          No rules yet. Add a rule below to filter columns.
+        </Text>
+      )}
+      <Button
+        variant="light"
+        onClick={() =>
+          onChange([
+            ...drafts,
+            {
+              op: "contains",
+              source: "literal",
+              paramName: "",
+              valueText: "",
+            },
+          ])
+        }
+      >
+        + Add rule (AND)
+      </Button>
+    </Stack>
+  );
+}
+
+function ColumnFilterForm({
+  initial,
+  parameters,
+  onApply,
+}: {
+  initial: DataOf<"columnFilter">;
+  parameters: FlowParameter[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useAutoAppliedState<{
+    mode: ColumnFilterMode;
+    conditions: ColumnFilterDraft[];
+  }>(
+    {
+      mode: initial.mode ?? "keep",
+      conditions: columnConditionsToDrafts(initial.conditions),
+    },
+    (next) => ({
+      mode: next.mode,
+      conditions: columnDraftsToConditions(next.conditions),
+    }),
+    onApply,
+  );
+
+  return (
+    <Stack gap="sm">
+      <SegmentedControl
+        aria-label="Column filter mode"
+        fullWidth
+        data={[
+          { value: "keep", label: "Keep matching" },
+          { value: "drop", label: "Drop matching" },
+        ]}
+        value={draft.mode}
+        onChange={(value) =>
+          setDraft((prev) => ({
+            ...prev,
+            mode: (value as ColumnFilterMode) ?? "keep",
+          }))
+        }
+      />
+      <Text size="xs" c="dimmed">
+        {draft.mode === "drop"
+          ? "Columns whose names match every rule are removed from the output."
+          : "Columns whose names match every rule are kept in the output."}
+      </Text>
+      <ColumnFilterConditionsEditor
+        drafts={draft.conditions}
+        onChange={(conditions) =>
+          setDraft((prev) => ({ ...prev, conditions }))
+        }
+        parameters={parameters}
+      />
+    </Stack>
   );
 }
 
@@ -2046,6 +2316,619 @@ function DbExecuteForm({
   );
 }
 
+
+interface RunFlowBindingDraft {
+  source: "literal" | "param";
+  paramName: string;
+  valueText: string;
+}
+
+interface RunFlowDraft {
+  flowId: string;
+  bindings: Record<string, RunFlowBindingDraft>;
+}
+
+function runFlowValueText(value: FlowParameterValue): string {
+  if (Array.isArray(value)) return value.join(", ");
+  return String(value);
+}
+
+function runFlowLiteral(type: FlowParameterType, text: string): FlowParameterValue {
+  switch (type) {
+    case "string":
+      return text;
+    case "number": {
+      const parsed = Number(text.trim());
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    case "boolean":
+      return text.trim() === "true";
+    case "string[]":
+      return text
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+    case "number[]":
+      return text
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map(Number)
+        .filter(Number.isFinite);
+  }
+}
+
+function runFlowDraftFromData(data: RunFlowData): RunFlowDraft {
+  const bindings: Record<string, RunFlowBindingDraft> = {};
+  for (const [name, binding] of Object.entries(data.bindings ?? {})) {
+    bindings[name] =
+      binding.kind === "param"
+        ? { source: "param", paramName: binding.name, valueText: "" }
+        : {
+            source: "literal",
+            paramName: "",
+            valueText: runFlowValueText(binding.value),
+          };
+  }
+  return { flowId: data.flowId ?? "", bindings };
+}
+
+function RunFlowForm({
+  initial,
+  savedFlows,
+  flowDefinitions,
+  parameters,
+  onApply,
+}: {
+  initial: DataOf<"runFlow">;
+  savedFlows: Array<{ id: string; name: string; updatedAt: string }>;
+  flowDefinitions: Readonly<Record<string, Flow>>;
+  parameters: FlowParameter[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [draft, update] = useAutoAppliedState<RunFlowDraft>(
+    runFlowDraftFromData(initial),
+    (next) => {
+      const callee = flowDefinitions[next.flowId];
+      const inputParams = (callee?.parameters ?? []).filter((p) => p.input === true);
+      const bindings: Record<string, RunFlowBinding> = {};
+      for (const param of inputParams) {
+        const binding = next.bindings[param.name] ?? {
+          source: "literal" as const,
+          paramName: "",
+          valueText: runFlowValueText(param.defaultValue),
+        };
+        if (binding.source === "param") {
+          const name = binding.paramName.trim();
+          if (name) bindings[param.name] = { kind: "param", name };
+        } else {
+          bindings[param.name] = {
+            kind: "literal",
+            value: runFlowLiteral(param.type, binding.valueText),
+          };
+        }
+      }
+      return { flowId: next.flowId, bindings };
+    },
+    onApply,
+  );
+
+  const callee = flowDefinitions[draft.flowId];
+  const inputParams = (callee?.parameters ?? []).filter((param) => param.input === true);
+  const flowOptions = savedFlows.map((flow) => ({ value: flow.id, label: flow.name }));
+  if (draft.flowId && !flowOptions.some((option) => option.value === draft.flowId)) {
+    flowOptions.push({ value: draft.flowId, label: `${draft.flowId} (missing flow)` });
+  }
+
+  const updateBinding = (name: string, next: RunFlowBindingDraft) =>
+    update((prev) => ({
+      ...prev,
+      bindings: { ...prev.bindings, [name]: next },
+    }));
+
+  return (
+    <Stack gap="sm">
+      <Select
+        label="Saved flow"
+        placeholder="Pick a saved flow"
+        clearable
+        searchable={flowOptions.length > 5}
+        data={flowOptions}
+        value={draft.flowId || null}
+        onChange={(value) => {
+          const flowId = value ?? "";
+          const nextCallee = flowDefinitions[flowId];
+          const bindings: Record<string, RunFlowBindingDraft> = {};
+          for (const param of nextCallee?.parameters ?? []) {
+            if (param.input !== true) continue;
+            bindings[param.name] = {
+              source: "literal",
+              paramName: "",
+              valueText: runFlowValueText(param.defaultValue),
+            };
+          }
+          update({ flowId, bindings });
+        }}
+      />
+      {savedFlows.length === 0 && (
+        <Text size="xs" c="dimmed">
+          No saved flows in this project yet — save a flow first, then pick it here.
+        </Text>
+      )}
+      {draft.flowId && !callee && (
+        <Text size="xs" c="red">
+          Flow definition unavailable — the referenced saved flow may have been deleted.
+        </Text>
+      )}
+      {callee && inputParams.length === 0 && (
+        <Text size="xs" c="dimmed">
+          This flow has no input parameters (parameters marked as inputs). It runs with
+          its declared defaults.
+        </Text>
+      )}
+      {inputParams.map((param) => {
+        const binding = draft.bindings[param.name] ?? {
+          source: "literal" as const,
+          paramName: "",
+          valueText: runFlowValueText(param.defaultValue),
+        };
+        const compatible = parameters.filter((caller) => caller.type === param.type);
+        const callerOptions = compatible.map((caller) => ({
+          value: caller.name,
+          label: `$${caller.name} · ${caller.type}`,
+        }));
+        if (
+          binding.source === "param" &&
+          binding.paramName &&
+          !callerOptions.some((option) => option.value === binding.paramName)
+        ) {
+          callerOptions.push({
+            value: binding.paramName,
+            label: `$${binding.paramName} (missing)`,
+          });
+        }
+        return (
+          <Stack
+            key={param.name}
+            gap={6}
+            p="xs"
+            style={{
+              border: "1px solid var(--mantine-color-default-border)",
+              borderRadius: "var(--mantine-radius-sm)",
+            }}
+          >
+            <Group justify="space-between" gap="xs" wrap="nowrap">
+              <Text size="xs" fw={600}>
+                {param.name}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {param.type}
+              </Text>
+            </Group>
+            {param.description && (
+              <Text size="xs" c="dimmed">
+                {param.description}
+              </Text>
+            )}
+            <Group gap="xs" align="flex-end" wrap="nowrap">
+              <Select
+                label="Source"
+                aria-label={`Binding source for ${param.name}`}
+                w={110}
+                data={[
+                  { value: "literal", label: "Literal" },
+                  { value: "param", label: "Parameter" },
+                ]}
+                value={binding.source}
+                onChange={(value) => {
+                  const source = (value as RunFlowBindingDraft["source"]) ?? "literal";
+                  updateBinding(param.name, {
+                    source,
+                    paramName:
+                      source === "param" ? (compatible[0]?.name ?? "") : binding.paramName,
+                    valueText:
+                      source === "literal" && !binding.valueText
+                        ? runFlowValueText(param.defaultValue)
+                        : binding.valueText,
+                  });
+                }}
+              />
+              {binding.source === "param" ? (
+                compatible.length > 0 ? (
+                  <Select
+                    style={{ flex: 1, minWidth: 0 }}
+                    label="Caller parameter"
+                    aria-label={`Caller parameter for ${param.name}`}
+                    searchable
+                    placeholder="Pick a parameter"
+                    data={callerOptions}
+                    value={binding.paramName || null}
+                    onChange={(value) =>
+                      updateBinding(param.name, {
+                        ...binding,
+                        paramName: value ?? "",
+                      })
+                    }
+                  />
+                ) : (
+                  <Text size="xs" c="dimmed" style={{ flex: 1, paddingBottom: 6 }}>
+                    No caller parameter of type "{param.type}" — define one in the Parameters
+                    tab.
+                  </Text>
+                )
+              ) : param.type === "boolean" ? (
+                <Select
+                  style={{ flex: 1, minWidth: 0 }}
+                  label="Value"
+                  aria-label={`Value for ${param.name}`}
+                  data={[
+                    { value: "true", label: "true" },
+                    { value: "false", label: "false" },
+                  ]}
+                  value={binding.valueText === "false" ? "false" : "true"}
+                  onChange={(value) =>
+                    updateBinding(param.name, {
+                      ...binding,
+                      valueText: value ?? "true",
+                    })
+                  }
+                />
+              ) : (
+                <TextInput
+                  style={{ flex: 1, minWidth: 0 }}
+                  label="Value"
+                  aria-label={`Value for ${param.name}`}
+                  placeholder={
+                    param.type === "string[]" || param.type === "number[]"
+                      ? "comma-separated"
+                      : param.type === "number"
+                        ? "number"
+                        : "text"
+                  }
+                  value={binding.valueText}
+                  onChange={(event) =>
+                    updateBinding(param.name, {
+                      ...binding,
+                      valueText: event.currentTarget.value,
+                    })
+                  }
+                />
+              )}
+            </Group>
+          </Stack>
+        );
+      })}
+    </Stack>
+  );
+}
+
+interface ForEachRowBindingDraft {
+  source: "literal" | "param" | "column";
+  paramName: string;
+  column: string;
+  valueText: string;
+}
+
+interface ForEachRowDraft {
+  flowId: string;
+  bindings: Record<string, ForEachRowBindingDraft>;
+}
+
+function forEachRowDraftFromData(data: ForEachRowData): ForEachRowDraft {
+  const bindings: Record<string, ForEachRowBindingDraft> = {};
+  for (const [name, binding] of Object.entries(data.bindings ?? {})) {
+    bindings[name] =
+      binding.kind === "param"
+        ? { source: "param", paramName: binding.name, column: "", valueText: "" }
+        : binding.kind === "column"
+          ? { source: "column", paramName: "", column: binding.column, valueText: "" }
+          : {
+              source: "literal",
+              paramName: "",
+              column: "",
+              valueText: runFlowValueText(binding.value),
+            };
+  }
+  return { flowId: data.flowId ?? "", bindings };
+}
+
+function isScalarParameterType(type: FlowParameterType): boolean {
+  return type === "string" || type === "number" || type === "boolean";
+}
+
+/** Whether an input column dtype can supply a scalar parameter type (mirrors engine). */
+function columnMatchesParameter(dtype: string, type: FlowParameterType): boolean {
+  switch (type) {
+    case "string":
+      return /^(String|Utf8|Categorical|Enum)/i.test(dtype);
+    case "number":
+      return /^(Int|UInt|Float|Decimal)/i.test(dtype);
+    case "boolean":
+      return /^(Bool|Boolean)$/i.test(dtype);
+    default:
+      return false;
+  }
+}
+
+function ForEachRowForm({
+  initial,
+  savedFlows,
+  flowDefinitions,
+  parameters,
+  inputSchema,
+  onApply,
+}: {
+  initial: DataOf<"forEachRow">;
+  savedFlows: Array<{ id: string; name: string; updatedAt: string }>;
+  flowDefinitions: Readonly<Record<string, Flow>>;
+  parameters: FlowParameter[];
+  inputSchema: ColumnSchema[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [draft, update] = useAutoAppliedState<ForEachRowDraft>(
+    forEachRowDraftFromData(initial),
+    (next) => {
+      const callee = flowDefinitions[next.flowId];
+      const inputParams = (callee?.parameters ?? []).filter((p) => p.input === true);
+      const bindings: Record<string, ForEachRowBinding> = {};
+      for (const param of inputParams) {
+        const binding = next.bindings[param.name] ?? {
+          source: "literal" as const,
+          paramName: "",
+          column: "",
+          valueText: runFlowValueText(param.defaultValue),
+        };
+        if (binding.source === "param") {
+          const name = binding.paramName.trim();
+          if (name) bindings[param.name] = { kind: "param", name };
+        } else if (binding.source === "column" && isScalarParameterType(param.type)) {
+          const column = binding.column.trim();
+          if (column) bindings[param.name] = { kind: "column", column };
+        } else {
+          bindings[param.name] = {
+            kind: "literal",
+            value: runFlowLiteral(param.type, binding.valueText),
+          };
+        }
+      }
+      return { flowId: next.flowId, bindings };
+    },
+    onApply,
+  );
+
+  const callee = flowDefinitions[draft.flowId];
+  const inputParams = (callee?.parameters ?? []).filter((param) => param.input === true);
+  const flowOptions = savedFlows.map((flow) => ({ value: flow.id, label: flow.name }));
+  if (draft.flowId && !flowOptions.some((option) => option.value === draft.flowId)) {
+    flowOptions.push({ value: draft.flowId, label: `${draft.flowId} (missing flow)` });
+  }
+
+  const updateBinding = (name: string, next: ForEachRowBindingDraft) =>
+    update((prev) => ({
+      ...prev,
+      bindings: { ...prev.bindings, [name]: next },
+    }));
+
+  return (
+    <Stack gap="sm">
+      <Select
+        label="Saved flow"
+        placeholder="Pick a saved flow"
+        clearable
+        searchable={flowOptions.length > 5}
+        data={flowOptions}
+        value={draft.flowId || null}
+        onChange={(value) => {
+          const flowId = value ?? "";
+          const nextCallee = flowDefinitions[flowId];
+          const bindings: Record<string, ForEachRowBindingDraft> = {};
+          for (const param of nextCallee?.parameters ?? []) {
+            if (param.input !== true) continue;
+            bindings[param.name] = {
+              source: "literal",
+              paramName: "",
+              column: "",
+              valueText: runFlowValueText(param.defaultValue),
+            };
+          }
+          update({ flowId, bindings });
+        }}
+      />
+      {savedFlows.length === 0 && (
+        <Text size="xs" c="dimmed">
+          No saved flows in this project yet — save a flow first, then pick it here.
+        </Text>
+      )}
+      {draft.flowId && !callee && (
+        <Text size="xs" c="red">
+          Flow definition unavailable — the referenced saved flow may have been deleted.
+        </Text>
+      )}
+      {callee && inputParams.length === 0 && (
+        <Text size="xs" c="dimmed">
+          This flow has no input parameters (parameters marked as inputs). It runs with
+          its declared defaults once per input row.
+        </Text>
+      )}
+      {inputParams.map((param) => {
+        const binding = draft.bindings[param.name] ?? {
+          source: "literal" as const,
+          paramName: "",
+          column: "",
+          valueText: runFlowValueText(param.defaultValue),
+        };
+        const scalar = isScalarParameterType(param.type);
+        const source =
+          !scalar && binding.source === "column" ? "literal" : binding.source;
+        const compatible = parameters.filter((caller) => caller.type === param.type);
+        const callerOptions = compatible.map((caller) => ({
+          value: caller.name,
+          label: `$${caller.name} · ${caller.type}`,
+        }));
+        if (
+          source === "param" &&
+          binding.paramName &&
+          !callerOptions.some((option) => option.value === binding.paramName)
+        ) {
+          callerOptions.push({
+            value: binding.paramName,
+            label: `$${binding.paramName} (missing)`,
+          });
+        }
+        const compatibleColumns = inputSchema
+          .filter((column) => columnMatchesParameter(column.dtype, param.type))
+          .map((column) => column.name);
+        return (
+          <Stack
+            key={param.name}
+            gap={6}
+            p="xs"
+            style={{
+              border: "1px solid var(--mantine-color-default-border)",
+              borderRadius: "var(--mantine-radius-sm)",
+            }}
+          >
+            <Group justify="space-between" gap="xs" wrap="nowrap">
+              <Text size="xs" fw={600}>
+                {param.name}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {param.type}
+              </Text>
+            </Group>
+            {param.description && (
+              <Text size="xs" c="dimmed">
+                {param.description}
+              </Text>
+            )}
+            <Group gap="xs" align="flex-end" wrap="nowrap">
+              <Select
+                label="Source"
+                aria-label={`Binding source for ${param.name}`}
+                w={110}
+                data={[
+                  { value: "literal", label: "Literal" },
+                  { value: "param", label: "Parameter" },
+                  ...(scalar ? [{ value: "column", label: "Row column" }] : []),
+                ]}
+                value={source}
+                onChange={(value) => {
+                  const nextSource = (value as ForEachRowBindingDraft["source"]) ?? "literal";
+                  updateBinding(param.name, {
+                    source: nextSource,
+                    paramName:
+                      nextSource === "param"
+                        ? (compatible[0]?.name ?? "")
+                        : binding.paramName,
+                    column:
+                      nextSource === "column"
+                        ? binding.column || compatibleColumns[0] || ""
+                        : binding.column,
+                    valueText:
+                      nextSource === "literal" && !binding.valueText
+                        ? runFlowValueText(param.defaultValue)
+                        : binding.valueText,
+                  });
+                }}
+              />
+              {source === "param" ? (
+                compatible.length > 0 ? (
+                  <Select
+                    style={{ flex: 1, minWidth: 0 }}
+                    label="Caller parameter"
+                    aria-label={`Caller parameter for ${param.name}`}
+                    searchable
+                    placeholder="Pick a parameter"
+                    data={callerOptions}
+                    value={binding.paramName || null}
+                    onChange={(value) =>
+                      updateBinding(param.name, {
+                        ...binding,
+                        source: "param",
+                        paramName: value ?? "",
+                      })
+                    }
+                  />
+                ) : (
+                  <Text size="xs" c="dimmed" style={{ flex: 1, paddingBottom: 6 }}>
+                    No caller parameter of type "{param.type}" — define one in the
+                    Parameters tab.
+                  </Text>
+                )
+              ) : source === "column" ? (
+                <Autocomplete
+                  style={{ flex: 1, minWidth: 0 }}
+                  label="Row column"
+                  aria-label={`Row column for ${param.name}`}
+                  data={compatibleColumns}
+                  limit={100}
+                  value={binding.column}
+                  placeholder={
+                    inputSchema.length > 0 && compatibleColumns.length === 0
+                      ? "no compatible input column"
+                      : "Pick an input column"
+                  }
+                  onChange={(value) =>
+                    updateBinding(param.name, {
+                      ...binding,
+                      source: "column",
+                      column: value,
+                    })
+                  }
+                />
+              ) : param.type === "boolean" ? (
+                <Select
+                  style={{ flex: 1, minWidth: 0 }}
+                  label="Value"
+                  aria-label={`Value for ${param.name}`}
+                  data={[
+                    { value: "true", label: "true" },
+                    { value: "false", label: "false" },
+                  ]}
+                  value={binding.valueText === "false" ? "false" : "true"}
+                  onChange={(value) =>
+                    updateBinding(param.name, {
+                      ...binding,
+                      source: "literal",
+                      valueText: value ?? "true",
+                    })
+                  }
+                />
+              ) : (
+                <TextInput
+                  style={{ flex: 1, minWidth: 0 }}
+                  label="Value"
+                  aria-label={`Value for ${param.name}`}
+                  placeholder={
+                    param.type === "string[]" || param.type === "number[]"
+                      ? "comma-separated"
+                      : param.type === "number"
+                        ? "number"
+                        : "text"
+                  }
+                  value={binding.valueText}
+                  onChange={(event) =>
+                    updateBinding(param.name, {
+                      ...binding,
+                      source: "literal",
+                      valueText: event.currentTarget.value,
+                    })
+                  }
+                />
+              )}
+            </Group>
+            {source === "column" && inputSchema.length > 0 && compatibleColumns.length === 0 && (
+              <Text size="xs" c="dimmed">
+                No "{param.type}" column exists in this node's input table.
+              </Text>
+            )}
+          </Stack>
+        );
+      })}
+    </Stack>
+  );
+}
+
 export function NodeInspector({
   projectId,
   node,
@@ -2058,6 +2941,8 @@ export function NodeInspector({
   onPreview,
   onDelete,
   previewLoading,
+  savedFlows = [],
+  flowDefinitions = {},
 }: NodeInspectorProps) {
   const kind = node.data.kind;
   const flowData = node.data.flowData;
@@ -2122,6 +3007,13 @@ export function NodeInspector({
           onApply={apply}
         />
       )}
+      {kind === "columnFilter" && (
+        <ColumnFilterForm
+          initial={flowData as DataOf<"columnFilter">}
+          parameters={parameters}
+          onApply={apply}
+        />
+      )}
       {kind === "select" && (
         <SelectForm initial={flowData as DataOf<"select">} columnNames={columnNames} onApply={apply} />
       )}
@@ -2178,6 +3070,25 @@ export function NodeInspector({
         <JoinForm initial={flowData as DataOf<"join">} columnNames={columnNames} onApply={apply} />
       )}
       {kind === "limit" && <LimitForm initial={flowData as DataOf<"limit">} onApply={apply} />}
+      {kind === "runFlow" && (
+        <RunFlowForm
+          initial={flowData as DataOf<"runFlow">}
+          savedFlows={savedFlows}
+          flowDefinitions={flowDefinitions}
+          parameters={parameters}
+          onApply={apply}
+        />
+      )}
+      {kind === "forEachRow" && (
+        <ForEachRowForm
+          initial={flowData as DataOf<"forEachRow">}
+          savedFlows={savedFlows}
+          flowDefinitions={flowDefinitions}
+          parameters={parameters}
+          inputSchema={inputSchema}
+          onApply={apply}
+        />
+      )}
       {kind === "output" && (
         <Text size="sm" c="dimmed">
           Optional terminal node — when present, full runs and exports

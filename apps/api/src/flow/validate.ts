@@ -3,6 +3,7 @@ import {
   defaultSourcePort,
   extractSqlParameterRefs,
   filterValueParamName,
+  parameterValueMatchesType,
 } from "@polar-sextant/flow";
 import type {
   Flow,
@@ -10,6 +11,7 @@ import type {
   FlowNode,
   FlowParameter,
   OutputNode,
+  ParameterValues,
 } from "@polar-sextant/flow";
 import { FlowError } from "./errors.js";
 
@@ -32,6 +34,10 @@ export interface ValidatedFlow {
   outputId?: string;
   /** Flow-global parameters keyed by name (filter/split `$param` refs). */
   parameters: Map<string, FlowParameter>;
+  /** Validated callee graphs for `runFlow` nodes, keyed by caller node id. */
+  runFlowCallees: Map<string, ValidatedFlow>;
+  /** Validated callee graphs for `forEachRow` nodes, keyed by caller node id. */
+  forEachRowCallees: Map<string, ValidatedFlow>;
 }
 
 /** Ops whose parameter must be a `string[]`/`number[]` list. */
@@ -62,21 +68,64 @@ function duplicates(values: string[]): string | undefined {
  *
  * `sources` resolves `source` node vault references (upload registry and
  * connection vault in prod).
+ * `parameterValues` overrides the defaults of parameters declared with
+ * `input: true`; the returned `parameters` map holds the effective values
+ * used by filters, splits, and SQL templates.
  * Column-level checks that need a frame are left to execution, where they
  * surface attributed to the failing node.
  */
 export interface SourceChecks {
   fileExists: (fileId: string) => boolean;
   connectionExists: (connectionId: string) => boolean;
+  /** Resolve a saved flow by id (for `runFlow` nodes); absent means none are available. */
+  getFlow?: (flowId: string) => Flow | undefined;
 }
 
-export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
+export function validateFlow(
+  flow: Flow,
+  sources: SourceChecks,
+  parameterValues?: ParameterValues,
+): ValidatedFlow {
+  return validateFlowInternal(flow, sources, parameterValues, []);
+}
+
+function validateFlowInternal(
+  flow: Flow,
+  sources: SourceChecks,
+  parameterValues: ParameterValues | undefined,
+  flowStack: readonly string[],
+): ValidatedFlow {
   const parameters = new Map<string, FlowParameter>();
+  const runFlowCallees = new Map<string, ValidatedFlow>();
+  const forEachRowCallees = new Map<string, ValidatedFlow>();
   for (const param of flow.parameters ?? []) {
     if (parameters.has(param.name)) {
       throw new FlowError(400, `Duplicate parameter "$${param.name}".`);
     }
     parameters.set(param.name, param);
+  }
+
+  for (const [name, value] of Object.entries(parameterValues ?? {})) {
+    const param = parameters.get(name);
+    if (!param) {
+      throw new FlowError(
+        400,
+        `Run input "$${name}" does not match any declared parameter.`,
+      );
+    }
+    if (param.input !== true) {
+      throw new FlowError(
+        400,
+        `Parameter "$${name}" is not declared as a run input (set "input" on the parameter).`,
+      );
+    }
+    if (!parameterValueMatchesType(param.type, value)) {
+      throw new FlowError(
+        400,
+        `Run input "$${name}" does not match parameter type "${param.type}".`,
+      );
+    }
+    parameters.set(name, { ...param, defaultValue: value });
   }
 
   const nodeById = new Map<string, FlowNode>();
@@ -89,6 +138,136 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
 
   const outputs = flow.nodes.filter((n): n is OutputNode => n.type === "output");
   const outputId = outputs[0]?.id;
+
+  /**
+   * Resolve and recursively validate the callee of a `runFlow` or
+   * `forEachRow` node. Literal/param bindings are resolved to placeholder
+   * values for static callee validation; forEachRow column bindings use the
+   * callee parameter's declared default here because row values are only
+   * known at execution time (the engine re-validates with actual overrides
+   * per row).
+   */
+  const validateCalleeCall = (
+    node: Extract<FlowNode, { type: "runFlow" | "forEachRow" }>,
+  ): ValidatedFlow => {
+    const label = node.type === "runFlow" ? "Run Flow" : "For Each Row";
+    const flowId = node.data.flowId;
+    const calleeFlow = sources.getFlow?.(flowId);
+    if (!calleeFlow) {
+      throw new FlowError(
+        400,
+        `${label} node "${node.id}" references unknown saved flow "${flowId}" (save it or pick another flow).`,
+        node.id,
+      );
+    }
+    if (flowStack.includes(flowId)) {
+      throw new FlowError(
+        400,
+        `${label} node "${node.id}" creates a cycle between saved flows: ${[...flowStack, flowId].join(" → ")}.`,
+        node.id,
+      );
+    }
+    const bindings = node.data.bindings ?? {};
+    const calleeParameterList = calleeFlow.parameters ?? [];
+    const calleeParamByName = new Map(
+      calleeParameterList.map((param) => [param.name, param]),
+    );
+    for (const bindingName of Object.keys(bindings)) {
+      const calleeParam = calleeParamByName.get(bindingName);
+      if (!calleeParam) {
+        throw new FlowError(
+          400,
+          `${label} node "${node.id}" binds unknown parameter "$${bindingName}" of flow "${flowId}".`,
+          node.id,
+        );
+      }
+      if (calleeParam.input !== true) {
+        throw new FlowError(
+          400,
+          `${label} node "${node.id}" binds parameter "$${bindingName}" of flow "${flowId}", which is not declared as an input parameter.`,
+          node.id,
+        );
+      }
+    }
+    const overrides: ParameterValues = {};
+    for (const calleeParam of calleeParameterList) {
+      if (calleeParam.input !== true) continue;
+      const binding = bindings[calleeParam.name];
+      if (!binding) {
+        throw new FlowError(
+          400,
+          `${label} node "${node.id}" is missing a binding for input parameter "$${calleeParam.name}" of flow "${flowId}".`,
+          node.id,
+        );
+      }
+      if (binding.kind === "literal") {
+        if (!parameterValueMatchesType(calleeParam.type, binding.value)) {
+          throw new FlowError(
+            400,
+            `${label} node "${node.id}" binding for "$${calleeParam.name}" of flow "${flowId}" must match parameter type "${calleeParam.type}".`,
+            node.id,
+          );
+        }
+        overrides[calleeParam.name] = binding.value;
+      } else if (binding.kind === "param") {
+        const callerParam = parameters.get(binding.name);
+        if (!callerParam) {
+          throw new FlowError(
+            400,
+            `${label} node "${node.id}" binding for "$${calleeParam.name}" of flow "${flowId}" references unknown parameter "$${binding.name}" (define it in the Parameters panel).`,
+            node.id,
+          );
+        }
+        if (callerParam.type !== calleeParam.type) {
+          throw new FlowError(
+            400,
+            `${label} node "${node.id}" binding for "$${calleeParam.name}" of flow "${flowId}" references parameter "$${binding.name}" of type "${callerParam.type}", expected "${calleeParam.type}".`,
+            node.id,
+          );
+        }
+        overrides[calleeParam.name] = callerParam.defaultValue;
+      } else if (node.type === "forEachRow" && binding.kind === "column") {
+        if (calleeParam.type === "string[]" || calleeParam.type === "number[]") {
+          throw new FlowError(
+            400,
+            `For Each Row node "${node.id}" binding for "$${calleeParam.name}" of flow "${flowId}" cannot read list parameter type "${calleeParam.type}" from a row column.`,
+            node.id,
+          );
+        }
+        // Static validation only needs a type-correct placeholder; the actual
+        // cell value is resolved (and type-checked) per input row at runtime.
+        overrides[calleeParam.name] = calleeParam.defaultValue;
+      } else {
+        throw new FlowError(
+          400,
+          `${label} node "${node.id}" has an invalid binding for "$${calleeParam.name}".`,
+          node.id,
+        );
+      }
+    }
+    let callee: ValidatedFlow;
+    try {
+      callee = validateFlowInternal(calleeFlow, sources, overrides, [
+        ...flowStack,
+        flowId,
+      ]);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new FlowError(
+        400,
+        `${label} node "${node.id}" failed: ${message}`,
+        node.id,
+      );
+    }
+    if (!callee.outputId) {
+      throw new FlowError(
+        400,
+        `${label} node "${node.id}" references flow "${flowId}", which has no output node.`,
+        node.id,
+      );
+    }
+    return callee;
+  };
 
   const incoming = new Map<string, FlowEdge[]>(
     flow.nodes.map((n) => [n.id, [] as FlowEdge[]]),
@@ -196,6 +375,13 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
         node.id,
       );
     }
+    if (node.type === "runFlow") {
+      runFlowCallees.set(node.id, validateCalleeCall(node));
+    }
+    if (node.type === "forEachRow") {
+      forEachRowCallees.set(node.id, validateCalleeCall(node));
+    }
+
     if (node.type === "dbQuery" || node.type === "executeSql") {
       const text = node.type === "dbQuery" ? node.data.query : node.data.sql;
       const label = node.type === "dbQuery" ? "Source query" : "Execute SQL";
@@ -248,6 +434,28 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
           throw new FlowError(
             400,
             `Node "${node.id}" (${node.type}) filter op "${condition.op}" on column "${condition.column}" requires a scalar parameter, but "$${paramName}" is "${param.type}".`,
+            node.id,
+          );
+        }
+      }
+    }
+
+    if (node.type === "columnFilter") {
+      for (const condition of node.data.conditions) {
+        const paramName = filterValueParamName(condition.value);
+        if (paramName === undefined) continue;
+        const param = parameters.get(paramName);
+        if (!param) {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (columnFilter) references unknown parameter "$${paramName}" (define it in the Parameters tab).`,
+            node.id,
+          );
+        }
+        if (param.type !== "string") {
+          throw new FlowError(
+            400,
+            `Node "${node.id}" (columnFilter) rule requires a string parameter, but "$${paramName}" is "${param.type}".`,
             node.id,
           );
         }
@@ -466,5 +674,15 @@ export function validateFlow(flow: Flow, sources: SourceChecks): ValidatedFlow {
     }
   }
 
-  return { flow, nodeById, incoming, edges: resolvedEdges, topoOrder, outputId, parameters };
+  return {
+    flow,
+    nodeById,
+    incoming,
+    edges: resolvedEdges,
+    topoOrder,
+    outputId,
+    parameters,
+    runFlowCallees,
+    forEachRowCallees,
+  };
 }

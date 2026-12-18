@@ -10,7 +10,7 @@ import {
   RunRequestSchema,
   SavedFlowInputSchema,
 } from "@polar-sextant/flow";
-import type { ExportFormat } from "@polar-sextant/flow";
+import type { ExportFormat, Flow } from "@polar-sextant/flow";
 import {
   connectionExists,
   createConnection,
@@ -136,6 +136,25 @@ export async function buildApp(): Promise<FastifyInstance> {
   async function flowSourcesFor(projectId: string): Promise<FlowSources> {
     await ensureProjectFiles(projectId);
     await ensureProjectConnections(projectId);
+    // Snapshot the project's saved flows so `runFlow` nodes resolve their
+    // callees synchronously during validation; skip records that vanished or
+    // are unreadable (they surface as unknown-flow validation errors).
+    const savedFlows = new Map<string, Flow>();
+    try {
+      const summaries = await listFlowRecords(projectId);
+      await Promise.all(
+        summaries.map(async (summary) => {
+          try {
+            const record = await getFlowRecord(projectId, summary.id);
+            savedFlows.set(summary.id, record.flow);
+          } catch {
+            // Missing/corrupt record — leave it unresolved.
+          }
+        }),
+      );
+    } catch {
+      // Flow store unavailable — run without subflow definitions.
+    }
     return {
       resolveFile: (fileId, nodeIdForError) => {
         const stored = getStoredFile(projectId, fileId);
@@ -151,6 +170,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       fileExists: (fileId) => getStoredFile(projectId, fileId) !== undefined,
       connectionExists: (id) => connectionExists(projectId, id),
       connectionKind: (id) => getConnection(projectId, id)?.kind ?? "postgres",
+      getFlow: (flowId) => savedFlows.get(flowId),
     };
   }
 
@@ -344,10 +364,11 @@ export async function buildApp(): Promise<FastifyInstance> {
         });
       }
 
-      const { flow, previewLimit, nodeId } = parsed.data;
+      const { flow, previewLimit, nodeId, parameters } = parsed.data;
       const result = await runFlow(flow, await flowSourcesFor(projectId), {
         previewLimit,
         nodeId,
+        parameters,
       });
       return reply.send(result);
     },
@@ -371,8 +392,8 @@ export async function buildApp(): Promise<FastifyInstance> {
         const where = issue ? `${issue.path.join(".")}: ${issue.message}` : "Invalid request";
         return reply.code(400).send({ error: `Invalid export request — ${where}` });
       }
-      const { flow, format } = parsed.data;
-      const df = await collectFlowFrame(flow, await flowSourcesFor(projectId));
+      const { flow, format, parameters } = parsed.data;
+      const df = await collectFlowFrame(flow, await flowSourcesFor(projectId), { parameters });
       const buffer = serializeFrame(df, format);
       return reply
         .header("Content-Type", CONTENT_TYPES[format])

@@ -118,6 +118,14 @@ describe("parameter schemas", () => {
       FlowParameterSchema.safeParse({
         name: "minPrice",
         type: "number",
+        defaultValue: 2,
+        input: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      FlowParameterSchema.safeParse({
+        name: "minPrice",
+        type: "number",
         defaultValue: "two",
       }).success,
     ).toBe(false);
@@ -208,6 +216,39 @@ describe("runFlow with parameters", () => {
     expect(result.preview.rows.map((r) => r["order_id"])).toEqual([2, 4]);
   });
 
+  it("applies run input overrides for scalar and list inputs", async () => {
+    const flow: Flow = {
+      version: 1,
+      parameters: [
+        { name: "minPrice", type: "number", defaultValue: 2, input: true },
+        { name: "allowedCategories", type: "string[]", defaultValue: ["fruit"], input: true },
+      ],
+      nodes: [
+        src("s", "orders"),
+        {
+          id: "f",
+          type: "filter",
+          data: {
+            conditions: [
+              { column: "category", op: "in", value: { kind: "param", name: "allowedCategories" } },
+              { column: "price", op: "gt", value: { kind: "param", name: "minPrice" } },
+            ],
+          },
+        },
+        out(),
+      ],
+      edges: edgesOf(["s", "f"], ["f", "out"]),
+    };
+
+    const defaults = await runFlow(flow, sources);
+    expect(defaults.preview.rows.map((r) => r["order_id"])).toEqual([3]);
+
+    const overridden = await runFlow(flow, sources, {
+      parameters: { minPrice: 1.5, allowedCategories: ["fruit", "veg"] },
+    });
+    expect(overridden.preview.rows.map((r) => r["order_id"])).toEqual([2, 3]);
+  });
+
   it("still runs legacy bare-literal flows constructed programmatically", async () => {
     const flow = {
       version: 1,
@@ -283,6 +324,41 @@ describe("parameter validation", () => {
     );
     expect(() => validateFlow(flow, sources)).toThrowError(/Duplicate parameter/);
   });
+
+  it("validates run input overrides against declarations and types", () => {
+    const inputFlow: Flow = {
+      version: 1,
+      parameters: [
+        { name: "minPrice", type: "number", defaultValue: 2, input: true },
+        { name: "internalFlag", type: "boolean", defaultValue: true },
+      ],
+      nodes: [
+        src("s", "orders"),
+        {
+          id: "f",
+          type: "filter",
+          data: {
+            conditions: [
+              { column: "price", op: "gt", value: { kind: "param", name: "minPrice" } },
+            ],
+          },
+        },
+        out(),
+      ],
+      edges: edgesOf(["s", "f"], ["f", "out"]),
+    };
+    expect(() => validateFlow(inputFlow, sources, { missing: 1 })).toThrowError(
+      /does not match any declared parameter/,
+    );
+    expect(() => validateFlow(inputFlow, sources, { internalFlag: false })).toThrowError(
+      /not declared as a run input/,
+    );
+    expect(() => validateFlow(inputFlow, sources, { minPrice: "two" as never })).toThrowError(
+      /does not match parameter type "number"/,
+    );
+    const validated = validateFlow(inputFlow, sources, { minPrice: 2.5 });
+    expect(validated.parameters.get("minPrice")?.defaultValue).toBe(2.5);
+  });
 });
 
 describe("parameter codegen", () => {
@@ -315,18 +391,50 @@ describe("parameter codegen", () => {
     expect(ts).toContain("const PARAMS = {");
     expect(ts).toContain('"minPrice": 2');
     expect(ts).toContain('"allowedCategories": ["fruit", "dairy"]');
+    expect(ts).toContain("async function polarSextantFlow(PARAMS: Record<string, any>) {");
     expect(ts).toContain("pl.lit(PARAMS.minPrice)");
     expect(ts).toContain("String(PARAMS.categoryFragment)");
     expect(ts).toContain("pl.col(\"category\").isIn(PARAMS.allowedCategories)");
+    expect(ts).toContain("const result = await (await polarSextantFlow(PARAMS)).collect();");
   });
 
   it("emits a PARAMS header and lookups in Python", () => {
     const py = generatePythonCode(paramFlow);
     expect(py).toContain("PARAMS = {");
     expect(py).toContain('"minPrice": 2');
+    expect(py).toContain("def polar_sextant_flow(PARAMS):");
     expect(py).toContain('(pl.col("price") > PARAMS["minPrice"])');
     expect(py).toContain('PARAMS["categoryFragment"]');
     expect(py).toContain('pl.col("category").is_in(PARAMS["allowedCategories"])');
+    expect(py).toContain("result = polar_sextant_flow(PARAMS)");
+  });
+
+  it("bakes supplied run input values into the PARAMS header", () => {
+    const values = { minPrice: 9, categoryFragment: "be" };
+    const ts = generateTypeScriptCode(paramFlow, undefined, values);
+    expect(ts).toContain('"minPrice": 9');
+    expect(ts).toContain('"categoryFragment": "be"');
+    expect(ts).not.toContain('"minPrice": 2');
+
+    const py = generatePythonCode(paramFlow, undefined, values);
+    expect(py).toContain('"minPrice": 9');
+    expect(py).toContain('"categoryFragment": "be"');
+    expect(py).not.toContain('"minPrice": 2');
+  });
+
+  it("exposes declared input parameters even when not referenced", () => {
+    const flow: Flow = {
+      version: 1,
+      parameters: [{ name: "limitTotal", type: "number", defaultValue: 5, input: true }],
+      nodes: [src("s", "orders"), out()],
+      edges: edgesOf(["s", "out"]),
+    };
+    const ts = generateTypeScriptCode(flow);
+    expect(ts).toContain("const PARAMS = {");
+    expect(ts).toContain('"limitTotal": 5');
+    const py = generatePythonCode(flow);
+    expect(py).toContain("PARAMS = {");
+    expect(py).toContain('"limitTotal": 5');
   });
 
   it("omits the header when no condition references a parameter", () => {

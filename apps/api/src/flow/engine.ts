@@ -2,22 +2,32 @@ import pl from "nodejs-polars";
 import type {
   AggFn,
   CastDtype,
+  ColumnFilterCondition,
   ColumnSchema,
   DbKind,
   DerivedColumn,
   Expression,
   FileFormat,
   FilterCondition,
+  Flow,
   FlowParameter,
+  FlowParameterType,
+  FlowParameterValue,
   InsertColumn,
   Operand,
+  ParameterValues,
   RunResponse,
 } from "@polar-sextant/flow";
 import {
   PORTS,
+  extractSqlParameterRefs,
+  filterValueParamName,
+  forEachRowBindingParamNames,
   isLogicKind,
+  parameterValueMatchesType,
   renderSqlTemplate,
   resolveFilterValue,
+  runFlowBindingParamNames,
 } from "@polar-sextant/flow";
 import type { LogicNodeKind } from "@polar-sextant/flow";
 import {
@@ -61,6 +71,8 @@ export interface FlowSources {
   connectionExists(connectionId: string): boolean;
   /** Dialect of a vault connection, for `{{param}}` SQL rendering (default postgres). */
   connectionKind?(connectionId: string): DbKind;
+  /** Resolve a saved flow by id (for validating `runFlow` nodes). */
+  getFlow?(flowId: string): Flow | undefined;
 }
 
 /**
@@ -74,17 +86,33 @@ type PendingSideEffect =
       connectionId: string;
       table: string;
       columns?: Array<{ source: string; target: string }>;
-      /** `${nodeId}#${portId}` key of the input frame in the built frames map. */
+      /** `${prefix}${nodeId}#${portId}` key of the input frame in the built frames map. */
       frameKey: string;
-      /** Resolved after the build loop (post inactive-signal suppression). */
+      /** Scoped signal keys (own node + enclosing Run Flow calls) gating execution. */
+      gateKeys: string[];
+      /** Outermost root-flow call node to attribute execution errors to, if nested. */
+      errorNodeId?: string;
+      /** Display label of that outermost call node ("Run Flow" / "For Each Row"). */
+      errorCallLabel?: "Run Flow" | "For Each Row";
+      /** Resolved after the build (post inactive-signal suppression). */
       frame?: LazyFrame;
     }
-  | { kind: "executeSql"; nodeId: string; connectionId: string; sql: string };
+  | {
+      kind: "executeSql";
+      nodeId: string;
+      connectionId: string;
+      sql: string;
+      gateKeys: string[];
+      errorNodeId?: string;
+      errorCallLabel?: "Run Flow" | "For Each Row";
+    };
 
 export interface ExecuteOptions {
   previewLimit?: number;
   /** Preview this node instead of the output (on-demand inspect). */
   nodeId?: string;
+  /** Overrides for parameters declared with `input: true`. */
+  parameters?: ParameterValues;
 }
 
 type LazyFrame = ReturnType<Frame["lazy"]>;
@@ -213,13 +241,18 @@ function aggregationExpr(agg: { column?: string; fn: AggFn; alias: string }): Ex
 }
 
 interface BuiltFrames {
-  /** Frames keyed by `${nodeId}#${outputPortId}` (table ports only). */
+  /** Frames keyed by `${prefix}${nodeId}#${outputPortId}` (table ports only). */
   frames: Map<string, LazyFrame>;
+  /** Root-flow node schemas, keyed by root node id. */
   nodeSchemas: Record<string, ColumnSchema[]>;
-  /** Boolean dependency signal emitted by each built node, keyed by node id. */
+  /** Root-flow dependency signals, keyed by root node id. */
   signals: Record<string, boolean>;
+  /** Every scope's signals keyed by scoped node key (for side-effect gating). */
+  scopedSignals: Map<string, boolean>;
   /** Deferred sink side effects, in topological order (never run during build). */
   pendingSideEffects: PendingSideEffect[];
+  /** True when a preview-capped For Each Row stopped before exhausting its rows. */
+  previewTruncated: boolean;
 }
 
 /** Fold a logic node's incoming dependency signals. */
@@ -245,6 +278,129 @@ function predicateOf(
     .reduce((acc, e) => acc.and(e));
 }
 
+function columnNameMatches(
+  name: string,
+  conditions: ColumnFilterCondition[],
+  params: ReadonlyMap<string, FlowParameter>,
+): boolean {
+  return conditions.every((condition) => {
+    const raw = resolveFilterValue(condition.value, params);
+    const value = String(raw ?? "");
+    switch (condition.op) {
+      case "eq":
+        return name === value;
+      case "neq":
+        return name !== value;
+      case "contains":
+        return name.includes(value);
+      case "notContains":
+        return !name.includes(value);
+      case "startsWith":
+        return name.startsWith(value);
+      case "endsWith":
+        return name.endsWith(value);
+    }
+  });
+}
+
+/** Whether a Polars column dtype can supply a scalar callee parameter type. */
+function dtypeSupportsParameter(dtype: string, type: FlowParameterType): boolean {
+  switch (type) {
+    case "string":
+      return /^(String|Utf8|Categorical|Enum)/i.test(dtype);
+    case "number":
+      return /^(Int|UInt|Float|Decimal)/i.test(dtype);
+    case "boolean":
+      return /^(Bool|Boolean)$/i.test(dtype);
+    default:
+      return false;
+  }
+}
+
+/** Convert one row cell to a callee parameter value, or undefined when invalid. */
+function rowColumnValue(
+  value: unknown,
+  type: FlowParameterType,
+): FlowParameterValue | undefined {
+  switch (type) {
+    case "string":
+      return typeof value === "string" ? value : undefined;
+    case "number":
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+      if (
+        typeof value === "bigint" &&
+        value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+        value <= BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
+        return Number(value);
+      }
+      return undefined;
+    case "boolean":
+      return typeof value === "boolean" ? value : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** Parameter names referenced anywhere in one flow's own graph (mirrors codegen). */
+function referencedParameterNames(flow: Flow): Set<string> {
+  const names = new Set<string>();
+  for (const node of flow.nodes) {
+    if (
+      node.type === "filter" ||
+      node.type === "columnFilter" ||
+      node.type === "split"
+    ) {
+      for (const condition of node.data.conditions) {
+        const name = filterValueParamName(condition.value);
+        if (name !== undefined) names.add(name);
+      }
+    } else if (node.type === "dbQuery" || node.type === "executeSql") {
+      const text = node.type === "dbQuery" ? node.data.query : node.data.sql;
+      for (const name of extractSqlParameterRefs(text)) names.add(name);
+    } else if (node.type === "runFlow") {
+      for (const name of runFlowBindingParamNames(node.data.bindings)) names.add(name);
+    } else if (node.type === "forEachRow") {
+      for (const name of forEachRowBindingParamNames(node.data.bindings)) {
+        names.add(name);
+      }
+    }
+  }
+  return names;
+}
+
+/** Whether a flow (or any transitively referenced callee) queues sink side effects. */
+function flowHasSideEffectNodes(
+  flow: Flow,
+  sources: FlowSources,
+  visited: Set<string> = new Set(),
+): boolean {
+  for (const node of flow.nodes) {
+    if (node.type === "insert" || node.type === "executeSql") return true;
+    if (node.type !== "runFlow" && node.type !== "forEachRow") continue;
+    const flowId = node.data.flowId;
+    if (!flowId || visited.has(flowId)) continue;
+    visited.add(flowId);
+    const callee = sources.getFlow?.(flowId);
+    if (callee && flowHasSideEffectNodes(callee, sources, visited)) return true;
+  }
+  return false;
+}
+
+/** Memoize an async load for the duration of one engine execution. */
+function memoizedPromise<T>(
+  cache: Map<string, Promise<T>>,
+  key: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = load();
+    cache.set(key, pending);
+  }
+  return pending;
+}
+
 /**
  * Build (and eagerly validate) lazy frames for the given target node's
  * ancestors. Each produced output frame is validated with a
@@ -265,6 +421,12 @@ function predicateOf(
  * are replaced with `limit(0)` versions (schemas intact). Per-node
  * previews always see the frame the node would produce, inactive or not.
  *
+ * `runFlow` nodes inline their validated callee graphs into the same pass
+ * under a prefixed scope (`<callNodeId>:`) with the callee's effective
+ * (bound) parameters. Frames/signals are keyed by scoped node key; the
+ * response exposes only root-scope schemas/signals. Nested failures wrap
+ * to the outermost root-flow Run Flow node id.
+ *
  * Sink nodes (`insert`, `executeSql`) produce no frame: builds only
  * validate (insert) / queue a pending side effect, which
  * `executeValidatedFlow` runs in topological order after a successful
@@ -275,272 +437,686 @@ async function buildFrames(
   sources: FlowSources,
   targetNodeId: string,
   runMode: boolean,
+  previewRowCap?: { nodeId: string; limit: number },
 ): Promise<BuiltFrames> {
-  const { nodeById, incoming, topoOrder, parameters } = validated;
-
-  const ancestors = new Set<string>([targetNodeId]);
-  const stack = [targetNodeId];
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    for (const edge of incoming.get(id)!) {
-      if (!ancestors.has(edge.source)) {
-        ancestors.add(edge.source);
-        stack.push(edge.source);
-      }
-    }
-  }
-
-  // Nodes whose frames the target actually needs: reachable from the
-  // target through data edges only (target included). Any other ancestor
-  // contributes only a dependency signal.
-  const dataAncestors = new Set<string>([targetNodeId]);
-  const dataStack = [targetNodeId];
-  while (dataStack.length > 0) {
-    const id = dataStack.pop()!;
-    const owner = nodeById.get(id)!;
-    for (const edge of incoming.get(id)!) {
-      const port = PORTS[owner.type].inputs.find(
-        (p) => p.id === (edge.targetHandle ?? "main"),
-      );
-      if (port?.type === "void") continue;
-      if (!dataAncestors.has(edge.source)) {
-        dataAncestors.add(edge.source);
-        dataStack.push(edge.source);
-      }
-    }
-  }
-
   const frames = new Map<string, LazyFrame>();
-  const nodeSchemas: Record<string, ColumnSchema[]> = {};
-  const signals: Record<string, boolean> = {};
+  const scopedSignals = new Map<string, boolean>();
+  const rootNodeSchemas: Record<string, ColumnSchema[]> = {};
+  const rootSignals: Record<string, boolean> = {};
   const pendingSideEffects: PendingSideEffect[] = [];
-  const voidSignalIn = (nodeId: string): boolean[] =>
-    incoming
-      .get(nodeId)!
-      .filter((e) => e.targetHandle === "voidIn")
-      .map((e) => signals[e.source] ?? false);
-  const frameOfPort = (nodeId: string, portId: string): LazyFrame =>
-    frames.get(`${nodeId}#${portId}`)!;
-  const dialectFor = (connectionId: string): DbKind =>
-    sources.connectionKind?.(connectionId) ?? "postgres";
+  let previewTruncated = false;
+  // Callee invocations inside For Each Row re-read the same project files
+  // and run the same parameter-independent SQL for every input row; memoize
+  // within one execution so a per-row loop doesn't re-materialize sources.
+  const fileFrameCache = new Map<string, Promise<Frame>>();
+  const excelFrameCache = new Map<string, Promise<Frame>>();
+  const dbQueryFrameCache = new Map<string, Promise<Frame>>();
 
-  for (const nodeId of topoOrder) {
-    if (!ancestors.has(nodeId)) continue;
-    const node = nodeById.get(nodeId)!;
-    const edges = incoming.get(nodeId)!;
-    const mainEdge = edges.find((e) => (e.targetHandle ?? "main") === "main");
-    const rightEdge = edges.find((e) => e.targetHandle === "right");
-    const mainInput = (): LazyFrame => frameOfPort(mainEdge!.source, mainEdge!.sourceHandle ?? "out");
-    const rightInput = (): LazyFrame => frameOfPort(rightEdge!.source, rightEdge!.sourceHandle ?? "out");
+  const buildScope = async (
+    scope: ValidatedFlow,
+    scopeTargetNodeId: string,
+    prefix: string,
+    depth: number,
+    ancestorGateKeys: readonly string[],
+    rootCallNodeId: string | undefined,
+    rootCallLabel: "Run Flow" | "For Each Row" | undefined,
+    previewRowCap?: { nodeId: string; limit: number },
+  ): Promise<void> => {
+    const { nodeById, incoming, topoOrder, parameters } = scope;
 
-    if (isLogicKind(node.type)) {
-      signals[nodeId] = logicSignal(node.type, voidSignalIn(nodeId));
-      continue;
+    const ancestors = new Set<string>([scopeTargetNodeId]);
+    const stack = [scopeTargetNodeId];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      for (const edge of incoming.get(id)!) {
+        if (!ancestors.has(edge.source)) {
+          ancestors.add(edge.source);
+          stack.push(edge.source);
+        }
+      }
     }
 
-    try {
-      const produced: Array<[string, LazyFrame]> = [];
-      switch (node.type) {
-        case "source": {
-          const resolved = sources.resolveFile(node.data.fileId, node.id);
-          const df = await readFrame(resolved.path, resolved.format);
-          produced.push(["out", df.lazy()]);
-          break;
+    // Nodes whose frames the target actually needs: reachable from the
+    // target through data edges only (target included). Any other ancestor
+    // contributes only a dependency signal.
+    const dataAncestors = new Set<string>([scopeTargetNodeId]);
+    const dataStack = [scopeTargetNodeId];
+    while (dataStack.length > 0) {
+      const id = dataStack.pop()!;
+      const owner = nodeById.get(id)!;
+      for (const edge of incoming.get(id)!) {
+        const port = PORTS[owner.type].inputs.find(
+          (p) => p.id === (edge.targetHandle ?? "main"),
+        );
+        if (port?.type === "void") continue;
+        if (!dataAncestors.has(edge.source)) {
+          dataAncestors.add(edge.source);
+          dataStack.push(edge.source);
         }
-        case "excelSource": {
-          const resolved = sources.resolveFile(node.data.fileId, node.id);
-          const df = await readExcelFrame(resolved.path, node.data);
-          produced.push(["out", df.lazy()]);
-          break;
-        }
-        case "dbQuery": {
-          const { rows, fields } = await sources.fetchRows(
-            node.data.connectionId,
-            renderSqlTemplate(node.data.query, parameters, dialectFor(node.data.connectionId)),
-          );
-          produced.push(["out", frameFromRows(rows, fields).lazy()]);
-          break;
-        }
-        case "filter":
-          produced.push([
-            "out",
-            mainInput().filter(predicateOf(node.data.conditions, parameters)),
-          ]);
-          break;
-        case "split": {
-          const predicate = predicateOf(node.data.conditions, parameters);
-          produced.push(["matching", mainInput().filter(predicate)]);
-          produced.push(["rest", mainInput().filter(predicate.not())]);
-          break;
-        }
-        case "select":
-          produced.push([
-            "out",
-            mainInput().select(
-              node.data.columns.map((c) =>
-                c.alias ? pl.col(c.name).alias(c.alias) : pl.col(c.name),
-              ),
-            ),
-          ]);
-          break;
-        case "withColumn":
-          produced.push([
-            "out",
-            mainInput().withColumns(...node.data.columns.map(derivedExpr)),
-          ]);
-          break;
-        case "sort":
-          produced.push([
-            "out",
-            mainInput().sort({
-              by: node.data.by.map((k) => k.column),
-              descending: node.data.by.map((k) => k.descending),
-            }),
-          ]);
-          break;
-        case "groupBy":
-          produced.push([
-            "out",
-            mainInput()
-              .groupBy(node.data.keys)
-              .agg(...node.data.aggregations.map(aggregationExpr)),
-          ]);
-          break;
-        case "pivot": {
-          // nodejs-polars 0.26.2 has no lazy pivot — collect, pivot eagerly
-          // (mirrors `union`), then hand the result back as a lazy frame.
-          const collected = await mainInput().collect();
-          const pivoted = collected.pivot(node.data.values, {
-            index: node.data.index,
-            on: node.data.on,
-            aggregateFunc: node.data.aggregateFn,
-            maintainOrder: node.data.maintainOrder,
-            sortColumns: node.data.sortColumns,
-            separator: "_",
-          });
-          produced.push(["out", pivoted.lazy()]);
-          break;
-        }
-        case "unpivot": {
-          // Empty `values` means every column not in `index` (Polars
-          // default) — resolve against the input schema, which a lazy
-          // plan cannot enumerate without collecting.
-          let valueVars = node.data.values;
-          if (valueVars.length === 0) {
-            const schemaDf = await mainInput().limit(0).collect();
-            const allNames = frameSchema(schemaDf).map((c) => c.name);
-            valueVars = allNames.filter((name) => !node.data.index.includes(name));
+      }
+    }
+
+    const keyOf = (nodeId: string): string => `${prefix}${nodeId}`;
+    const frameKey = (nodeId: string, portId: string): string =>
+      `${keyOf(nodeId)}#${portId}`;
+    const voidSignalIn = (nodeId: string): boolean[] =>
+      incoming
+        .get(nodeId)!
+        .filter((e) => e.targetHandle === "voidIn")
+        .map((e) => scopedSignals.get(keyOf(e.source)) ?? false);
+    const frameOfPort = (nodeId: string, portId: string): LazyFrame =>
+      frames.get(frameKey(nodeId, portId))!;
+    const dialectFor = (connectionId: string): DbKind =>
+      sources.connectionKind?.(connectionId) ?? "postgres";
+
+    for (const nodeId of topoOrder) {
+      if (!ancestors.has(nodeId)) continue;
+      const node = nodeById.get(nodeId)!;
+      const nodeKey = keyOf(nodeId);
+      const edges = incoming.get(nodeId)!;
+      const mainEdge = edges.find((e) => (e.targetHandle ?? "main") === "main");
+      const rightEdge = edges.find((e) => e.targetHandle === "right");
+      const mainInput = (): LazyFrame =>
+        frameOfPort(mainEdge!.source, mainEdge!.sourceHandle ?? "out");
+      const rightInput = (): LazyFrame =>
+        frameOfPort(rightEdge!.source, rightEdge!.sourceHandle ?? "out");
+
+      if (isLogicKind(node.type)) {
+        const signal = logicSignal(node.type, voidSignalIn(nodeId));
+        scopedSignals.set(nodeKey, signal);
+        if (depth === 0) rootSignals[nodeId] = signal;
+        continue;
+      }
+
+      try {
+        const produced: Array<[string, LazyFrame]> = [];
+        switch (node.type) {
+          case "source": {
+            const resolved = sources.resolveFile(node.data.fileId, node.id);
+            const df = await memoizedPromise(
+              fileFrameCache,
+              `${resolved.path}\u0000${resolved.format}`,
+              () => readFrame(resolved.path, resolved.format),
+            );
+            produced.push(["out", df.lazy()]);
+            break;
           }
-          produced.push([
-            "out",
-            mainInput().unpivot(node.data.index, valueVars, {
-              variableName: node.data.variableName,
-              valueName: node.data.valueName,
-            }),
-          ]);
-          break;
-        }
-        case "join":
-          // nodejs-polars' `on` join overload lacks "right"; a right join is
-          // a left join with the frames swapped (column order follows the
-          // right frame in that case).
-          produced.push([
-            "out",
-            node.data.how === "right"
-              ? rightInput().join(mainInput(), { on: node.data.on, how: "left" })
-              : mainInput().join(rightInput(), { on: node.data.on, how: node.data.how }),
-          ]);
-          break;
-        case "union": {
-          const combined = pl.concat([await mainInput().collect(), await rightInput().collect()]);
-          produced.push(["out", combined.lazy()]);
-          break;
-        }
-        case "limit":
-          produced.push(["out", mainInput().limit(node.data.n)]);
-          break;
-        case "insert": {
-          // Terminal sink: produce no frame. Validate the input schema and
-          // defer the write — buildFrames also serves per-node previews and
-          // exports, which must never write. The frame is resolved from the
-          // frames map after the loop so inactive-signal `limit(0)`
-          // suppression of the upstream frame is honored.
-          const inputSchemaDf = await mainInput().limit(0).collect();
-          const inputSchema = frameSchema(inputSchemaDf);
-          // The insert's recorded schema is the target table shape its
-          // preview shows (mapped columns renamed, in mapping order). A
-          // mapped source missing from the input is omitted here; the
-          // preview collect / write phase reports it as 422 for this node.
-          nodeSchemas[node.id] = node.data.columns
-            ? node.data.columns.flatMap((c) => {
-                const found = inputSchema.find((col) => col.name === c.source);
-                return found ? [{ ...found, name: c.target }] : [];
-              })
-            : inputSchema;
-          pendingSideEffects.push({
-            kind: "insert",
-            nodeId: node.id,
-            connectionId: node.data.connectionId,
-            table: node.data.table,
-            columns: node.data.columns,
-            frameKey: `${mainEdge!.source}#${mainEdge!.sourceHandle ?? "out"}`,
-          });
-          break;
-        }
-        case "executeSql": {
-          // Void-only command node: no frame to validate — just queue the
-          // command for the full-run execution phase (never during build,
-          // so previews/exports cannot run it).
-          pendingSideEffects.push({
-            kind: "executeSql",
-            nodeId: node.id,
-            connectionId: node.data.connectionId,
-            sql: renderSqlTemplate(
-              node.data.sql,
+          case "excelSource": {
+            const resolved = sources.resolveFile(node.data.fileId, node.id);
+            const df = await memoizedPromise(
+              excelFrameCache,
+              `${resolved.path}\u0000${JSON.stringify(node.data)}`,
+              () => readExcelFrame(resolved.path, node.data),
+            );
+            produced.push(["out", df.lazy()]);
+            break;
+          }
+          case "dbQuery": {
+            const renderedSql = renderSqlTemplate(
+              node.data.query,
               parameters,
               dialectFor(node.data.connectionId),
-            ),
-          });
-          break;
-        }
-        case "output":
-          break;
-      }
+            );
+            const df = await memoizedPromise(
+              dbQueryFrameCache,
+              `${node.data.connectionId}\u0000${renderedSql}`,
+              async () => {
+                const { rows, fields } = await sources.fetchRows(
+                  node.data.connectionId,
+                  renderedSql,
+                );
+                return frameFromRows(rows, fields);
+              },
+            );
+            produced.push(["out", df.lazy()]);
+            break;
+          }
+          case "filter":
+            produced.push([
+              "out",
+              mainInput().filter(predicateOf(node.data.conditions, parameters)),
+            ]);
+            break;
+          case "columnFilter": {
+            const schemaDf = await mainInput().limit(0).collect();
+            const allNames = frameSchema(schemaDf).map((c) => c.name);
+            const matched = new Set(
+              allNames.filter((name) =>
+                columnNameMatches(name, node.data.conditions, parameters),
+              ),
+            );
+            const selected =
+              node.data.mode === "drop"
+                ? allNames.filter((name) => !matched.has(name))
+                : allNames.filter((name) => matched.has(name));
+            produced.push(["out", mainInput().select(selected.map((name) => pl.col(name)))]);
+            break;
+          }
+          case "split": {
+            const predicate = predicateOf(node.data.conditions, parameters);
+            produced.push(["matching", mainInput().filter(predicate)]);
+            produced.push(["rest", mainInput().filter(predicate.not())]);
+            break;
+          }
+          case "select":
+            produced.push([
+              "out",
+              mainInput().select(
+                node.data.columns.map((c) =>
+                  c.alias ? pl.col(c.name).alias(c.alias) : pl.col(c.name),
+                ),
+              ),
+            ]);
+            break;
+          case "withColumn":
+            produced.push([
+              "out",
+              mainInput().withColumns(...node.data.columns.map(derivedExpr)),
+            ]);
+            break;
+          case "sort":
+            produced.push([
+              "out",
+              mainInput().sort({
+                by: node.data.by.map((k) => k.column),
+                descending: node.data.by.map((k) => k.descending),
+              }),
+            ]);
+            break;
+          case "groupBy":
+            produced.push([
+              "out",
+              mainInput()
+                .groupBy(node.data.keys)
+                .agg(...node.data.aggregations.map(aggregationExpr)),
+            ]);
+            break;
+          case "pivot": {
+            // nodejs-polars 0.26.2 has no lazy pivot — collect, pivot eagerly
+            // (mirrors `union`), then hand the result back as a lazy frame.
+            const collected = await mainInput().collect();
+            const pivoted = collected.pivot(node.data.values, {
+              index: node.data.index,
+              on: node.data.on,
+              aggregateFunc: node.data.aggregateFn,
+              maintainOrder: node.data.maintainOrder,
+              sortColumns: node.data.sortColumns,
+              separator: "_",
+            });
+            produced.push(["out", pivoted.lazy()]);
+            break;
+          }
+          case "unpivot": {
+            // Empty `values` means every column not in `index` (Polars
+            // default) — resolve against the input schema, which a lazy
+            // plan cannot enumerate without collecting.
+            let valueVars = node.data.values;
+            if (valueVars.length === 0) {
+              const schemaDf = await mainInput().limit(0).collect();
+              const allNames = frameSchema(schemaDf).map((c) => c.name);
+              valueVars = allNames.filter((name) => !node.data.index.includes(name));
+            }
+            produced.push([
+              "out",
+              mainInput().unpivot(node.data.index, valueVars, {
+                variableName: node.data.variableName,
+                valueName: node.data.valueName,
+              }),
+            ]);
+            break;
+          }
+          case "join":
+            // nodejs-polars' `on` join overload lacks "right"; a right join is
+            // a left join with the frames swapped (column order follows the
+            // right frame in that case).
+            produced.push([
+              "out",
+              node.data.how === "right"
+                ? rightInput().join(mainInput(), { on: node.data.on, how: "left" })
+                : mainInput().join(rightInput(), { on: node.data.on, how: node.data.how }),
+            ]);
+            break;
+          case "union": {
+            const combined = pl.concat([await mainInput().collect(), await rightInput().collect()]);
+            produced.push(["out", combined.lazy()]);
+            break;
+          }
+          case "limit":
+            produced.push(["out", mainInput().limit(node.data.n)]);
+            break;
+          case "runFlow": {
+            const callee = scope.runFlowCallees.get(nodeId);
+            if (!callee) {
+              throw new FlowError(
+                400,
+                `Run Flow node "${nodeId}" has no validated callee.`,
+                nodeId,
+              );
+            }
+            if (!callee.outputId) {
+              throw new FlowError(
+                400,
+                `Run Flow node "${nodeId}" references a flow without an output node.`,
+                nodeId,
+              );
+            }
+            const nestedPrefix = `${nodeKey}:`;
+            const calleeOutputNodeId = callee.outputId;
+            try {
+              await buildScope(
+                callee,
+                calleeOutputNodeId,
+                nestedPrefix,
+                depth + 1,
+                [...ancestorGateKeys, nodeKey],
+                depth === 0 ? nodeId : rootCallNodeId,
+                depth === 0 ? "Run Flow" : rootCallLabel,
+              );
+            } catch (err) {
+              for (const key of [...frames.keys()]) {
+                if (key.startsWith(nestedPrefix)) frames.delete(key);
+              }
+              if (err instanceof FlowError) {
+                throw new FlowError(
+                  err.status,
+                  `Run Flow node "${nodeId}" failed: ${err.message}`,
+                  nodeId,
+                );
+              }
+              throw new FlowError(
+                422,
+                `Run Flow node "${nodeId}" failed: ${detail(err)}`,
+                nodeId,
+              );
+            }
+            const outputEdge = callee.edges.find(
+              (e) => e.target === calleeOutputNodeId && e.targetHandle === "main",
+            );
+            const calleeFrame = outputEdge
+              ? frames.get(`${nestedPrefix}${outputEdge.source}#${outputEdge.sourceHandle}`)
+              : undefined;
+            if (!calleeFrame) {
+              throw new FlowError(
+                422,
+                `Run Flow node "${nodeId}" produced no output frame.`,
+                nodeId,
+              );
+            }
+            produced.push(["out", calleeFrame]);
+            break;
+          }
+          case "forEachRow": {
+            const callee = scope.forEachRowCallees.get(nodeId);
+            if (!callee) {
+              throw new FlowError(
+                400,
+                `For Each Row node "${nodeId}" has no validated callee.`,
+                nodeId,
+              );
+            }
+            const calleeOutputId = callee.outputId;
+            if (!calleeOutputId) {
+              throw new FlowError(
+                400,
+                `For Each Row node "${nodeId}" references a flow without an output node.`,
+                nodeId,
+              );
+            }
+            const cleanupPrefix = (keyPrefix: string): void => {
+              for (const key of [...frames.keys()]) {
+                if (key.startsWith(keyPrefix)) frames.delete(key);
+              }
+            };
+            const resultFrameFor = (
+              validatedCallee: ValidatedFlow,
+              keyPrefix: string,
+            ): LazyFrame => {
+              const outputEdge = validatedCallee.edges.find(
+                (e) => e.target === calleeOutputId && e.targetHandle === "main",
+              );
+              const frame = outputEdge
+                ? frames.get(
+                    `${keyPrefix}${outputEdge.source}#${outputEdge.sourceHandle}`,
+                  )
+                : undefined;
+              if (!frame) {
+                throw new FlowError(
+                  422,
+                  `For Each Row node "${nodeId}" produced no output frame.`,
+                  nodeId,
+                );
+              }
+              return frame;
+            };
+            const callErrorLabel =
+              depth === 0 ? "For Each Row" : (rootCallLabel ?? "For Each Row");
+            const callErrorNodeId = depth === 0 ? nodeId : rootCallNodeId;
+            try {
+              const inputDf = await mainInput().collect();
+              const inputSchema = frameSchema(inputDf);
+              const inputRows = inputDf.toRecords() as Record<string, unknown>[];
+              const bindings = node.data.bindings ?? {};
+              const calleeParameters = callee.flow.parameters ?? [];
 
-      // Validate each produced frame eagerly; capture the primary schema.
-      let primarySchema: ColumnSchema[] | undefined;
-      for (const [portId, lf] of produced) {
-        const schemaDf = await lf.limit(0).collect();
-        if (!primarySchema) primarySchema = frameSchema(schemaDf);
-        frames.set(`${nodeId}#${portId}`, lf);
-      }
-      if (primarySchema) nodeSchemas[nodeId] = primarySchema;
-      const depSignals = voidSignalIn(nodeId);
-      signals[nodeId] = depSignals.every(Boolean);
-      if (runMode && depSignals.some((s) => !s)) {
-        for (const [portId, lf] of produced) {
-          frames.set(`${nodeId}#${portId}`, lf.limit(0));
+              // Column bindings are known statically once the input frame's
+              // schema is available: check presence and scalar dtype
+              // compatibility before running any row.
+              for (const param of calleeParameters) {
+                if (param.input !== true) continue;
+                const binding = bindings[param.name];
+                if (binding?.kind !== "column") continue;
+                const column = inputSchema.find((c) => c.name === binding.column);
+                if (!column) {
+                  throw new Error(
+                    `binding for "$${param.name}" references column "${binding.column}", which is not present in the input table.`,
+                  );
+                }
+                if (!dtypeSupportsParameter(column.dtype, param.type)) {
+                  throw new Error(
+                    `binding for "$${param.name}" references column "${binding.column}" of dtype "${column.dtype}", which cannot supply parameter type "${param.type}".`,
+                  );
+                }
+              }
+
+              const resultFrames: Frame[] = [];
+              const rowCap =
+                previewRowCap?.nodeId === nodeId ? previewRowCap.limit : undefined;
+              let collectedRows = 0;
+              const referencedParams = referencedParameterNames(callee.flow);
+              // Repeated row invocations with the same effective overrides for
+              // the parameters the callee actually reads produce identical
+              // output; skip rebuilding/collecting them. Side-effecting callees
+              // must run once per row so every queued write stays accounted for.
+              const rowCacheEnabled = !flowHasSideEffectNodes(callee.flow, sources);
+              const rowResultCache = new Map<string, Frame>();
+              const cacheKeyParams = calleeParameters.filter(
+                (param) => param.input === true && referencedParams.has(param.name),
+              );
+              for (let rowIndex = 0; rowIndex < inputRows.length; rowIndex++) {
+                const row = inputRows[rowIndex]!;
+                const rowPrefix = `${nodeKey}:row${rowIndex}:`;
+                const pendingStart = pendingSideEffects.length;
+                try {
+                  const overrides: ParameterValues = {};
+                  for (const param of calleeParameters) {
+                    if (param.input !== true) continue;
+                    const binding = bindings[param.name];
+                    if (!binding) {
+                      throw new Error(
+                        `missing a binding for input parameter "$${param.name}".`,
+                      );
+                    }
+                    if (binding.kind === "literal") {
+                      overrides[param.name] = binding.value;
+                    } else if (binding.kind === "param") {
+                      const callerParam = parameters.get(binding.name);
+                      if (!callerParam) {
+                        throw new Error(
+                          `binding for "$${param.name}" references unknown parameter "$${binding.name}".`,
+                        );
+                      }
+                      overrides[param.name] = callerParam.defaultValue;
+                    } else if (binding.kind === "column") {
+                      const raw = row[binding.column];
+                      const converted = rowColumnValue(raw, param.type);
+                      if (
+                        converted === undefined ||
+                        !parameterValueMatchesType(param.type, converted)
+                      ) {
+                        const got =
+                          raw === null || raw === undefined
+                            ? "null"
+                            : `a ${typeof raw} value`;
+                        throw new Error(
+                          `binding for "$${param.name}" from column "${binding.column}" has ${got}, expected parameter type "${param.type}".`,
+                        );
+                      }
+                      overrides[param.name] = converted;
+                    } else {
+                      throw new Error(
+                        `invalid binding for "$${param.name}".`,
+                      );
+                    }
+                  }
+                  const cacheKey = rowCacheEnabled
+                    ? JSON.stringify(
+                        cacheKeyParams.map((param) => [
+                          param.name,
+                          overrides[param.name],
+                        ]),
+                      )
+                    : undefined;
+                  const cachedRow =
+                    cacheKey !== undefined ? rowResultCache.get(cacheKey) : undefined;
+                  const remaining =
+                    rowCap === undefined ? undefined : rowCap - collectedRows;
+                  let rowDf: Frame;
+                  if (cachedRow) {
+                    if (remaining !== undefined && cachedRow.height > remaining) {
+                      resultFrames.push(cachedRow.head(remaining));
+                      previewTruncated = true;
+                      break;
+                    }
+                    rowDf = cachedRow;
+                  } else {
+                    const rowValidated = validateFlow(callee.flow, sources, overrides);
+                    await buildScope(
+                      rowValidated,
+                      calleeOutputId,
+                      rowPrefix,
+                      depth + 1,
+                      [...ancestorGateKeys, nodeKey],
+                      callErrorNodeId,
+                      callErrorLabel,
+                    );
+                    const rowFrame = resultFrameFor(rowValidated, rowPrefix);
+                    // Preview-capped rows collect one extra row to learn
+                    // whether the preview cut the frame short without running
+                    // the rest of the callee's row loop.
+                    rowDf =
+                      remaining === undefined
+                        ? await rowFrame.collect()
+                        : await rowFrame.limit(remaining + 1).collect();
+                    // Resolve insert frames before dropping this row's scoped
+                    // frames so deferred full-run side effects keep their data.
+                    for (let p = pendingStart; p < pendingSideEffects.length; p++) {
+                      const pending = pendingSideEffects[p]!;
+                      if (pending.kind === "insert" && pending.frame === undefined) {
+                        pending.frame = frames.get(pending.frameKey);
+                      }
+                    }
+                    cleanupPrefix(rowPrefix);
+                    if (remaining !== undefined && rowDf.height > remaining) {
+                      resultFrames.push(rowDf.head(remaining));
+                      previewTruncated = true;
+                      break;
+                    }
+                    if (cacheKey !== undefined) rowResultCache.set(cacheKey, rowDf);
+                  }
+                  resultFrames.push(rowDf);
+                  if (remaining !== undefined) {
+                    collectedRows += rowDf.height;
+                    if (collectedRows >= rowCap!) {
+                      if (rowIndex < inputRows.length - 1) previewTruncated = true;
+                      break;
+                    }
+                  }
+                } catch (err) {
+                  cleanupPrefix(rowPrefix);
+                  const message = err instanceof Error ? err.message : String(err);
+                  throw new FlowError(
+                    err instanceof FlowError ? err.status : 422,
+                    `For Each Row node "${nodeId}" failed on row ${rowIndex + 1}: ${message}`,
+                    nodeId,
+                  );
+                }
+              }
+
+              if (resultFrames.length > 0) {
+                const combined =
+                  resultFrames.length === 1
+                    ? resultFrames[0]!
+                    : pl.concat(resultFrames);
+                produced.push(["out", combined.lazy()]);
+              } else {
+                // No input rows: probe the callee with its declared defaults
+                // solely to recover the output schema, discarding side effects.
+                const probePrefix = `${nodeKey}:empty:`;
+                const pendingStart = pendingSideEffects.length;
+                try {
+                  const probeValidated = validateFlow(callee.flow, sources);
+                  await buildScope(
+                    probeValidated,
+                    calleeOutputId,
+                    probePrefix,
+                    depth + 1,
+                    [...ancestorGateKeys, nodeKey],
+                    callErrorNodeId,
+                    callErrorLabel,
+                  );
+                  const probeFrame = resultFrameFor(probeValidated, probePrefix);
+                  const emptyDf = await probeFrame.limit(0).collect();
+                  produced.push(["out", emptyDf.lazy()]);
+                } finally {
+                  pendingSideEffects.length = pendingStart;
+                  cleanupPrefix(probePrefix);
+                  for (const key of [...scopedSignals.keys()]) {
+                    if (key.startsWith(probePrefix)) scopedSignals.delete(key);
+                  }
+                }
+              }
+            } catch (err) {
+              if (
+                err instanceof FlowError &&
+                err.nodeId === nodeId &&
+                err.message.startsWith(`For Each Row node "${nodeId}" failed`)
+              ) {
+                throw err;
+              }
+              const message = err instanceof Error ? err.message : String(err);
+              throw new FlowError(
+                err instanceof FlowError ? err.status : 422,
+                `For Each Row node "${nodeId}" failed: ${message}`,
+                nodeId,
+              );
+            }
+            break;
+          }
+          case "insert": {
+            // Terminal sink: produce no frame. Validate the input schema and
+            // defer the write — buildFrames also serves per-node previews and
+            // exports, which must never write. The frame is resolved from the
+            // frames map after the loop so inactive-signal `limit(0)`
+            // suppression of the upstream frame is honored.
+            const inputSchemaDf = await mainInput().limit(0).collect();
+            const inputSchema = frameSchema(inputSchemaDf);
+            // The insert's recorded schema is the target table shape its
+            // preview shows (mapped columns renamed, in mapping order). A
+            // mapped source missing from the input is omitted here; the
+            // preview collect / write phase reports it as 422 for this node.
+            const insertSchema = node.data.columns
+              ? node.data.columns.flatMap((c) => {
+                  const found = inputSchema.find((col) => col.name === c.source);
+                  return found ? [{ ...found, name: c.target }] : [];
+                })
+              : inputSchema;
+            if (depth === 0) rootNodeSchemas[nodeId] = insertSchema;
+            pendingSideEffects.push({
+              kind: "insert",
+              nodeId,
+              connectionId: node.data.connectionId,
+              table: node.data.table,
+              columns: node.data.columns,
+              frameKey: frameKey(mainEdge!.source, mainEdge!.sourceHandle ?? "out"),
+              gateKeys: [...ancestorGateKeys, nodeKey],
+              ...(rootCallNodeId !== undefined
+                ? { errorNodeId: rootCallNodeId, errorCallLabel: rootCallLabel }
+                : {}),
+            });
+            break;
+          }
+          case "executeSql": {
+            // Void-only command node: no frame to validate — just queue the
+            // command for the full-run execution phase (never during build,
+            // so previews/exports cannot run it).
+            pendingSideEffects.push({
+              kind: "executeSql",
+              nodeId,
+              connectionId: node.data.connectionId,
+              sql: renderSqlTemplate(
+                node.data.sql,
+                parameters,
+                dialectFor(node.data.connectionId),
+              ),
+              gateKeys: [...ancestorGateKeys, nodeKey],
+              ...(rootCallNodeId !== undefined
+                ? { errorNodeId: rootCallNodeId, errorCallLabel: rootCallLabel }
+                : {}),
+            });
+            break;
+          }
+          case "output":
+            break;
         }
+
+        // Validate each produced frame eagerly; capture the primary schema.
+        let primarySchema: ColumnSchema[] | undefined;
+        for (const [portId, lf] of produced) {
+          const schemaDf = await lf.limit(0).collect();
+          if (!primarySchema) primarySchema = frameSchema(schemaDf);
+          frames.set(frameKey(nodeId, portId), lf);
+        }
+        if (primarySchema && depth === 0) rootNodeSchemas[nodeId] = primarySchema;
+        const depSignals = voidSignalIn(nodeId);
+        const signal = depSignals.every(Boolean);
+        scopedSignals.set(nodeKey, signal);
+        if (depth === 0) rootSignals[nodeId] = signal;
+        if (runMode && depSignals.some((s) => !s)) {
+          for (const [portId, lf] of produced) {
+            frames.set(frameKey(nodeId, portId), lf.limit(0));
+          }
+        }
+      } catch (err) {
+        // Drop any frames produced before the failure so descendants cannot
+        // consume a half-built node's output.
+        for (const key of [...frames.keys()]) {
+          if (key.startsWith(`${nodeKey}#`)) frames.delete(key);
+        }
+        if (dataAncestors.has(nodeId)) {
+          if (err instanceof FlowError) throw err;
+          throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
+        }
+        scopedSignals.set(nodeKey, false);
+        if (depth === 0) rootSignals[nodeId] = false;
       }
-    } catch (err) {
-      // Drop any frames produced before the failure so descendants cannot
-      // consume a half-built node's output.
-      for (const key of [...frames.keys()]) {
-        if (key.startsWith(`${nodeId}#`)) frames.delete(key);
-      }
-      if (dataAncestors.has(nodeId)) {
-        if (err instanceof FlowError) throw err;
-        throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
-      }
-      signals[nodeId] = false;
+    }
+  };
+
+  await buildScope(
+    validated,
+    targetNodeId,
+    "",
+    0,
+    [],
+    undefined,
+    undefined,
+    previewRowCap,
+  );
+
+  for (const pending of pendingSideEffects) {
+    if (pending.kind === "insert" && pending.frame === undefined) {
+      pending.frame = frames.get(pending.frameKey);
     }
   }
 
-  for (const pending of pendingSideEffects) {
-    if (pending.kind === "insert") pending.frame = frames.get(pending.frameKey);
-  }
-
-  return { frames, nodeSchemas, signals, pendingSideEffects };
+  return {
+    frames,
+    nodeSchemas: rootNodeSchemas,
+    signals: rootSignals,
+    scopedSignals,
+    pendingSideEffects,
+    previewTruncated,
+  };
 }
 
 /**
@@ -603,6 +1179,28 @@ function previewTargetId(validated: ValidatedFlow): string | undefined {
   return topoOrder[topoOrder.length - 1];
 }
 
+/**
+ * When a per-node preview targets a For Each Row node directly (or an output
+ * that merely passes its frame through), the preview only needs `limit`
+ * output rows. Let the node stop running input rows once that many rows are
+ * collected, instead of materializing the concatenation of every invocation.
+ */
+function forEachRowPreviewRowLimit(
+  validated: ValidatedFlow,
+  previewedNodeId: string,
+  limit: number,
+): { nodeId: string; limit: number } | undefined {
+  const node = validated.nodeById.get(previewedNodeId);
+  if (!node) return undefined;
+  if (node.type === "forEachRow") return { nodeId: previewedNodeId, limit };
+  if (node.type !== "output") return undefined;
+  const edge = validated.edges.find(
+    (e) => e.target === previewedNodeId && e.targetHandle === "main",
+  );
+  const source = edge ? validated.nodeById.get(edge.source) : undefined;
+  return source?.type === "forEachRow" ? { nodeId: source.id, limit } : undefined;
+}
+
 export async function executeValidatedFlow(
   validated: ValidatedFlow,
   sources: FlowSources,
@@ -623,14 +1221,24 @@ export async function executeValidatedFlow(
     throw new FlowError(400, `Unknown node "${previewedNodeId}".`, previewedNodeId);
   }
 
-  const { frames, nodeSchemas, signals, pendingSideEffects } = await buildFrames(
+  const limit = clampPreviewLimit(options.previewLimit);
+  const {
+    frames,
+    nodeSchemas,
+    signals,
+    scopedSignals,
+    pendingSideEffects,
+    previewTruncated,
+  } = await buildFrames(
     validated,
     sources,
     previewedNodeId,
     fullRun,
+    fullRun
+      ? undefined
+      : forEachRowPreviewRowLimit(validated, previewedNodeId, limit),
   );
   const previewedLf = frameForPreview(validated, frames, previewedNodeId);
-  const limit = clampPreviewLimit(options.previewLimit);
 
   let collected: Frame;
   try {
@@ -652,21 +1260,36 @@ export async function executeValidatedFlow(
   const executes: NonNullable<RunResponse["executes"]> = {};
   if (fullRun) {
     for (const pending of pendingSideEffects) {
-      if (signals[pending.nodeId] !== true) continue;
+      if (!pending.gateKeys.every((key) => scopedSignals.get(key) === true)) {
+        continue;
+      }
+      const errorNodeId = pending.errorNodeId ?? pending.nodeId;
+      const sideEffectError = (message: string): FlowError =>
+        new FlowError(
+          422,
+          pending.errorNodeId
+            ? `${pending.errorCallLabel ?? "Run Flow"} node "${pending.errorNodeId}" failed: ${message}`
+            : message,
+          errorNodeId,
+        );
       if (pending.kind === "executeSql") {
         try {
           const { rowsAffected } = await sources.executeSql(
             pending.connectionId,
             pending.sql,
           );
+          const previous = executes[pending.nodeId];
           executes[pending.nodeId] =
-            rowsAffected === undefined ? {} : { rowsAffected };
+            rowsAffected === undefined && previous?.rowsAffected === undefined
+              ? {}
+              : {
+                  rowsAffected:
+                    (previous?.rowsAffected ?? 0) + (rowsAffected ?? 0),
+                };
         } catch (err) {
           if (err instanceof FlowError) throw err;
-          throw new FlowError(
-            422,
+          throw sideEffectError(
             `Execute SQL node "${pending.nodeId}" failed: ${detail(err)}`,
-            pending.nodeId,
           );
         }
         continue;
@@ -681,10 +1304,8 @@ export async function executeValidatedFlow(
         const available = new Set(schema.map((c) => c.name));
         for (const col of columns) {
           if (!available.has(col.source)) {
-            throw new FlowError(
-              422,
+            throw sideEffectError(
               `Insert node "${pending.nodeId}" column "${col.source}" is not in its input frame.`,
-              pending.nodeId,
             );
           }
         }
@@ -698,25 +1319,29 @@ export async function executeValidatedFlow(
           columns.map((c) => c.target),
           projected,
         );
-        inserts[pending.nodeId] = { table: pending.table, rows: inserted };
+        const previous = inserts[pending.nodeId];
+        inserts[pending.nodeId] = {
+          table: pending.table,
+          rows: (previous?.rows ?? 0) + inserted,
+        };
       } catch (err) {
         if (err instanceof FlowError) throw err;
-        throw new FlowError(
-          422,
+        throw sideEffectError(
           `Insert node "${pending.nodeId}" failed: ${detail(err)}`,
-          pending.nodeId,
         );
       }
     }
   }
 
   let totalRows: number | undefined;
-  try {
-    const countDf = await previewedLf.select(pl.len().alias("__n")).collect();
-    const count = (countDf.toRecords() as Record<string, unknown>[])[0]?.["__n"];
-    if (typeof count === "number") totalRows = count;
-  } catch {
-    totalRows = undefined;
+  if (!previewTruncated) {
+    try {
+      const countDf = await previewedLf.select(pl.len().alias("__n")).collect();
+      const count = (countDf.toRecords() as Record<string, unknown>[])[0]?.["__n"];
+      if (typeof count === "number") totalRows = count;
+    } catch {
+      totalRows = undefined;
+    }
   }
 
   const schema = frameSchema(collected);
@@ -732,7 +1357,11 @@ export async function executeValidatedFlow(
     signals,
     ...(Object.keys(inserts).length > 0 ? { inserts } : {}),
     ...(Object.keys(executes).length > 0 ? { executes } : {}),
-    truncated: totalRows !== undefined ? totalRows > limit : collected.height >= limit,
+    truncated: previewTruncated
+      ? true
+      : totalRows !== undefined
+        ? totalRows > limit
+        : collected.height >= limit,
     ...(totalRows !== undefined ? { totalRows } : {}),
     timingMs: Math.round(performance.now() - started),
   };
@@ -744,7 +1373,7 @@ export async function runFlow(
   sources: FlowSources,
   options: ExecuteOptions = {},
 ): Promise<RunResponse> {
-  const validated = validateFlow(flow, sources);
+  const validated = validateFlow(flow, sources, options.parameters);
   return executeValidatedFlow(validated, sources, options);
 }
 
@@ -752,8 +1381,9 @@ export async function runFlow(
 export async function collectFlowFrame(
   flow: Parameters<typeof validateFlow>[0],
   sources: FlowSources,
+  options: Pick<ExecuteOptions, "parameters"> = {},
 ): Promise<Frame> {
-  const validated = validateFlow(flow, sources);
+  const validated = validateFlow(flow, sources, options.parameters);
   const targetId = previewTargetId(validated);
   if (targetId === undefined) {
     throw new FlowError(400, "Flow is empty — nothing to export.");

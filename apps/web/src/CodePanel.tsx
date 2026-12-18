@@ -1,6 +1,12 @@
 import { useMemo, useState } from "react";
-import { Box, Button, Group, SegmentedControl, Stack } from "@mantine/core";
-import type { CodegenSourceInfo, DbConnectionInfo, FileInfo, Flow } from "@polar-sextant/flow";
+import { Alert, Box, Button, Group, SegmentedControl, Stack, Text } from "@mantine/core";
+import type {
+  CodegenSourceInfo,
+  DbConnectionInfo,
+  FileInfo,
+  Flow,
+  ParameterValues,
+} from "@polar-sextant/flow";
 import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
 
 type Lang = "ts" | "py";
@@ -14,10 +20,16 @@ export function CodePanel({
   flow,
   uploads,
   connections,
+  parameterValues,
+  flowDefinitions,
 }: {
   flow: Flow;
   uploads: FileInfo[];
   connections: DbConnectionInfo[];
+  /** Current run-input values baked as the generated PARAMS defaults. */
+  parameterValues?: ParameterValues;
+  /** Saved flow definitions for resolving Run Flow calls. */
+  flowDefinitions?: Readonly<Record<string, Flow>>;
 }) {
   const [lang, setLang] = useState<Lang>("ts");
   const [copied, setCopied] = useState(false);
@@ -31,14 +43,27 @@ export function CodePanel({
     }
     return map;
   }, [uploads, connections]);
-  const tsCode = useMemo(
-    () => generateTypeScriptCode(flow, sources),
-    [flow, sources],
-  );
-  const pyCode = useMemo(() => generatePythonCode(flow, sources), [flow, sources]);
-  const code = lang === "ts" ? tsCode : pyCode;
+  const generated = useMemo(() => {
+    try {
+      return {
+        code:
+          lang === "ts"
+            ? generateTypeScriptCode(flow, sources, parameterValues, flowDefinitions)
+            : generatePythonCode(flow, sources, parameterValues, flowDefinitions),
+        error: null as string | null,
+      };
+    } catch (err) {
+      return {
+        code: "",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }, [flow, sources, parameterValues, flowDefinitions, lang]);
+  const code = generated.code;
+  const error = generated.error;
 
   async function copy() {
+    if (!code) return;
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
@@ -49,6 +74,7 @@ export function CodePanel({
   }
 
   function download() {
+    if (!code) return;
     const blob = new Blob([code], {
       type: lang === "ts" ? "text/typescript" : "text/x-python",
     });
@@ -72,14 +98,19 @@ export function CodePanel({
           ]}
         />
         <Group gap="xs" wrap="nowrap">
-          <Button variant="light" size="xs" onClick={() => void copy()}>
+          <Button variant="light" size="xs" disabled={!!error} onClick={() => void copy()}>
             {copied ? "Copied" : "Copy"}
           </Button>
-          <Button variant="light" size="xs" onClick={download}>
+          <Button variant="light" size="xs" disabled={!!error} onClick={download}>
             Download .{lang === "ts" ? "ts" : "py"}
           </Button>
         </Group>
       </Group>
+      {error && (
+        <Alert color="red" variant="light" p="xs" title="Code generation failed">
+          <Text size="xs">{error}</Text>
+        </Alert>
+      )}
       <Box
         component="pre"
         m={0}

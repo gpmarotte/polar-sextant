@@ -9,18 +9,25 @@
 import {
   extractSqlParameterRefs,
   filterValueParamName,
+  forEachRowBindingParamNames,
   isLogicKind,
   normalizeFilterValue,
+  runFlowBindingParamNames,
 } from "./index.js";
 import type {
+  ColumnFilterCondition,
   DbKind,
   DerivedColumn,
   ExcelSourceData,
   FileFormat,
   FilterCondition,
   Flow,
+  FlowParameter,
+  FlowParameterValue,
+  ForEachRowBinding,
   LogicNodeKind,
   Operand,
+  RunFlowBinding,
 } from "./index.js";
 
 export interface CodegenSourceInfo {
@@ -35,6 +42,11 @@ export interface CodegenSourceInfo {
 export type CodegenSources =
   | ReadonlyMap<string, CodegenSourceInfo>
   | Record<string, CodegenSourceInfo>;
+
+/** Saved flow definitions available to resolve `runFlow` references during codegen. */
+export type CodegenFlowDefinitions =
+  | ReadonlyMap<string, Flow>
+  | Record<string, Flow>;
 
 function sourceMap(sources: CodegenSources | undefined): Map<string, CodegenSourceInfo> {
   if (!sources) return new Map();
@@ -212,7 +224,11 @@ function pyStringFilterValue(value: unknown): string {
 function referencedParameterNames(flow: Flow): Set<string> {
   const names = new Set<string>();
   for (const node of flow.nodes) {
-    if (node.type === "filter" || node.type === "split") {
+    if (
+      node.type === "filter" ||
+      node.type === "columnFilter" ||
+      node.type === "split"
+    ) {
       for (const condition of node.data.conditions) {
         const name = filterValueParamName(condition.value);
         if (name !== undefined) names.add(name);
@@ -220,9 +236,36 @@ function referencedParameterNames(flow: Flow): Set<string> {
     } else if (node.type === "dbQuery" || node.type === "executeSql") {
       const text = node.type === "dbQuery" ? node.data.query : node.data.sql;
       for (const name of extractSqlParameterRefs(text)) names.add(name);
+    } else if (node.type === "runFlow") {
+      for (const name of runFlowBindingParamNames(node.data.bindings)) names.add(name);
+    } else if (node.type === "forEachRow") {
+      for (const name of forEachRowBindingParamNames(node.data.bindings)) names.add(name);
     }
   }
   return names;
+}
+
+/**
+ * Parameters that appear in the generated `PARAMS` object: those referenced
+ * by conditions/SQL templates plus every declared run input (`input: true`),
+ * so generated scripts expose the full run-input contract even when an
+ * input is only forwarded (or not yet used).
+ */
+function codegenParameters(flow: Flow): FlowParameter[] {
+  const referenced = referencedParameterNames(flow);
+  return (flow.parameters ?? []).filter(
+    (param) => referenced.has(param.name) || param.input === true,
+  );
+}
+
+/** Effective value for generated code: run-time override when supplied, else default. */
+function codegenParameterValue(
+  param: FlowParameter,
+  overrides?: Readonly<Record<string, FlowParameterValue>>,
+): FlowParameterValue {
+  return overrides && Object.prototype.hasOwnProperty.call(overrides, param.name)
+    ? overrides[param.name]!
+    : param.defaultValue;
 }
 
 /** Whether any dbQuery/executeSql SQL text contains `{{param}}` placeholders. */
@@ -368,6 +411,30 @@ function pyExcelKwargs(data: ExcelSourceData): string {
   return parts.length > 0 ? `, ${parts.join(", ")}` : "";
 }
 
+function tsColumnNameCondition(condition: ColumnFilterCondition): string {
+  const value = tsStringFilterValue(condition.value);
+  switch (condition.op) {
+    case "eq":
+      return `c === ${value}`;
+    case "neq":
+      return `c !== ${value}`;
+    case "contains":
+      return `c.includes(${value})`;
+    case "notContains":
+      return `!c.includes(${value})`;
+    case "startsWith":
+      return `c.startsWith(${value})`;
+    case "endsWith":
+      return `c.endsWith(${value})`;
+  }
+}
+
+function tsColumnNamePredicate(conditions: ColumnFilterCondition[]): string {
+  return conditions
+    .map(tsColumnNameCondition)
+    .reduce((acc, expr) => `(${acc} && ${expr})`);
+}
+
 function tsCondition(condition: FilterCondition): string {
   const column = `pl.col(${JSON.stringify(condition.column)})`;
   switch (condition.op) {
@@ -400,6 +467,30 @@ function tsCondition(condition: FilterCondition): string {
     default:
       return `${column}.eq(pl.lit(${tsFilterValue(condition.value)}))`;
   }
+}
+
+function pyColumnNameCondition(condition: ColumnFilterCondition): string {
+  const value = pyStringFilterValue(condition.value);
+  switch (condition.op) {
+    case "eq":
+      return `c == ${value}`;
+    case "neq":
+      return `c != ${value}`;
+    case "contains":
+      return `${value} in c`;
+    case "notContains":
+      return `${value} not in c`;
+    case "startsWith":
+      return `c.startswith(${value})`;
+    case "endsWith":
+      return `c.endswith(${value})`;
+  }
+}
+
+function pyColumnNamePredicate(conditions: ColumnFilterCondition[]): string {
+  return conditions
+    .map(pyColumnNameCondition)
+    .reduce((acc, expr) => `(${acc} and ${expr})`);
 }
 
 function pyCondition(condition: { column: string; op: string; value?: unknown }): string {
@@ -498,25 +589,236 @@ function aggSuffixes(
   return render(agg.column ?? "", agg.fn) + `.alias(${JSON.stringify(agg.alias)})`;
 }
 
-/** Generate a TypeScript script using nodejs-polars (lazy, single collect). */
-export function generateTypeScriptCode(
-  flow: Flow,
-  sources?: CodegenSources,
+function flowDefinitionsMap(
+  definitions: CodegenFlowDefinitions | undefined,
+): Map<string, Flow> {
+  if (!definitions) return new Map();
+  return definitions instanceof Map
+    ? new Map(definitions)
+    : new Map(Object.entries(definitions));
+}
+
+interface SubflowClosureEntry {
+  flowId: string;
+  flow: Flow;
+}
+
+/** Referenced flows in dependency order (callees before callers); throws on missing/cycles. */
+function collectSubflowClosure(
+  root: Flow,
+  definitions: ReadonlyMap<string, Flow>,
+): SubflowClosureEntry[] {
+  const ordered: SubflowClosureEntry[] = [];
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const visitDependencies = (flow: Flow): void => {
+    for (const node of flow.nodes) {
+      if (node.type !== "runFlow" && node.type !== "forEachRow") continue;
+      const label = node.type === "runFlow" ? "Run Flow" : "For Each Row";
+      const flowId = node.data.flowId;
+      if (visiting.has(flowId)) {
+        throw new Error(
+          `${label} node "${node.id}" creates a cyclic flow reference involving "${flowId}".`,
+        );
+      }
+      if (visited.has(flowId)) continue;
+      const callee = definitions.get(flowId);
+      if (!callee) {
+        throw new Error(
+          `${label} node "${node.id}" references unknown flow "${flowId}" (no definition supplied for code generation).`,
+        );
+      }
+      visiting.add(flowId);
+      visitDependencies(callee);
+      visiting.delete(flowId);
+      visited.add(flowId);
+      ordered.push({ flowId, flow: callee });
+    }
+  };
+  visitDependencies(root);
+  return ordered;
+}
+
+function sanitizeFlowIdentifier(flowId: string): string {
+  const cleaned = flowId.replace(/[^A-Za-z0-9_]/g, "_");
+  return cleaned || "flow";
+}
+
+function assignSubflowFunctionNames(
+  ordered: readonly SubflowClosureEntry[],
+  rootName: string,
+  prefix: string,
+): Map<string, string> {
+  const used = new Set<string>([rootName]);
+  const names = new Map<string, string>();
+  for (const entry of ordered) {
+    const base = `${prefix}${sanitizeFlowIdentifier(entry.flowId)}`;
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate)) candidate = `${base}_${suffix++}`;
+    used.add(candidate);
+    names.set(entry.flowId, candidate);
+  }
+  return names;
+}
+
+function codegenResultNodeId(flow: Flow): string | undefined {
+  const outputNode = flow.nodes.find((n) => n.type === "output");
+  if (outputNode) return outputNode.id;
+  const order = topoOrder(flow);
+  return order[order.length - 1];
+}
+
+function orderedRunFlowBindings(
+  bindings: Record<string, RunFlowBinding>,
+  callee: Flow | undefined,
+): Array<[string, RunFlowBinding]> {
+  const keys: string[] = [];
+  for (const param of callee?.parameters ?? []) {
+    if (Object.prototype.hasOwnProperty.call(bindings, param.name)) keys.push(param.name);
+  }
+  for (const key of Object.keys(bindings)) {
+    if (!keys.includes(key)) keys.push(key);
+  }
+  return keys.map((key) => [key, bindings[key]!]);
+}
+
+function tsBindingKey(name: string): string {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? name : JSON.stringify(name);
+}
+
+function orderedForEachRowBindings(
+  bindings: Record<string, ForEachRowBinding>,
+  callee: Flow | undefined,
+): Array<[string, ForEachRowBinding]> {
+  const keys: string[] = [];
+  for (const param of callee?.parameters ?? []) {
+    if (Object.prototype.hasOwnProperty.call(bindings, param.name)) keys.push(param.name);
+  }
+  for (const key of Object.keys(bindings)) {
+    if (!keys.includes(key)) keys.push(key);
+  }
+  return keys.map((key) => [key, bindings[key]!]);
+}
+
+function tsRunFlowCall(
+  nodeId: string,
+  flowId: string,
+  bindings: Record<string, RunFlowBinding>,
+  definitions: ReadonlyMap<string, Flow>,
+  functionNames: ReadonlyMap<string, string>,
 ): string {
-  const sourceInfo = sourceMap(sources);
+  const fnName = functionNames.get(flowId);
+  if (!fnName) {
+    throw new Error(
+      `Run Flow node "${nodeId}" references unknown flow "${flowId}" (no definition supplied for code generation).`,
+    );
+  }
+  const entries = orderedRunFlowBindings(bindings, definitions.get(flowId)).map(
+    ([name, binding]) =>
+      `${tsBindingKey(name)}: ${
+        binding.kind === "literal" ? tsLiteral(binding.value) : tsParamRef(binding.name)
+      }`,
+  );
+  return `${fnName}(${entries.length > 0 ? `{ ${entries.join(", ")} }` : "{}"})`;
+}
+
+function tsForEachRowCall(
+  nodeId: string,
+  flowId: string,
+  bindings: Record<string, ForEachRowBinding>,
+  rowVar: string,
+  definitions: ReadonlyMap<string, Flow>,
+  functionNames: ReadonlyMap<string, string>,
+): string {
+  const fnName = functionNames.get(flowId);
+  if (!fnName) {
+    throw new Error(
+      `For Each Row node "${nodeId}" references unknown flow "${flowId}" (no definition supplied for code generation).`,
+    );
+  }
+  const entries = orderedForEachRowBindings(bindings, definitions.get(flowId)).map(
+    ([name, binding]) =>
+      `${tsBindingKey(name)}: ${
+        binding.kind === "literal"
+          ? tsLiteral(binding.value)
+          : binding.kind === "param"
+            ? tsParamRef(binding.name)
+            : `${rowVar}[${JSON.stringify(binding.column)}]`
+      }`,
+  );
+  return `${fnName}(${entries.length > 0 ? `{ ${entries.join(", ")} }` : "{}"})`;
+}
+
+function pyRunFlowCall(
+  nodeId: string,
+  flowId: string,
+  bindings: Record<string, RunFlowBinding>,
+  definitions: ReadonlyMap<string, Flow>,
+  functionNames: ReadonlyMap<string, string>,
+): string {
+  const fnName = functionNames.get(flowId);
+  if (!fnName) {
+    throw new Error(
+      `Run Flow node "${nodeId}" references unknown flow "${flowId}" (no definition supplied for code generation).`,
+    );
+  }
+  const entries = orderedRunFlowBindings(bindings, definitions.get(flowId)).map(
+    ([name, binding]) =>
+      `${JSON.stringify(name)}: ${
+        binding.kind === "literal"
+          ? pyLiteral(binding.value)
+          : `PARAMS[${JSON.stringify(binding.name)}]`
+      }`,
+  );
+  return `${fnName}(${entries.length > 0 ? `{ ${entries.join(", ")} }` : "{}"})`;
+}
+
+function pyForEachRowCall(
+  nodeId: string,
+  flowId: string,
+  bindings: Record<string, ForEachRowBinding>,
+  rowVar: string,
+  definitions: ReadonlyMap<string, Flow>,
+  functionNames: ReadonlyMap<string, string>,
+): string {
+  const fnName = functionNames.get(flowId);
+  if (!fnName) {
+    throw new Error(
+      `For Each Row node "${nodeId}" references unknown flow "${flowId}" (no definition supplied for code generation).`,
+    );
+  }
+  const entries = orderedForEachRowBindings(bindings, definitions.get(flowId)).map(
+    ([name, binding]) =>
+      `${JSON.stringify(name)}: ${
+        binding.kind === "literal"
+          ? pyLiteral(binding.value)
+          : binding.kind === "param"
+            ? `PARAMS[${JSON.stringify(binding.name)}]`
+            : `${rowVar}[${JSON.stringify(binding.column)}]`
+      }`,
+  );
+  return `${fnName}(${entries.length > 0 ? `{ ${entries.join(", ")} }` : "{}"})`;
+}
+
+interface TsCodegenFlags {
+  needsReadFile: boolean;
+  needsExcel: boolean;
+  needsPg: boolean;
+  needsMssql: boolean;
+  needsInsertHelpers: boolean;
+  needsMssqlTypeHelper: boolean;
+}
+
+function tsFlowBody(
+  flow: Flow,
+  sourceInfo: ReadonlyMap<string, CodegenSourceInfo>,
+  definitions: ReadonlyMap<string, Flow>,
+  functionNames: ReadonlyMap<string, string>,
+  flags: TsCodegenFlags,
+): { body: string[]; resultExpr?: string } {
   const names = varNames(flow);
   const byId = new Map(flow.nodes.map((n) => [n.id, n]));
-  const lines: string[] = [
-    "// Generated by Polar Sextant from the flow graph.",
-    "// Lazy plan: execution happens at the collect() on the last line.",
-    'import pl from "nodejs-polars";',
-  ];
-  let needsReadFile = false;
-  let needsExcel = false;
-  let needsPg = false;
-  let needsMssql = false;
-  let needsInsertHelpers = false;
-  let needsMssqlTypeHelper = false;
   const body: string[] = [];
 
   for (const nodeId of topoOrder(flow)) {
@@ -543,12 +845,12 @@ export function generateTypeScriptCode(
         const format = info ? info.format : formatFromLabel(label, "csv");
         const path = JSON.stringify(`./${label}`);
         if (format === "ndjson") {
-          needsReadFile = true;
+          flags.needsReadFile = true;
           body.push(
             `const ${v} = pl.readRecords((await readFile(${path}, "utf8")).trim().split("\\n").filter(Boolean).map((line) => JSON.parse(line))).lazy();`,
           );
         } else if (format === "xlsx") {
-          needsExcel = true;
+          flags.needsExcel = true;
           body.push(`const ${v} = pl.readRecords(await polarSextantReadExcel(${path}, {})).lazy();`);
         } else if (format === "parquet") {
           body.push(`const ${v} = pl.readParquet(${path}).lazy();`);
@@ -563,7 +865,7 @@ export function generateTypeScriptCode(
         const info = sourceInfo.get(node.data.fileId);
         const label = info?.fileName ?? `${node.data.fileId}.xlsx`;
         const path = JSON.stringify(`./${label}`);
-        needsExcel = true;
+        flags.needsExcel = true;
         body.push(`// Excel source "${label}" (requires the "exceljs" package)`);
         body.push(
           `const ${v} = pl.readRecords(await polarSextantReadExcel(${path}, ${tsExcelOptions(node.data)})).lazy();`,
@@ -574,13 +876,13 @@ export function generateTypeScriptCode(
         const info = sourceInfo.get(node.data.connectionId);
         const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
         if (info?.connectionKind === "sqlserver") {
-          needsMssql = true;
+          flags.needsMssql = true;
           body.push(`// sqlserver connection "${label}" (POLAR_SEXTANT_MSSQL_* env vars)`);
           body.push(
             `const ${v} = pl.readRecords((await mssqlPool.request().query(${tsSqlTemplateCall(node.data.query, "sqlserver")})).recordset).lazy();`,
           );
         } else {
-          needsPg = true;
+          flags.needsPg = true;
           body.push(`// postgres connection "${label}" (POLAR_SEXTANT_DATABASE_URL)`);
           body.push(
             `const ${v} = pl.readRecords((await pgClient.query(${tsSqlTemplateCall(node.data.query, "postgres")})).rows).lazy();`,
@@ -592,6 +894,20 @@ export function generateTypeScriptCode(
         const exprs = node.data.conditions.map(tsCondition);
         const predicate = exprs.reduce((acc, e) => `${acc}.and(${e})`);
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.filter(${predicate});`);
+        break;
+      }
+      case "columnFilter": {
+        const inputVar = input ?? "pl.DataFrame({}).lazy()";
+        const predicate = tsColumnNamePredicate(node.data.conditions);
+        const selected =
+          node.data.mode === "drop"
+            ? `${v}_all.filter((c) => !${v}_cols.includes(c))`
+            : `${v}_cols`;
+        body.push(
+          `const ${v}_all = (await ${inputVar}.limit(0).collect()).columns;`,
+          `const ${v}_cols = ${v}_all.filter((c) => ${predicate});`,
+          `const ${v} = ${inputVar}.select(${selected}.map((c) => pl.col(c)));`,
+        );
         break;
       }
       case "select":
@@ -689,6 +1005,25 @@ export function generateTypeScriptCode(
       case "limit":
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.limit(${node.data.n});`);
         break;
+      case "runFlow":
+        body.push(
+          `const ${v} = await ${tsRunFlowCall(nodeId, node.data.flowId, node.data.bindings, definitions, functionNames)};`,
+        );
+        break;
+      case "forEachRow": {
+        const inputVar = input ?? "pl.DataFrame({}).lazy()";
+        body.push(
+          `const ${v}_input = await ${inputVar}.collect();`,
+          `const ${v}_rows = ${v}_input.toRecords();`,
+          `const ${v}_results: any[] = [];`,
+          `for (const ${v}_row of ${v}_rows) {`,
+          `  const ${v}_row_result = await ${tsForEachRowCall(nodeId, node.data.flowId, node.data.bindings, `${v}_row`, definitions, functionNames)};`,
+          `  ${v}_results.push(await ${v}_row_result.collect());`,
+          `}`,
+          `const ${v} = (${v}_results.length > 0 ? pl.concat(${v}_results) : pl.DataFrame({})).lazy();`,
+        );
+        break;
+      }
       case "insert": {
         // Terminal sink: no frame variable. The write block is emitted after
         // this node's `<v>_active` line (below) so it can gate on it; unlike
@@ -697,12 +1032,12 @@ export function generateTypeScriptCode(
         const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
         const sqlserver = info?.connectionKind === "sqlserver";
         if (sqlserver) {
-          needsMssql = true;
-          needsMssqlTypeHelper = true;
+          flags.needsMssql = true;
+          flags.needsMssqlTypeHelper = true;
         } else {
-          needsPg = true;
+          flags.needsPg = true;
         }
-        needsInsertHelpers = true;
+        flags.needsInsertHelpers = true;
         const quoteFn = sqlserver ? "polarSextantQuoteMssqlIdent" : "polarSextantQuotePgIdent";
         const tableSql = qualifiedTableName(sqlserver ? "sqlserver" : "postgres", node.data.table);
         const mapping = node.data.columns
@@ -760,8 +1095,8 @@ export function generateTypeScriptCode(
         const info = sourceInfo.get(node.data.connectionId);
         const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
         const sqlserver = info?.connectionKind === "sqlserver";
-        if (sqlserver) needsMssql = true;
-        else needsPg = true;
+        if (sqlserver) flags.needsMssql = true;
+        else flags.needsPg = true;
         sideEffectBlock.push(
           `// execute SQL on "${label}" (${sqlserver ? "sqlserver" : "postgres"})`,
           `if (${v}_active) {`,
@@ -783,25 +1118,99 @@ export function generateTypeScriptCode(
     body.push(...sideEffectBlock);
   }
 
-  if (referencedParameterNames(flow).size > 0 && (flow.parameters?.length ?? 0) > 0) {
-    body.unshift(
-      "// Flow parameters referenced as $name or {{name}} — edit a default here to re-run with new values.",
+  const resultNodeId = codegenResultNodeId(flow);
+  return resultNodeId !== undefined
+    ? { body, resultExpr: names.get(resultNodeId) ?? "pl.DataFrame({}).lazy()" }
+    : { body };
+}
+
+/** Generate a TypeScript script using nodejs-polars (lazy, single collect). */
+export function generateTypeScriptCode(
+  flow: Flow,
+  sources?: CodegenSources,
+  parameterValues?: Readonly<Record<string, FlowParameterValue>>,
+  flowDefinitions?: CodegenFlowDefinitions,
+): string {
+  const sourceInfo = sourceMap(sources);
+  const definitions = flowDefinitionsMap(flowDefinitions);
+  const ordered = collectSubflowClosure(flow, definitions);
+  const functionNames = assignSubflowFunctionNames(
+    ordered,
+    "polarSextantFlow",
+    "runFlow_",
+  );
+  const flags: TsCodegenFlags = {
+    needsReadFile: false,
+    needsExcel: false,
+    needsPg: false,
+    needsMssql: false,
+    needsInsertHelpers: false,
+    needsMssqlTypeHelper: false,
+  };
+
+  const subflowFunctions: string[] = [];
+  for (const entry of ordered) {
+    const fnName = functionNames.get(entry.flowId)!;
+    const subParams = codegenParameters(entry.flow);
+    const { body, resultExpr } = tsFlowBody(
+      entry.flow,
+      sourceInfo,
+      definitions,
+      functionNames,
+      flags,
+    );
+    const fnLines: string[] = [
+      `async function ${fnName}(OVERRIDES: Record<string, any> = {}) {`,
+    ];
+    if (subParams.length > 0) {
+      const defaults = subParams
+        .map((p) => `${JSON.stringify(p.name)}: ${tsLiteral(p.defaultValue)}`)
+        .join(", ");
+      fnLines.push(`  const PARAMS = { ${defaults}, ...OVERRIDES };`);
+    }
+    if (resultExpr) {
+      fnLines.push(...body.map((line) => (line ? `  ${line}` : "")));
+      fnLines.push(`  return ${resultExpr};`);
+    } else {
+      fnLines.push("  return pl.DataFrame({}).lazy();");
+    }
+    fnLines.push("}", "");
+    subflowFunctions.push(...fnLines);
+  }
+
+  const rootParams = codegenParameters(flow);
+  const rootBody = tsFlowBody(flow, sourceInfo, definitions, functionNames, flags);
+  const allFlows = [flow, ...ordered.map((entry) => entry.flow)];
+  const needsSqlTemplates = allFlows.some(flowHasSqlTemplates);
+
+  const lines: string[] = [
+    "// Generated by Polar Sextant from the flow graph.",
+    "// Lazy plan: execution happens at the collect() in the generated entrypoint.",
+    'import pl from "nodejs-polars";',
+  ];
+  const moduleDefs: string[] = [];
+  if (rootParams.length > 0) {
+    moduleDefs.unshift(
+      "// Flow parameters referenced as $name or {{name}} — edit values here to re-run with new inputs.",
       "const PARAMS = {",
-      ...(flow.parameters ?? []).map(
-        (p) => `  ${JSON.stringify(p.name)}: ${tsLiteral(p.defaultValue)},`,
+      ...rootParams.map(
+        (p) =>
+          `  ${JSON.stringify(p.name)}: ${tsLiteral(
+            codegenParameterValue(p, parameterValues),
+          )},`,
       ),
       "} as const;",
       "",
     );
   }
-  if (needsPg) {
-    body.unshift(
+  if (flags.needsPg) {
+    moduleDefs.unshift(
       "const pgClient = new Client({ connectionString: process.env.POLAR_SEXTANT_DATABASE_URL });",
       "await pgClient.connect();",
     );
   }
-  if (needsMssql) {
-    body.unshift(
+  if (flags.needsMssql) {
+    moduleDefs.unshift(
       "const mssqlPool = new sql.ConnectionPool({",
       '  server: process.env.POLAR_SEXTANT_MSSQL_SERVER ?? "localhost",',
       '  database: process.env.POLAR_SEXTANT_MSSQL_DATABASE ?? "master",',
@@ -812,7 +1221,7 @@ export function generateTypeScriptCode(
       "await mssqlPool.connect();",
     );
   }
-  if (needsInsertHelpers) {
+  if (flags.needsInsertHelpers) {
     const helpers = [
       "function polarSextantNormalizeValue(value) {",
       "  if (value === undefined) return null;",
@@ -824,75 +1233,71 @@ export function generateTypeScriptCode(
       'function polarSextantQuotePgIdent(value) { return `"${String(value).replaceAll(\'"\', \'""\')}"`; }',
       'function polarSextantQuoteMssqlIdent(value) { return `[${String(value).replaceAll("]", "]]")}]`; }',
     ];
-    if (needsMssqlTypeHelper) {
+    if (flags.needsMssqlTypeHelper) {
       helpers.push(
         "function polarSextantMssqlType(value) {",
         '  if (value === null || typeof value === "string") return sql.NVarChar;',
         '  if (typeof value === "boolean") return sql.Bit;',
         '  if (typeof value === "number") return Number.isInteger(value) ? sql.BigInt : sql.Float;',
-        "  if (value instanceof Uint8Array) return sql.VarBinary(sql.MAX);",
+        '  if (value instanceof Uint8Array) return sql.VarBinary(sql.MAX);',
         "  return sql.NVarChar;",
         "}",
       );
     }
-    body.unshift(...helpers);
+    moduleDefs.unshift(...helpers);
   }
-  if (flowHasSqlTemplates(flow)) {
-    body.unshift(...TS_SQL_RENDER_HELPERS, "");
+  if (needsSqlTemplates) {
+    moduleDefs.unshift(...TS_SQL_RENDER_HELPERS, "");
   }
-  if (needsExcel) {
-    body.unshift(...TS_EXCEL_HELPERS, "");
+  if (flags.needsExcel) {
+    moduleDefs.unshift(...TS_EXCEL_HELPERS, "");
   }
-  const outputNode = flow.nodes.find((n) => n.type === "output");
-  const order = topoOrder(flow);
-  const resultNodeId = outputNode?.id ?? order[order.length - 1];
-  if (resultNodeId) {
+
+  lines.push(...moduleDefs);
+  if (lines[lines.length - 1] !== "") lines.push("");
+  lines.push(...subflowFunctions);
+
+  const fnParams = rootParams.length > 0 ? "PARAMS: Record<string, any>" : "";
+  const callArgs = rootParams.length > 0 ? "PARAMS" : "";
+  if (rootBody.resultExpr) {
     lines.push(
-      ...body,
+      `async function polarSextantFlow(${fnParams}) {`,
+      ...rootBody.body.map((line) => (line ? `  ${line}` : "")),
+      `  return ${rootBody.resultExpr};`,
+      "}",
       "",
-      `const result = await ${names.get(resultNodeId) ?? "pl.DataFrame({}).lazy()"}.collect();`,
-      ...(needsPg ? ["await pgClient.end();"] : []),
-      ...(needsMssql ? ["await mssqlPool.close();"] : []),
+      `const result = await (await polarSextantFlow(${callArgs})).collect();`,
+      ...(flags.needsPg ? ["await pgClient.end();"] : []),
+      ...(flags.needsMssql ? ["await mssqlPool.close();"] : []),
       "console.log(result.toString());",
     );
   } else {
-    body.push("// (empty flow — connect a source node to generate code)");
-    lines.push(...body);
+    lines.push(
+      `async function polarSextantFlow(${fnParams}) {`,
+      "  // (empty flow — connect a source node to generate code)",
+      "}",
+    );
   }
-  if (needsReadFile) lines.splice(2, 0, 'import { readFile } from "node:fs/promises";');
-  if (needsPg) lines.splice(2, 0, 'import { Client } from "pg";');
-  if (needsMssql) lines.splice(2, 0, 'import sql from "mssql";');
+  if (flags.needsReadFile) lines.splice(2, 0, 'import { readFile } from "node:fs/promises";');
+  if (flags.needsPg) lines.splice(2, 0, 'import { Client } from "pg";');
+  if (flags.needsMssql) lines.splice(2, 0, 'import sql from "mssql";');
   return lines.join("\n") + "\n";
 }
 
-/** Generate a Python script using PyPolars (eager). */
-export function generatePythonCode(flow: Flow, sources?: CodegenSources): string {
-  const sourceInfo = sourceMap(sources);
+interface PyCodegenFlags {
+  needsOs: boolean;
+}
+
+function pyFlowBody(
+  flow: Flow,
+  sourceInfo: ReadonlyMap<string, CodegenSourceInfo>,
+  definitions: ReadonlyMap<string, Flow>,
+  functionNames: ReadonlyMap<string, string>,
+  flags: PyCodegenFlags,
+): { body: string[]; resultExpr?: string } {
   const names = varNames(flow);
   const byId = new Map(flow.nodes.map((n) => [n.id, n]));
-  const lines: string[] = [
-    "# Generated by Polar Sextant from the flow graph.",
-    "import polars as pl",
-    "",
-  ];
-  let needsOs = false;
-
-  if (referencedParameterNames(flow).size > 0 && (flow.parameters?.length ?? 0) > 0) {
-    lines.push(
-      "# Flow parameters referenced as $name or {{name}} — edit a default here to re-run with new values.",
-      "PARAMS = {",
-      ...(flow.parameters ?? []).map(
-        (p) => `    ${JSON.stringify(p.name)}: ${pyLiteral(p.defaultValue)},`,
-      ),
-      "}",
-      "",
-    );
-  }
-
-  const needsRe = flowHasSqlTemplates(flow);
-  if (needsRe) {
-    lines.push(...PY_SQL_RENDER_HELPERS);
-  }
+  const body: string[] = [];
 
   for (const nodeId of topoOrder(flow)) {
     const node = byId.get(nodeId);
@@ -908,8 +1313,8 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
     const rightVarResolved = rightEdge
       ? portVar(names, rightEdge.source, rightEdge.sourceHandle)
       : null;
-    lines.push(`# ${node.id} (${node.type})`);
-    for (const dep of voidDependencies(flow, nodeId)) lines.push(`# depends on: ${dep}`);
+    body.push(`# ${node.id} (${node.type})`);
+    for (const dep of voidDependencies(flow, nodeId)) body.push(`# depends on: ${dep}`);
     let sideEffectBlock: string[] = [];
     switch (node.type) {
       case "source": {
@@ -918,8 +1323,8 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         const format = info ? info.format : formatFromLabel(label, "csv");
         const path = JSON.stringify(`./${label}`);
         if (format === "xlsx") {
-          lines.push(`# Excel source "${label}" — requires: pip install fastexcel`);
-          lines.push(`${v} = pl.read_excel(${path})`);
+          body.push(`# Excel source "${label}" — requires: pip install fastexcel`);
+          body.push(`${v} = pl.read_excel(${path})`);
           break;
         }
         const reader =
@@ -930,58 +1335,72 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
               : format === "ndjson"
                 ? "read_ndjson"
                 : "read_csv";
-        lines.push(`${v} = pl.${reader}(${path})`);
+        body.push(`${v} = pl.${reader}(${path})`);
         break;
       }
       case "excelSource": {
         const info = sourceInfo.get(node.data.fileId);
         const label = info?.fileName ?? `${node.data.fileId}.xlsx`;
         const path = JSON.stringify(`./${label}`);
-        lines.push(`# Excel source "${label}" — requires: pip install fastexcel`);
-        lines.push(`${v} = pl.read_excel(${path}${pyExcelKwargs(node.data)})`);
+        body.push(`# Excel source "${label}" — requires: pip install fastexcel`);
+        body.push(`${v} = pl.read_excel(${path}${pyExcelKwargs(node.data)})`);
         break;
       }
       case "dbQuery": {
-        needsOs = true;
+        flags.needsOs = true;
         const info = sourceInfo.get(node.data.connectionId);
         const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
         const sqlserver = info?.connectionKind === "sqlserver";
         const scheme = sqlserver
           ? "mssql://user:password@server:port/database"
           : "postgresql://user:password@server:port/database";
-        lines.push(
+        body.push(
           `# ${sqlserver ? "sqlserver" : "postgres"} connection "${label}" — requires: pip install connectorx`,
         );
-        lines.push(`# URI scheme: ${scheme}`);
-        lines.push(
+        body.push(`# URI scheme: ${scheme}`);
+        body.push(
           `${v} = pl.read_database_uri(query=${pySqlTemplateCall(node.data.query, sqlserver ? "sqlserver" : "postgres")}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
         );
         break;
       }
       case "filter": {
         const exprs = node.data.conditions.map(pyCondition);
-        lines.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${exprs.join(" & ")})`);
+        body.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${exprs.join(" & ")})`);
+        break;
+      }
+      case "columnFilter": {
+        const inputVar = input ?? "pl.DataFrame()";
+        const predicate = pyColumnNamePredicate(node.data.conditions);
+        const selected =
+          node.data.mode === "drop"
+            ? `[c for c in ${v}_all if c not in ${v}_cols]`
+            : `${v}_cols`;
+        body.push(
+          `${v}_all = ${inputVar}.columns`,
+          `${v}_cols = [c for c in ${v}_all if ${predicate}]`,
+          `${v} = ${inputVar}.select(${selected})`,
+        );
         break;
       }
       case "select":
-        lines.push(
+        body.push(
           `${v} = ${input ?? "pl.DataFrame()"}.select(${node.data.columns
             .map((c) => (c.alias ? `pl.col(${JSON.stringify(c.name)}).alias(${JSON.stringify(c.alias)})` : `pl.col(${JSON.stringify(c.name)})`))
             .join(", ")})`,
         );
         break;
       case "withColumn":
-        lines.push(
+        body.push(
           `${v} = ${input ?? "pl.DataFrame()"}.with_columns(${node.data.columns.map(pyDerived).join(", ")})`,
         );
         break;
       case "sort":
-        lines.push(
+        body.push(
           `${v} = ${input ?? "pl.DataFrame()"}.sort(by=[${node.data.by.map((k) => JSON.stringify(k.column)).join(", ")}], descending=[${node.data.by.map((k) => (k.descending ? "True" : "False")).join(", ")}])`,
         );
         break;
       case "groupBy":
-        lines.push(
+        body.push(
           `${v} = ${input ?? "pl.DataFrame()"}.group_by([${node.data.keys.map((k) => JSON.stringify(k)).join(", ")}]).agg(${node.data.aggregations
             .map((a) =>
               aggSuffixes(a, (column, fn) =>
@@ -996,7 +1415,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         );
         break;
       case "pivot":
-        lines.push(
+        body.push(
           `${v} = ${input ?? "pl.DataFrame()"}.pivot(values=${JSON.stringify(node.data.values)}, index=${JSON.stringify(node.data.index)}, on=${JSON.stringify(node.data.on)}, aggregate_fn=${JSON.stringify(node.data.aggregateFn)}, maintain_order=${node.data.maintainOrder ? "True" : "False"}, sort_columns=${node.data.sortColumns ? "True" : "False"}, separator="_")`,
         );
         break;
@@ -1004,12 +1423,12 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         const pyIndex = JSON.stringify(node.data.index);
         const pyNames = `variable_name=${JSON.stringify(node.data.variableName)}, value_name=${JSON.stringify(node.data.valueName)}`;
         if (node.data.values.length > 0) {
-          lines.push(
+          body.push(
             `${v} = ${input ?? "pl.DataFrame()"}.unpivot(on=${JSON.stringify(node.data.values)}, index=${pyIndex}, ${pyNames})`,
           );
         } else {
           // Empty values = every non-index column.
-          lines.push(
+          body.push(
             `${v}_values = [c for c in ${input ?? "pl.DataFrame()"}.columns if c not in ${pyIndex}]`,
             `${v} = ${input ?? "pl.DataFrame()"}.unpivot(on=${v}_values, index=${pyIndex}, ${pyNames})`,
           );
@@ -1017,19 +1436,19 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         break;
       }
       case "join":
-        lines.push(
+        body.push(
           `${v} = ${input ?? "pl.DataFrame()"}.join(${rightVarResolved ?? "pl.DataFrame()"}, on=[${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how=${JSON.stringify(node.data.how)})`,
         );
         break;
       case "union":
-        lines.push(
+        body.push(
           `${v} = pl.concat([${input ?? "pl.DataFrame()"}, ${rightVarResolved ?? "pl.DataFrame()"}])`,
         );
         break;
       case "split": {
         const predicate = node.data.conditions.map(pyCondition).join(" & ");
-        lines.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${predicate})`);
-        lines.push(`${v}_rest = ${input ?? "pl.DataFrame()"}.filter(~(${predicate}))`);
+        body.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${predicate})`);
+        body.push(`${v}_rest = ${input ?? "pl.DataFrame()"}.filter(~(${predicate}))`);
         break;
       }
       case "and":
@@ -1037,17 +1456,34 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       case "xor":
       case "not": {
         const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
-        lines.push(`${v}_active = ${pyLogicExpr(node.type, deps)}`);
+        body.push(`${v}_active = ${pyLogicExpr(node.type, deps)}`);
         break;
       }
       case "limit":
-        lines.push(`${v} = ${input ?? "pl.DataFrame()"}.head(${node.data.n})`);
+        body.push(`${v} = ${input ?? "pl.DataFrame()"}.head(${node.data.n})`);
         break;
+      case "runFlow":
+        body.push(
+          `${v} = ${pyRunFlowCall(nodeId, node.data.flowId, node.data.bindings, definitions, functionNames)}`,
+        );
+        break;
+      case "forEachRow": {
+        const inputVar = input ?? "pl.DataFrame()";
+        body.push(
+          `${v}_rows = ${inputVar}.to_dicts()`,
+          `${v}_results = []`,
+          `for ${v}_row in ${v}_rows:`,
+          `    ${v}_row_result = ${pyForEachRowCall(nodeId, node.data.flowId, node.data.bindings, `${v}_row`, definitions, functionNames)}`,
+          `    ${v}_results.append(${v}_row_result)`,
+          `${v} = pl.concat(${v}_results) if ${v}_results else pl.DataFrame()`,
+        );
+        break;
+      }
       case "insert": {
         // Terminal sink: no frame variable. The write block is emitted after
         // this node's `<v>_active` line so it can gate on it; running this
         // script performs the insert (in-app previews/exports never do).
-        needsOs = true;
+        flags.needsOs = true;
         const info = sourceInfo.get(node.data.connectionId);
         const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
         const sqlserver = info?.connectionKind === "sqlserver";
@@ -1067,7 +1503,7 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
       case "executeSql": {
         // Void-only command: emit after this node's `<v>_active` line;
         // running this script executes the SQL.
-        needsOs = true;
+        flags.needsOs = true;
         const info = sourceInfo.get(node.data.connectionId);
         const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
         const sqlserver = info?.connectionKind === "sqlserver";
@@ -1082,25 +1518,116 @@ export function generatePythonCode(flow: Flow, sources?: CodegenSources): string
         break;
       }
       case "output":
-        lines.push(`${v} = ${input ?? "pl.DataFrame()"}`);
+        body.push(`${v} = ${input ?? "pl.DataFrame()"}`);
         break;
     }
     if (node.type !== "output" && !isLogicKind(node.type)) {
       const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
-      lines.push(`${v}_active = ${deps.length ? deps.join(" and ") : "True"}`);
+      body.push(`${v}_active = ${deps.length ? deps.join(" and ") : "True"}`);
     }
-    lines.push(...sideEffectBlock);
+    body.push(...sideEffectBlock);
   }
 
-  const outputNode = flow.nodes.find((n) => n.type === "output");
-  const order = topoOrder(flow);
-  const resultNodeId = outputNode?.id ?? order[order.length - 1];
-  if (resultNodeId) {
-    lines.push("", `result = ${names.get(resultNodeId) ?? "pl.DataFrame()"}`, "print(result)");
-  } else {
-    lines.push("# (empty flow — connect a source node to generate code)");
+  const resultNodeId = codegenResultNodeId(flow);
+  return resultNodeId !== undefined
+    ? { body, resultExpr: names.get(resultNodeId) ?? "pl.DataFrame()" }
+    : { body };
+}
+
+/** Generate a Python script using PyPolars (eager). */
+export function generatePythonCode(
+  flow: Flow,
+  sources?: CodegenSources,
+  parameterValues?: Readonly<Record<string, FlowParameterValue>>,
+  flowDefinitions?: CodegenFlowDefinitions,
+): string {
+  const sourceInfo = sourceMap(sources);
+  const definitions = flowDefinitionsMap(flowDefinitions);
+  const ordered = collectSubflowClosure(flow, definitions);
+  const functionNames = assignSubflowFunctionNames(
+    ordered,
+    "polar_sextant_flow",
+    "run_flow_",
+  );
+  const flags: PyCodegenFlags = { needsOs: false };
+
+  const subflowFunctions: string[] = [];
+  for (const entry of ordered) {
+    const fnName = functionNames.get(entry.flowId)!;
+    const subParams = codegenParameters(entry.flow);
+    const { body, resultExpr } = pyFlowBody(
+      entry.flow,
+      sourceInfo,
+      definitions,
+      functionNames,
+      flags,
+    );
+    const fnLines: string[] = [`def ${fnName}(OVERRIDES=None):`];
+    if (subParams.length > 0) {
+      const defaults = subParams
+        .map((p) => `${JSON.stringify(p.name)}: ${pyLiteral(p.defaultValue)}`)
+        .join(", ");
+      fnLines.push(`    PARAMS = { ${defaults}, **(OVERRIDES or {}) }`);
+    }
+    if (resultExpr) {
+      fnLines.push(...body.map((line) => (line ? `    ${line}` : "")));
+      fnLines.push(`    return ${resultExpr}`);
+    } else {
+      fnLines.push("    return pl.DataFrame()");
+    }
+    fnLines.push("");
+    subflowFunctions.push(...fnLines);
   }
-  if (needsOs) lines.splice(2, 0, "import os");
+
+  const rootParams = codegenParameters(flow);
+  const rootBody = pyFlowBody(flow, sourceInfo, definitions, functionNames, flags);
+  const allFlows = [flow, ...ordered.map((entry) => entry.flow)];
+  const needsRe = allFlows.some(flowHasSqlTemplates);
+
+  const lines: string[] = [
+    "# Generated by Polar Sextant from the flow graph.",
+    "import polars as pl",
+    "",
+  ];
+
+  if (rootParams.length > 0) {
+    lines.push(
+      "# Flow parameters referenced as $name or {{name}} — edit values here to re-run with new inputs.",
+      "PARAMS = {",
+      ...rootParams.map(
+        (p) =>
+          `    ${JSON.stringify(p.name)}: ${pyLiteral(
+            codegenParameterValue(p, parameterValues),
+          )},`,
+      ),
+      "}",
+      "",
+    );
+  }
+
+  if (needsRe) {
+    lines.push(...PY_SQL_RENDER_HELPERS);
+  }
+  lines.push(...subflowFunctions);
+
+  const fnParams = rootParams.length > 0 ? "PARAMS" : "";
+  if (rootBody.resultExpr) {
+    lines.push(
+      `def polar_sextant_flow(${fnParams}):`,
+      ...rootBody.body.map((line) => (line ? `    ${line}` : "")),
+      `    return ${rootBody.resultExpr}`,
+      "",
+      `result = polar_sextant_flow(${fnParams})`,
+      "print(result)",
+    );
+  } else {
+    lines.push(
+      `def polar_sextant_flow(${fnParams}):`,
+      "    # (empty flow — connect a source node to generate code)",
+      "    pass",
+    );
+  }
+  if (flags.needsOs) lines.splice(2, 0, "import os");
   if (needsRe) lines.splice(2, 0, "import re");
   return lines.join("\n") + "\n";
 }

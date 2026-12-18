@@ -7,8 +7,9 @@
  * MVP node catalog: source (file) / excelSource (spreadsheet) / dbQuery
  * (database query) / filter /
  * select / withColumn / sort / groupBy / join / union / split / and / or /
- * xor / not / limit / insert (terminal DB sink) / executeSql (void-only
- * SQL command) / output.
+ * xor / not / limit / runFlow (call a saved flow) / forEachRow (call a
+ * saved flow once per input row) / insert (terminal DB sink) / executeSql
+ * (void-only SQL command) / output.
  * The logic kinds are pure control nodes over boolean `void` dependency
  * signals. `withColumn` expressions
  * are a small closed set (column, literal, binary arithmetic, cast) — no
@@ -58,6 +59,7 @@ export const FLOW_NODE_KINDS = [
   "excelSource",
   "dbQuery",
   "filter",
+  "columnFilter",
   "select",
   "withColumn",
   "sort",
@@ -72,6 +74,8 @@ export const FLOW_NODE_KINDS = [
   "xor",
   "not",
   "limit",
+  "runFlow",
+  "forEachRow",
   "insert",
   "executeSql",
   "output",
@@ -104,6 +108,7 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   excelSource: { inputs: [], outputs: [voidOut, tableOut("out")] },
   dbQuery: { inputs: [], outputs: [voidOut, tableOut("out")] },
   filter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  columnFilter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   select: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   withColumn: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   sort: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
@@ -127,6 +132,13 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   xor: { inputs: [voidIn], outputs: [voidOut] },
   not: { inputs: [voidIn], outputs: [voidOut] },
   limit: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  // Calls another saved flow: parameters are bound statically by name
+  // (`bindings`), and the callee's first declared output table is the result.
+  runFlow: { inputs: [voidIn], outputs: [voidOut, tableOut("out")] },
+  // Calls another saved flow once per row of the input table: each callee
+  // input is bound to a literal, a caller parameter, or an input row column;
+  // callee output tables are concatenated in input-row order.
+  forEachRow: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   // Terminal sink: consumes a table and writes it to a database table.
   // No table output; downstream nodes can only depend on it via `voidOut`
   // (e.g. wiring `voidOut` into the output node's `voidIn`).
@@ -209,6 +221,19 @@ export type FlowParameterType = z.infer<typeof FlowParameterTypeSchema>;
 
 export type FlowParameterValue = string | number | boolean | string[] | number[];
 
+/** A parameter value as stored in a declaration default or supplied at run time. */
+export const FlowParameterValueSchema = z.union([
+  z.string(),
+  z.number().finite(),
+  z.boolean(),
+  z.array(z.string()),
+  z.array(z.number().finite()),
+]);
+
+/** Run-time parameter overrides keyed by parameter name. */
+export const ParameterValuesSchema = z.record(z.string(), FlowParameterValueSchema);
+export type ParameterValues = z.infer<typeof ParameterValuesSchema>;
+
 /** Whether a default value's shape matches its declared parameter type. */
 export function parameterValueMatchesType(
   type: FlowParameterType,
@@ -235,14 +260,15 @@ export const FlowParameterSchema = z
   .object({
     name: ParameterNameSchema,
     type: FlowParameterTypeSchema,
-    defaultValue: z.union([
-      z.string(),
-      z.number().finite(),
-      z.boolean(),
-      z.array(z.string()),
-      z.array(z.number().finite()),
-    ]),
+    defaultValue: FlowParameterValueSchema,
     description: z.string().max(500).optional(),
+    /**
+     * When true, the parameter is an external input: its default can be
+     * overridden per run (`RunRequest.parameters`) and, later, bound by
+     * callers of this flow. Internal parameters keep their declared
+     * default and cannot be overridden.
+     */
+    input: z.boolean().optional(),
   })
   .superRefine((param, ctx) => {
     if (!parameterValueMatchesType(param.type, param.defaultValue)) {
@@ -458,6 +484,44 @@ export const FilterConditionSchema = z
   });
 export type FilterCondition = z.infer<typeof FilterConditionSchema>;
 
+export const ColumnFilterOpSchema = z.enum([
+  "eq",
+  "neq",
+  "contains",
+  "notContains",
+  "startsWith",
+  "endsWith",
+]);
+export type ColumnFilterOp = z.infer<typeof ColumnFilterOpSchema>;
+
+/** One rule matched against each column name (string literal or `$param`). */
+export const ColumnFilterConditionSchema = z
+  .object({
+    op: ColumnFilterOpSchema,
+    value: FilterValueSchema,
+  })
+  .superRefine((condition, ctx) => {
+    if (
+      condition.value.kind === "literal" &&
+      typeof condition.value.value !== "string"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Column filter literal value must be a string",
+      });
+    }
+  });
+export type ColumnFilterCondition = z.infer<typeof ColumnFilterConditionSchema>;
+
+export const ColumnFilterModeSchema = z.enum(["keep", "drop"]);
+export type ColumnFilterMode = z.infer<typeof ColumnFilterModeSchema>;
+
+export const ColumnFilterDataSchema = z.object({
+  mode: ColumnFilterModeSchema.default("keep"),
+  conditions: z.array(ColumnFilterConditionSchema).min(1),
+});
+export type ColumnFilterData = z.infer<typeof ColumnFilterDataSchema>;
+
 const SelectColumnSchema = z.object({
   name: id,
   alias: id.optional(),
@@ -608,6 +672,69 @@ export const ExecuteSqlDataSchema = z.object({
 });
 export type ExecuteSqlData = z.infer<typeof ExecuteSqlDataSchema>;
 
+/**
+ * Static argument for one callee input parameter of a `runFlow` node:
+ * either a literal value (checked against the callee parameter type) or a
+ * reference to a parameter declared by the *caller* flow.
+ */
+export const RunFlowBindingSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("literal"), value: FlowParameterValueSchema }),
+  z.object({ kind: z.literal("param"), name: ParameterNameSchema }),
+]);
+export type RunFlowBinding = z.infer<typeof RunFlowBindingSchema>;
+
+export const RunFlowDataSchema = z.object({
+  /** Saved flow id in the active project's flow store. */
+  flowId: id,
+  /** Callee input parameter name → literal or caller parameter reference. */
+  bindings: z.record(z.string(), RunFlowBindingSchema).default({}),
+});
+export type RunFlowData = z.infer<typeof RunFlowDataSchema>;
+
+/** Caller parameter names referenced by a Run Flow node's bindings (unique, in order). */
+export function runFlowBindingParamNames(
+  bindings: Record<string, RunFlowBinding> | undefined,
+): string[] {
+  const names: string[] = [];
+  for (const binding of Object.values(bindings ?? {})) {
+    if (binding.kind === "param" && !names.includes(binding.name)) names.push(binding.name);
+  }
+  return names;
+}
+
+/**
+ * Argument for one callee input parameter of a `forEachRow` node: a static
+ * literal, a reference to a parameter declared by the *caller* flow, or a
+ * column of the node's input table (supplying that cell from each row).
+ * Column bindings are limited to scalar parameter types (`string`, `number`,
+ * `boolean`) — list parameters cannot come from a single row cell.
+ */
+export const ForEachRowBindingSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("literal"), value: FlowParameterValueSchema }),
+  z.object({ kind: z.literal("param"), name: ParameterNameSchema }),
+  z.object({ kind: z.literal("column"), column: id }),
+]);
+export type ForEachRowBinding = z.infer<typeof ForEachRowBindingSchema>;
+
+export const ForEachRowDataSchema = z.object({
+  /** Saved flow id in the active project's flow store. */
+  flowId: id,
+  /** Callee input parameter name → literal, caller parameter, or input row column. */
+  bindings: z.record(z.string(), ForEachRowBindingSchema).default({}),
+});
+export type ForEachRowData = z.infer<typeof ForEachRowDataSchema>;
+
+/** Caller parameter names referenced by a For Each Row node's bindings (unique, in order). */
+export function forEachRowBindingParamNames(
+  bindings: Record<string, ForEachRowBinding> | undefined,
+): string[] {
+  const names: string[] = [];
+  for (const binding of Object.values(bindings ?? {})) {
+    if (binding.kind === "param" && !names.includes(binding.name)) names.push(binding.name);
+  }
+  return names;
+}
+
 export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({ ...nodeBase, type: z.literal("source"), data: SourceDataSchema }),
   z.object({ ...nodeBase, type: z.literal("excelSource"), data: ExcelSourceDataSchema }),
@@ -616,6 +743,11 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
     ...nodeBase,
     type: z.literal("filter"),
     data: z.object({ conditions: z.array(FilterConditionSchema).min(1) }),
+  }),
+  z.object({
+    ...nodeBase,
+    type: z.literal("columnFilter"),
+    data: ColumnFilterDataSchema,
   }),
   z.object({
     ...nodeBase,
@@ -702,11 +834,9 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
     type: z.literal("not"),
     data: z.object({}).default({}),
   }),
-  z.object({
-    ...nodeBase,
-    type: z.literal("limit"),
-    data: z.object({ n: z.number().int().positive().max(10_000_000) }),
-  }),
+  z.object({ ...nodeBase, type: z.literal("limit"), data: z.object({ n: z.number().int().positive().max(10_000_000) }) }),
+  z.object({ ...nodeBase, type: z.literal("runFlow"), data: RunFlowDataSchema }),
+  z.object({ ...nodeBase, type: z.literal("forEachRow"), data: ForEachRowDataSchema }),
   z.object({ ...nodeBase, type: z.literal("insert"), data: InsertDataSchema }),
   z.object({ ...nodeBase, type: z.literal("executeSql"), data: ExecuteSqlDataSchema }),
   z.object({ ...nodeBase, type: z.literal("output"), data: z.object({}).default({}) }),
@@ -716,6 +846,7 @@ export type SourceNode = Extract<FlowNode, { type: "source" }>;
 export type ExcelSourceNode = Extract<FlowNode, { type: "excelSource" }>;
 export type DbQueryNode = Extract<FlowNode, { type: "dbQuery" }>;
 export type FilterNode = Extract<FlowNode, { type: "filter" }>;
+export type ColumnFilterNode = Extract<FlowNode, { type: "columnFilter" }>;
 export type SelectNode = Extract<FlowNode, { type: "select" }>;
 export type WithColumnNode = Extract<FlowNode, { type: "withColumn" }>;
 export type SortNode = Extract<FlowNode, { type: "sort" }>;
@@ -730,6 +861,8 @@ export type OrNode = Extract<FlowNode, { type: "or" }>;
 export type XorNode = Extract<FlowNode, { type: "xor" }>;
 export type NotNode = Extract<FlowNode, { type: "not" }>;
 export type LimitNode = Extract<FlowNode, { type: "limit" }>;
+export type RunFlowNode = Extract<FlowNode, { type: "runFlow" }>;
+export type ForEachRowNode = Extract<FlowNode, { type: "forEachRow" }>;
 export type InsertNode = Extract<FlowNode, { type: "insert" }>;
 export type ExecuteSqlNode = Extract<FlowNode, { type: "executeSql" }>;
 export type OutputNode = Extract<FlowNode, { type: "output" }>;
@@ -747,7 +880,7 @@ export type FlowEdge = z.infer<typeof FlowEdgeSchema>;
 /** A complete data flow as JSON — the unit the graph editor produces. */
 export const FlowSchema = z.object({
   version: z.literal(1).default(1),
-  /** Flow-global parameters referenced by filter/split conditions as `$name`. */
+  /** Flow-global parameters referenced by filter, split, and column filter rules as `$name`. */
   parameters: z.array(FlowParameterSchema).optional(),
   nodes: z.array(FlowNodeSchema),
   edges: z.array(FlowEdgeSchema),
@@ -772,6 +905,21 @@ export const FlowFileSchema = z.object({
   connections: z
     .array(z.object({ connectionId: z.string(), name: z.string() }))
     .optional(),
+  /**
+   * Saved flows referenced (transitively) by `runFlow` / `forEachRow` nodes in `flow`, in
+   * dependency order (callees before callers). `name` allows remapping to an
+   * existing saved flow with the same name on import; `flow` carries the
+   * definition so a missing referenced flow can be recreated on import.
+   */
+  flows: z
+    .array(
+      z.object({
+        flowId: z.string(),
+        name: z.string(),
+        flow: FlowSchema.optional(),
+      }),
+    )
+    .optional(),
 });
 export type FlowFile = z.infer<typeof FlowFileSchema>;
 
@@ -786,6 +934,12 @@ export const RunRequestSchema = z.object({
   previewLimit: z.number().int().min(0).max(MAX_PREVIEW_ROWS).optional(),
   /** Preview this node's frame instead of the flow output (on-demand inspect). */
   nodeId: id.optional(),
+  /**
+   * Overrides for parameters declared with `input: true`, keyed by name.
+   * Omitted inputs use their declared default; unknown/non-input names and
+   * type mismatches are rejected during validation.
+   */
+  parameters: ParameterValuesSchema.optional(),
 });
 export type RunRequest = z.infer<typeof RunRequestSchema>;
 
@@ -793,7 +947,11 @@ export {
   generatePythonCode,
   generateTypeScriptCode,
 } from "./codegen.js";
-export type { CodegenSourceInfo, CodegenSources } from "./codegen.js";
+export type {
+  CodegenFlowDefinitions,
+  CodegenSourceInfo,
+  CodegenSources,
+} from "./codegen.js";
 
 /**
  * Public view of a vault database connection. The password never leaves
@@ -883,6 +1041,8 @@ export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 export const ExportRequestSchema = z.object({
   flow: FlowSchema,
   format: ExportFormatSchema,
+  /** Overrides for parameters declared with `input: true` (see `RunRequestSchema`). */
+  parameters: ParameterValuesSchema.optional(),
 });
 export type ExportRequest = z.infer<typeof ExportRequestSchema>;
 

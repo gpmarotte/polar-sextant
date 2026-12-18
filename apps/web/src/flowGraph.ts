@@ -1,5 +1,6 @@
 import type { Node } from "@xyflow/react";
 import type {
+  ColumnFilterOp,
   ColumnSchema,
   DbConnectionInfo,
   DbKind,
@@ -38,6 +39,8 @@ export interface GraphNodeData {
   signalOut?: boolean;
   /** Display name for source nodes (the uploaded file's name). */
   fileLabel?: string;
+  /** Display name for runFlow/forEachRow nodes (the referenced saved flow's name). */
+  flowLabel?: string;
   /** Rows written by an `insert` node on the last full run, when known. */
   lastInserted?: number;
   /** Whether an `executeSql` node ran on the last full run. */
@@ -84,7 +87,8 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   source: { label: "Source file", color: "blue" },
   excelSource: { label: "Excel source", color: "blue" },
   dbQuery: { label: "Source query", color: "blue" },
-  filter: { label: "Filter", color: "violet" },
+  filter: { label: "Filter Rows", color: "violet" },
+  columnFilter: { label: "Filter Columns", color: "violet" },
   select: { label: "Select", color: "violet" },
   withColumn: { label: "With column", color: "violet" },
   sort: { label: "Sort", color: "violet" },
@@ -99,6 +103,8 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   xor: { label: "Xor", color: "green" },
   not: { label: "Not", color: "green" },
   limit: { label: "Limit", color: "violet" },
+  runFlow: { label: "Run Flow", color: "green" },
+  forEachRow: { label: "For Each Row", color: "green" },
   insert: { label: "Insert", color: "orange" },
   executeSql: { label: "Execute SQL", color: "orange" },
   output: { label: "Output", color: "blue" },
@@ -169,6 +175,11 @@ export function defaultFlowData(
       return {
         conditions: [{ column: firstCol, op: "eq", value: { kind: "literal", value: "" } }],
       } satisfies DataOf<"filter">;
+    case "columnFilter":
+      return {
+        mode: "keep",
+        conditions: [{ op: "contains", value: { kind: "literal", value: "" } }],
+      } satisfies DataOf<"columnFilter">;
     case "select":
       return { columns: [{ name: firstCol }] } satisfies DataOf<"select">;
     case "withColumn":
@@ -223,6 +234,10 @@ export function defaultFlowData(
       return {} satisfies DataOf<typeof kind & ("and" | "or" | "xor" | "not")>;
     case "limit":
       return { n: 100 } satisfies DataOf<"limit">;
+    case "runFlow":
+      return { flowId: "", bindings: {} } satisfies DataOf<"runFlow">;
+    case "forEachRow":
+      return { flowId: "", bindings: {} } satisfies DataOf<"forEachRow">;
     case "insert": {
       const connection = connections[0];
       return {
@@ -256,6 +271,15 @@ const OP_SYMBOLS: Record<FilterCondition["op"], string> = {
   in: "in",
   isNull: "is null",
   notNull: "is not null",
+};
+
+const COLUMN_FILTER_OP_SYMBOLS: Record<ColumnFilterOp, string> = {
+  eq: "=",
+  neq: "≠",
+  contains: "contains",
+  notContains: "doesn't contain",
+  startsWith: "starts with",
+  endsWith: "ends with",
 };
 
 type ExprOf = DataOf<"withColumn">["columns"][number]["expr"];
@@ -299,6 +323,7 @@ export function summarizeFlowData(
   data: Record<string, unknown>,
   uploadsById: ReadonlyMap<string, FileInfo>,
   connectionsById?: ReadonlyMap<string, DbConnectionInfo>,
+  flowNamesById?: ReadonlyMap<string, string>,
 ): string {
   switch (kind) {
     case "source": {
@@ -325,6 +350,17 @@ export function summarizeFlowData(
       return conditions
         .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${filterValueText(c.value)}` : ""}`)
         .join("  AND  ");
+    }
+    case "columnFilter": {
+      const filterData = data as DataOf<"columnFilter">;
+      const conditions = filterData.conditions ?? [];
+      const rules = conditions
+        .map(
+          (c) =>
+            `name ${COLUMN_FILTER_OP_SYMBOLS[c.op]} ${filterValueText(c.value)}`,
+        )
+        .join("  AND  ");
+      return `${filterData.mode === "drop" ? "drop" : "keep"}: ${rules}`;
     }
     case "select": {
       const columns = (data as DataOf<"select">).columns ?? [];
@@ -384,6 +420,32 @@ export function summarizeFlowData(
       return "inverts its input";
     case "limit":
       return `${(data as DataOf<"limit">).n ?? 0} rows`;
+    case "runFlow": {
+      const runData = data as DataOf<"runFlow">;
+      const flowId = runData.flowId ?? "";
+      const label =
+        flowNamesById?.get(flowId) ??
+        (flowId ? flowId.slice(0, 8) + "…" : "(no flow)");
+      const bindings = runData.bindings ?? {};
+      const details = Object.entries(bindings).map(
+        ([name, binding]) =>
+          `${name}=${binding.kind === "param" ? `$${binding.name}` : valueText(binding.value)}`,
+      );
+      return details.length > 0 ? `${label} · ${details.join(", ")}` : label;
+    }
+    case "forEachRow": {
+      const rowData = data as DataOf<"forEachRow">;
+      const flowId = rowData.flowId ?? "";
+      const label =
+        flowNamesById?.get(flowId) ??
+        (flowId ? flowId.slice(0, 8) + "…" : "(no flow)");
+      const bindings = rowData.bindings ?? {};
+      const details = Object.entries(bindings).map(
+        ([name, binding]) =>
+          `${name}=${binding.kind === "param" ? `$${binding.name}` : binding.kind === "column" ? `[${binding.column}]` : valueText(binding.value)}`,
+      );
+      return details.length > 0 ? `${label} · ${details.join(", ")}` : label;
+    }
     case "insert": {
       const insertData = data as DataOf<"insert">;
       const conn = connectionsById?.get(insertData.connectionId);
