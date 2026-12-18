@@ -15,6 +15,22 @@ html:root[data-mantine-color-scheme="dark"] {
   --mantine-color-placeholder: var(--mantine-color-dark-2);
 }
 
+/* Shell surfaces: tint the header and side panels one step off the page so
+   the layout regions read separately while the canvas stays neutral. */
+:root {
+  --polar-sextant-header-bg: var(--mantine-color-surface-muted);
+  --polar-sextant-side-panel-bg: var(--mantine-color-surface-sunken);
+}
+
+html .mantine-AppShell-header {
+  background-color: var(--polar-sextant-header-bg);
+}
+
+html .mantine-AppShell-navbar,
+html .mantine-AppShell-aside {
+  background-color: var(--polar-sextant-side-panel-bg);
+}
+
 /* Keep Mantine's built-in helper/error copy at the 11px metadata floor. */
 .mantine-InputWrapper-description,
 .mantine-InputWrapper-error,
