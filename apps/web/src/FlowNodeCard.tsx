@@ -218,7 +218,7 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
           port={port}
           side="output"
           top={stackedTop(i, defs.outputs.length)}
-          voidActive={port.type === "void" ? data.signalOut : undefined}
+          voidActive={port.type === "void" ? (data.signalOuts?.[port.id] ?? data.signalOut) : undefined}
         />
       ))}
     </div>

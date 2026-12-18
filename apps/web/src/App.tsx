@@ -67,6 +67,7 @@ import {
   IconFilePlus,
   IconFolderOpen,
   IconFolderPlus,
+  IconGitBranch,
   IconGitMerge,
   IconInfoCircle,
   IconLayoutBottombar,
@@ -170,7 +171,7 @@ const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[]
     ],
   },
   { id: "combine", label: "Combine", kinds: ["join", "union"] },
-  { id: "logic", label: "Logic & control", kinds: ["and", "or", "xor", "not", "runFlow", "forEachRow"] },
+  { id: "logic", label: "Logic & control", kinds: ["if", "and", "or", "xor", "not", "runFlow", "forEachRow"] },
 ];
 
 const PALETTE_KINDS: FlowNodeKind[] = PALETTE_CATEGORIES.flatMap((c) => c.kinds);
@@ -204,6 +205,7 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   join: IconGitMerge,
   union: IconArrowMerge,
   split: IconArrowsSplit,
+  if: IconGitBranch,
   and: IconLogicAnd,
   or: IconLogicOr,
   xor: IconLogicXor,
@@ -412,7 +414,8 @@ function nodeMatchesReference(
   if (
     node.kind === "filter" ||
     node.kind === "columnFilter" ||
-    node.kind === "split"
+    node.kind === "split" ||
+    node.kind === "if"
   ) {
     const conditions =
       (node.data as { conditions?: Array<{ value?: unknown }> }).conditions ?? [];
@@ -1385,7 +1388,8 @@ export function App() {
       if (
         node.data.kind === "filter" ||
         node.data.kind === "columnFilter" ||
-        node.data.kind === "split"
+        node.data.kind === "split" ||
+        node.data.kind === "if"
       ) {
         const conditions =
           (node.data.flowData as { conditions?: Array<{ value?: unknown }> }).conditions ?? [];
@@ -1574,6 +1578,7 @@ export function App() {
           data.schema === undefined &&
           data.signalIn === undefined &&
           data.signalOut === undefined &&
+          data.signalOuts === undefined &&
           data.lastInserted === undefined &&
           data.lastExecuted === undefined &&
           data.lastRowsAffected === undefined
@@ -1588,6 +1593,7 @@ export function App() {
             schema: undefined,
             signalIn: undefined,
             signalOut: undefined,
+            signalOuts: undefined,
             lastInserted: undefined,
             lastExecuted: undefined,
             lastRowsAffected: undefined,
@@ -2429,15 +2435,31 @@ export function App() {
       setLastRunKey(runKey);
       setRunError(null);
       const signals = result.signals ?? {};
-      const voidSourcesByNode = new Map<string, string[]>();
+      const signalFor = (
+        sourceId: string,
+        sourceHandle?: string | null,
+      ): boolean | undefined => {
+        if (sourceHandle) {
+          const portSignals = result.portSignals?.[sourceId];
+          if (portSignals && sourceHandle in portSignals) return portSignals[sourceHandle];
+        }
+        return signals[sourceId];
+      };
+      const voidEdgesByNode = new Map<
+        string,
+        Array<{ source: string; sourceHandle?: string | null }>
+      >();
       for (const e of edges) {
         if (e.targetHandle === "voidIn") {
-          voidSourcesByNode.set(e.target, [...(voidSourcesByNode.get(e.target) ?? []), e.source]);
+          voidEdgesByNode.set(e.target, [
+            ...(voidEdgesByNode.get(e.target) ?? []),
+            { source: e.source, sourceHandle: e.sourceHandle },
+          ]);
         }
       }
       setNodes((prev) =>
         prev.map((n) => {
-          const sources = voidSourcesByNode.get(n.id) ?? [];
+          const incomingDeps = voidEdgesByNode.get(n.id) ?? [];
           return {
             ...n,
             data: {
@@ -2445,7 +2467,12 @@ export function App() {
               schema: result.nodeSchemas[n.id],
               hasError: false,
               signalOut: signals[n.id],
-              signalIn: sources.length ? sources.every((s) => signals[s] === true) : undefined,
+              signalOuts: result.portSignals?.[n.id],
+              signalIn: incomingDeps.length
+                ? incomingDeps.every(
+                    (dep) => signalFor(dep.source, dep.sourceHandle) === true,
+                  )
+                : undefined,
               lastInserted: result.inserts?.[n.id]?.rows,
               lastExecuted:
                 result.executes && n.id in result.executes ? true : undefined,
@@ -2457,7 +2484,7 @@ export function App() {
       setEdges((prev) =>
         prev.map((e) => {
           if (e.targetHandle !== "voidIn") return e;
-          const active = signals[e.source] !== false;
+          const active = signalFor(e.source, e.sourceHandle) !== false;
           return {
             ...e,
             style: {
@@ -2487,6 +2514,7 @@ export function App() {
             hasError: n.id === runErr.nodeId,
             signalIn: undefined,
             signalOut: undefined,
+            signalOuts: undefined,
             lastInserted: undefined,
             lastExecuted: undefined,
             lastRowsAffected: undefined,

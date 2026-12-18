@@ -112,10 +112,42 @@ function portVar(names: Map<string, string>, nodeId: string, portId?: string): s
   return portId === "rest" ? `${base}_rest` : base;
 }
 
+function voidDependencyEdges(flow: Flow, nodeId: string): Flow["edges"] {
+  return flow.edges.filter(
+    (e) => e.target === nodeId && e.targetHandle === "voidIn",
+  );
+}
+
 function voidDependencies(flow: Flow, nodeId: string): string[] {
-  return flow.edges
-    .filter((e) => e.target === nodeId && e.targetHandle === "voidIn")
-    .map((e) => e.source);
+  return voidDependencyEdges(flow, nodeId).map((e) => e.source);
+}
+
+/**
+ * Boolean expression for an incoming void dependency edge's source signal.
+ * `if` sources expose port-specific signals (`<var>_true`/`<var>_false`);
+ * every other source uses its single `<var>_active` signal.
+ */
+function voidDependencyActive(
+  flow: Flow,
+  names: Map<string, string>,
+  edge: Flow["edges"][number],
+): string {
+  const sourceNode = flow.nodes.find((n) => n.id === edge.source);
+  if (sourceNode?.type === "if") {
+    const handle = edge.sourceHandle === "false" ? "false" : "true";
+    return `${names.get(edge.source) ?? "df"}_${handle}`;
+  }
+  return activeVar(names, edge.source);
+}
+
+function voidDependencyActiveExprs(
+  flow: Flow,
+  names: Map<string, string>,
+  nodeId: string,
+): string[] {
+  return voidDependencyEdges(flow, nodeId).map((edge) =>
+    voidDependencyActive(flow, names, edge),
+  );
 }
 
 /** Boolean dependency-signal variable for a node (`<var>_active`). */
@@ -227,7 +259,8 @@ function referencedParameterNames(flow: Flow): Set<string> {
     if (
       node.type === "filter" ||
       node.type === "columnFilter" ||
-      node.type === "split"
+      node.type === "split" ||
+      node.type === "if"
     ) {
       for (const condition of node.data.conditions) {
         const name = filterValueParamName(condition.value);
@@ -666,7 +699,12 @@ function codegenResultNodeId(flow: Flow): string | undefined {
   const outputNode = flow.nodes.find((n) => n.type === "output");
   if (outputNode) return outputNode.id;
   const order = topoOrder(flow);
-  return order[order.length - 1];
+  for (let i = order.length - 1; i >= 0; i--) {
+    const node = flow.nodes.find((n) => n.id === order[i]);
+    if (node?.type === "if") continue;
+    return node?.id;
+  }
+  return undefined;
 }
 
 function orderedRunFlowBindings(
@@ -994,11 +1032,33 @@ function tsFlowBody(
         body.push(`const ${v}_rest = ${input ?? "pl.DataFrame({}).lazy()"}.filter(${predicate}.not());`);
         break;
       }
+      case "if": {
+        const predicate = node.data.conditions
+          .map(tsCondition)
+          .reduce((acc, e) => `${acc}.and(${e})`);
+        const agg = node.data.quantifier === "all" ? "all" : "any";
+        body.push(
+          `const ${v}_matched = ((await ${input ?? "pl.DataFrame({}).lazy()"}.select((${predicate}).fillNull(false).${agg}().alias("__if")).collect()).toRecords()[0]?.["__if"]) === true;`,
+        );
+        body.push(
+          `const ${v}_result = ${node.data.quantifier === "none" ? `!${v}_matched` : `${v}_matched`};`,
+        );
+        const gating = [
+          ...voidDependencyActiveExprs(flow, names, nodeId),
+          ...(mainEdge ? [activeVar(names, mainEdge.source)] : []),
+        ];
+        body.push(
+          `const ${v}_active = ${gating.length ? gating.join(" && ") : "true"};`,
+        );
+        body.push(`const ${v}_true = ${v}_active && ${v}_result;`);
+        body.push(`const ${v}_false = ${v}_active && !${v}_result;`);
+        break;
+      }
       case "and":
       case "or":
       case "xor":
       case "not": {
-        const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+        const deps = voidDependencyActiveExprs(flow, names, nodeId);
         body.push(`const ${v}_active = ${tsLogicExpr(node.type, deps)};`);
         break;
       }
@@ -1111,8 +1171,8 @@ function tsFlowBody(
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"};`);
         break;
     }
-    if (node.type !== "output" && !isLogicKind(node.type)) {
-      const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+    if (node.type !== "output" && node.type !== "if" && !isLogicKind(node.type)) {
+      const deps = voidDependencyActiveExprs(flow, names, nodeId);
       body.push(`const ${v}_active = ${deps.length ? deps.join(" && ") : "true"};`);
     }
     body.push(...sideEffectBlock);
@@ -1451,11 +1511,29 @@ function pyFlowBody(
         body.push(`${v}_rest = ${input ?? "pl.DataFrame()"}.filter(~(${predicate}))`);
         break;
       }
+      case "if": {
+        const predicate = node.data.conditions.map(pyCondition).join(" & ");
+        const agg = node.data.quantifier === "all" ? "all" : "any";
+        body.push(
+          `${v}_matched = bool(${input ?? "pl.DataFrame()"}.select((${predicate}).fill_null(False).${agg}().alias("__if")).to_series()[0])`,
+        );
+        body.push(
+          `${v}_result = ${node.data.quantifier === "none" ? `not ${v}_matched` : `${v}_matched`}`,
+        );
+        const gating = [
+          ...voidDependencyActiveExprs(flow, names, nodeId),
+          ...(mainEdge ? [activeVar(names, mainEdge.source)] : []),
+        ];
+        body.push(`${v}_active = ${gating.length ? gating.join(" and ") : "True"}`);
+        body.push(`${v}_true = ${v}_active and ${v}_result`);
+        body.push(`${v}_false = ${v}_active and not ${v}_result`);
+        break;
+      }
       case "and":
       case "or":
       case "xor":
       case "not": {
-        const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+        const deps = voidDependencyActiveExprs(flow, names, nodeId);
         body.push(`${v}_active = ${pyLogicExpr(node.type, deps)}`);
         break;
       }
@@ -1521,8 +1599,8 @@ function pyFlowBody(
         body.push(`${v} = ${input ?? "pl.DataFrame()"}`);
         break;
     }
-    if (node.type !== "output" && !isLogicKind(node.type)) {
-      const deps = voidDependencies(flow, nodeId).map((d) => activeVar(names, d));
+    if (node.type !== "output" && node.type !== "if" && !isLogicKind(node.type)) {
+      const deps = voidDependencyActiveExprs(flow, names, nodeId);
       body.push(`${v}_active = ${deps.length ? deps.join(" and ") : "True"}`);
     }
     body.push(...sideEffectBlock);

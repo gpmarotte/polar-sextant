@@ -247,6 +247,8 @@ interface BuiltFrames {
   nodeSchemas: Record<string, ColumnSchema[]>;
   /** Root-flow dependency signals, keyed by root node id. */
   signals: Record<string, boolean>;
+  /** Root-flow per-port dependency signals (multi-output control nodes like `if`). */
+  portSignals: Record<string, Record<string, boolean>>;
   /** Every scope's signals keyed by scoped node key (for side-effect gating). */
   scopedSignals: Map<string, boolean>;
   /** Deferred sink side effects, in topological order (never run during build). */
@@ -349,7 +351,8 @@ function referencedParameterNames(flow: Flow): Set<string> {
     if (
       node.type === "filter" ||
       node.type === "columnFilter" ||
-      node.type === "split"
+      node.type === "split" ||
+      node.type === "if"
     ) {
       for (const condition of node.data.conditions) {
         const name = filterValueParamName(condition.value);
@@ -443,6 +446,7 @@ async function buildFrames(
   const scopedSignals = new Map<string, boolean>();
   const rootNodeSchemas: Record<string, ColumnSchema[]> = {};
   const rootSignals: Record<string, boolean> = {};
+  const rootPortSignals: Record<string, Record<string, boolean>> = {};
   const pendingSideEffects: PendingSideEffect[] = [];
   let previewTruncated = false;
   // Callee invocations inside For Each Row re-read the same project files
@@ -503,7 +507,16 @@ async function buildFrames(
       incoming
         .get(nodeId)!
         .filter((e) => e.targetHandle === "voidIn")
-        .map((e) => scopedSignals.get(keyOf(e.source)) ?? false);
+        .map((e) => {
+          const sourceKey = keyOf(e.source);
+          // Port-qualified signals (e.g. `if`'s `true`/`false` outputs) win
+          // over the source node's single node-level signal.
+          if (e.sourceHandle) {
+            const portSignal = scopedSignals.get(`${sourceKey}#${e.sourceHandle}`);
+            if (portSignal !== undefined) return portSignal;
+          }
+          return scopedSignals.get(sourceKey) ?? false;
+        });
     const frameOfPort = (nodeId: string, portId: string): LazyFrame =>
       frames.get(frameKey(nodeId, portId))!;
     const dialectFor = (connectionId: string): DbKind =>
@@ -530,6 +543,9 @@ async function buildFrames(
 
       try {
         const produced: Array<[string, LazyFrame]> = [];
+        // `if` sets its own node- and port-level signals (they depend on data
+        // plus the input branch's active state), so skip the generic block.
+        let skipGenericSignal = false;
         switch (node.type) {
           case "source": {
             const resolved = sources.resolveFile(node.data.fileId, node.id);
@@ -596,6 +612,39 @@ async function buildFrames(
             const predicate = predicateOf(node.data.conditions, parameters);
             produced.push(["matching", mainInput().filter(predicate)]);
             produced.push(["rest", mainInput().filter(predicate.not())]);
+            break;
+          }
+          case "if": {
+            // Control gate: reduce the ANDed row predicate over the input
+            // table to one boolean (nulls count as non-matches). Only the
+            // boolean is materialized, not the rows.
+            const predicate = predicateOf(node.data.conditions, parameters);
+            const condition = predicate.fillNull(false);
+            const quantifier = node.data.quantifier;
+            const aggregate =
+              quantifier === "all" ? condition.all() : condition.any();
+            const evaluated = await mainInput()
+              .select(aggregate.alias("__if"))
+              .collect();
+            const matched =
+              (evaluated.toRecords() as Record<string, unknown>[])[0]?.["__if"] ===
+              true;
+            const result = quantifier === "none" ? !matched : matched;
+            const depsActive = voidSignalIn(nodeId).every(Boolean);
+            const inputActive = mainEdge
+              ? scopedSignals.get(keyOf(mainEdge.source)) === true
+              : false;
+            const active = depsActive && inputActive;
+            const branchTrue = active && result;
+            const branchFalse = active && !result;
+            scopedSignals.set(`${nodeKey}#true`, branchTrue);
+            scopedSignals.set(`${nodeKey}#false`, branchFalse);
+            scopedSignals.set(nodeKey, active);
+            if (depth === 0) {
+              rootSignals[nodeId] = active;
+              rootPortSignals[nodeId] = { true: branchTrue, false: branchFalse };
+            }
+            skipGenericSignal = true;
             break;
           }
           case "select":
@@ -1067,13 +1116,15 @@ async function buildFrames(
           frames.set(frameKey(nodeId, portId), lf);
         }
         if (primarySchema && depth === 0) rootNodeSchemas[nodeId] = primarySchema;
-        const depSignals = voidSignalIn(nodeId);
-        const signal = depSignals.every(Boolean);
-        scopedSignals.set(nodeKey, signal);
-        if (depth === 0) rootSignals[nodeId] = signal;
-        if (runMode && depSignals.some((s) => !s)) {
-          for (const [portId, lf] of produced) {
-            frames.set(frameKey(nodeId, portId), lf.limit(0));
+        if (!skipGenericSignal) {
+          const depSignals = voidSignalIn(nodeId);
+          const signal = depSignals.every(Boolean);
+          scopedSignals.set(nodeKey, signal);
+          if (depth === 0) rootSignals[nodeId] = signal;
+          if (runMode && depSignals.some((s) => !s)) {
+            for (const [portId, lf] of produced) {
+              frames.set(frameKey(nodeId, portId), lf.limit(0));
+            }
           }
         }
       } catch (err) {
@@ -1082,7 +1133,7 @@ async function buildFrames(
         for (const key of [...frames.keys()]) {
           if (key.startsWith(`${nodeKey}#`)) frames.delete(key);
         }
-        if (dataAncestors.has(nodeId)) {
+        if (dataAncestors.has(nodeId) || node.type === "if") {
           if (err instanceof FlowError) throw err;
           throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
         }
@@ -1113,6 +1164,7 @@ async function buildFrames(
     frames,
     nodeSchemas: rootNodeSchemas,
     signals: rootSignals,
+    portSignals: rootPortSignals,
     scopedSignals,
     pendingSideEffects,
     previewTruncated,
@@ -1138,6 +1190,7 @@ function frameForPreview(
 ): LazyFrame {
   const node = validated.nodeById.get(nodeId)!;
   if (isLogicKind(node.type)) return pl.DataFrame({}).lazy();
+  if (node.type === "if") return pl.DataFrame({}).lazy();
   if (node.type === "output") {
     const mainEdge = validated.edges.find(
       (e) => e.target === nodeId && e.targetHandle === "main",
@@ -1174,7 +1227,9 @@ function previewTargetId(validated: ValidatedFlow): string | undefined {
   const { nodeById, topoOrder } = validated;
   for (let i = topoOrder.length - 1; i >= 0; i--) {
     const node = nodeById.get(topoOrder[i])!;
-    if (!isLogicKind(node.type) && node.type !== "executeSql") return node.id;
+    if (!isLogicKind(node.type) && node.type !== "executeSql" && node.type !== "if") {
+      return node.id;
+    }
   }
   return topoOrder[topoOrder.length - 1];
 }
@@ -1226,6 +1281,7 @@ export async function executeValidatedFlow(
     frames,
     nodeSchemas,
     signals,
+    portSignals,
     scopedSignals,
     pendingSideEffects,
     previewTruncated,
@@ -1355,6 +1411,7 @@ export async function executeValidatedFlow(
     schema,
     nodeSchemas,
     signals,
+    ...(Object.keys(portSignals).length > 0 ? { portSignals } : {}),
     ...(Object.keys(inserts).length > 0 ? { inserts } : {}),
     ...(Object.keys(executes).length > 0 ? { executes } : {}),
     truncated: previewTruncated

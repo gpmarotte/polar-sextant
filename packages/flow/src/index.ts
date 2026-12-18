@@ -6,10 +6,12 @@
  *
  * MVP node catalog: source (file) / excelSource (spreadsheet) / dbQuery
  * (database query) / filter /
- * select / withColumn / sort / groupBy / join / union / split / and / or /
- * xor / not / limit / runFlow (call a saved flow) / forEachRow (call a
+ * select / withColumn / sort / groupBy / join / union / split / if / and /
+ * or / xor / not / limit / runFlow (call a saved flow) / forEachRow (call a
  * saved flow once per input row) / insert (terminal DB sink) / executeSql
- * (void-only SQL command) / output.
+ * (void-only SQL command) / output. The `if` node is a control gate over its
+ * input table: it evaluates its conditions to one boolean and activates
+ * either its `true` or `false` dependency output (never both).
  * The logic kinds are pure control nodes over boolean `void` dependency
  * signals. `withColumn` expressions
  * are a small closed set (column, literal, binary arithmetic, cast) — no
@@ -69,6 +71,7 @@ export const FLOW_NODE_KINDS = [
   "join",
   "union",
   "split",
+  "if",
   "and",
   "or",
   "xor",
@@ -126,6 +129,17 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   split: {
     inputs: [voidIn, tableIn("main")],
     outputs: [voidOut, tableOut("matching"), tableOut("rest")],
+  },
+  // Control gate over the input table: evaluates `conditions` (ANDed)
+  // reduced by `quantifier` (any/all/none) to one boolean and activates
+  // exactly one dependency output. No data output or `out` port, so edges
+  // must specify sourceHandle ("true" or "false").
+  if: {
+    inputs: [voidIn, tableIn("main")],
+    outputs: [
+      { id: "true", type: "void" },
+      { id: "false", type: "void" },
+    ],
   },
   and: { inputs: [voidIn], outputs: [voidOut] },
   or: { inputs: [voidIn], outputs: [voidOut] },
@@ -513,6 +527,23 @@ export const ColumnFilterConditionSchema = z
   });
 export type ColumnFilterCondition = z.infer<typeof ColumnFilterConditionSchema>;
 
+/**
+ * How an `if` node reduces its row predicate over the input table to one
+ * branch boolean. Null predicate results never count as a match:
+ * - `any`: at least one row matches (empty / all-null -> false)
+ * - `all`: every row matches (empty -> true; any non-match or null -> false)
+ * - `none`: no row matches (empty / all-null -> true)
+ */
+export const IfQuantifierSchema = z.enum(["any", "all", "none"]);
+export type IfQuantifier = z.infer<typeof IfQuantifierSchema>;
+
+export const IfDataSchema = z.object({
+  quantifier: IfQuantifierSchema.default("any"),
+  /** ANDed row predicate, same condition language as filter/split. */
+  conditions: z.array(FilterConditionSchema).min(1),
+});
+export type IfData = z.infer<typeof IfDataSchema>;
+
 export const ColumnFilterModeSchema = z.enum(["keep", "drop"]);
 export type ColumnFilterMode = z.infer<typeof ColumnFilterModeSchema>;
 
@@ -816,6 +847,11 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     ...nodeBase,
+    type: z.literal("if"),
+    data: IfDataSchema,
+  }),
+  z.object({
+    ...nodeBase,
     type: z.literal("and"),
     data: z.object({}).default({}),
   }),
@@ -856,6 +892,7 @@ export type UnpivotNode = Extract<FlowNode, { type: "unpivot" }>;
 export type JoinNode = Extract<FlowNode, { type: "join" }>;
 export type UnionNode = Extract<FlowNode, { type: "union" }>;
 export type SplitNode = Extract<FlowNode, { type: "split" }>;
+export type IfNode = Extract<FlowNode, { type: "if" }>;
 export type AndNode = Extract<FlowNode, { type: "and" }>;
 export type OrNode = Extract<FlowNode, { type: "or" }>;
 export type XorNode = Extract<FlowNode, { type: "xor" }>;
@@ -1104,6 +1141,14 @@ export interface RunResponse {
    * `false` instead of aborting the run.
    */
   signals: Record<string, boolean>;
+  /**
+   * Per-port dependency signals for control nodes with more than one void
+   * output, keyed by node id then output port id (`{ true: bool, false: bool }`
+   * for `if` nodes). Inactive upstream dependencies or upstream data-branch
+   * inactivity make both outputs false. `signals[nodeId]` remains the node's
+   * own active state (dependencies + input branch active, condition evaluated).
+   */
+  portSignals?: Record<string, Record<string, boolean>>;
   /**
    * Rows actually written by `insert` nodes during this run, keyed by node
    * id. Only populated on a full run (target = output) — per-node previews

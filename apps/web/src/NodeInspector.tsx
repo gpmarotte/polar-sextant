@@ -37,6 +37,7 @@ import type {
   FlowParameterValue,
   ForEachRowBinding,
   ForEachRowData,
+  IfQuantifier,
   JoinHow,
   FileInfo,
   Operand,
@@ -845,6 +846,68 @@ function SplitForm({
       <ConditionsEditor
         drafts={drafts}
         onChange={setDrafts}
+        columnNames={columnNames}
+        inputSchema={inputSchema}
+        parameters={parameters}
+      />
+    </Stack>
+  );
+}
+
+function IfForm({
+  initial,
+  columnNames,
+  inputSchema,
+  parameters,
+  onApply,
+}: {
+  initial: DataOf<"if">;
+  columnNames: string[];
+  inputSchema: ColumnSchema[];
+  parameters: FlowParameter[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useAutoAppliedState<{
+    quantifier: IfQuantifier;
+    conditions: ConditionDraft[];
+  }>(
+    {
+      quantifier: initial.quantifier ?? "any",
+      conditions: conditionsToDrafts(initial.conditions, inputSchema),
+    },
+    (next) => ({
+      quantifier: next.quantifier,
+      conditions: draftsToConditions(next.conditions),
+    }),
+    onApply,
+  );
+  return (
+    <Stack gap="sm">
+      <Text size="xs" c="dimmed">
+        Evaluates the conditions over the input table and activates either the{" "}
+        <b>true</b> (top) or <b>false</b> (bottom) dependency output. Null
+        predicate results never count as matches; an empty input makes{" "}
+        <b>any</b> false and <b>all</b> / <b>no row</b> true.
+      </Text>
+      <SegmentedControl
+        aria-label="If quantifier"
+        fullWidth
+        data={[
+          { value: "any", label: "Any row" },
+          { value: "all", label: "All rows" },
+          { value: "none", label: "No row" },
+        ]}
+        value={draft.quantifier}
+        onChange={(value) =>
+          setDraft((prev) => ({
+            ...prev,
+            quantifier: (value as IfQuantifier) ?? "any",
+          }))
+        }
+      />
+      <ConditionsEditor
+        drafts={draft.conditions}
+        onChange={(conditions) => setDraft((prev) => ({ ...prev, conditions }))}
         columnNames={columnNames}
         inputSchema={inputSchema}
         parameters={parameters}
@@ -3023,6 +3086,15 @@ export function NodeInspector({
       {kind === "split" && (
         <SplitForm
           initial={flowData as DataOf<"split">}
+          columnNames={columnNames}
+          inputSchema={inputSchema}
+          parameters={parameters}
+          onApply={apply}
+        />
+      )}
+      {kind === "if" && (
+        <IfForm
+          initial={flowData as DataOf<"if">}
           columnNames={columnNames}
           inputSchema={inputSchema}
           parameters={parameters}

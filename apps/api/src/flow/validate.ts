@@ -32,7 +32,7 @@ export interface ValidatedFlow {
   topoOrder: string[];
   /** First declared output node, when the flow has any (outputs are optional). */
   outputId?: string;
-  /** Flow-global parameters keyed by name (filter/split `$param` refs). */
+  /** Flow-global parameters keyed by name (filter/split/if `$param` refs). */
   parameters: Map<string, FlowParameter>;
   /** Validated callee graphs for `runFlow` nodes, keyed by caller node id. */
   runFlowCallees: Map<string, ValidatedFlow>;
@@ -396,7 +396,7 @@ function validateFlowInternal(
       }
     }
 
-    if (node.type === "filter" || node.type === "split") {
+    if (node.type === "filter" || node.type === "split" || node.type === "if") {
       for (const condition of node.data.conditions) {
         const paramName = filterValueParamName(condition.value);
         if (paramName === undefined) continue;

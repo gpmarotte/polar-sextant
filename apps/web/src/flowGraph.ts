@@ -37,6 +37,8 @@ export interface GraphNodeData {
   signalIn?: boolean;
   /** Dependency signal emitted on this node's void output from the last run. */
   signalOut?: boolean;
+  /** Per-port dependency signals for multi-output control nodes (`if`). */
+  signalOuts?: Record<string, boolean>;
   /** Display name for source nodes (the uploaded file's name). */
   fileLabel?: string;
   /** Display name for runFlow/forEachRow nodes (the referenced saved flow's name). */
@@ -98,6 +100,7 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   join: { label: "Join", color: "cyan" },
   union: { label: "Union", color: "cyan" },
   split: { label: "Split", color: "violet" },
+  if: { label: "If", color: "green" },
   and: { label: "And", color: "green" },
   or: { label: "Or", color: "green" },
   xor: { label: "Xor", color: "green" },
@@ -227,6 +230,11 @@ export function defaultFlowData(
       return {
         conditions: [{ column: firstCol, op: "eq", value: { kind: "literal", value: "" } }],
       } satisfies DataOf<"split">;
+    case "if":
+      return {
+        quantifier: "any",
+        conditions: [{ column: firstCol, op: "eq", value: { kind: "literal", value: "" } }],
+      } satisfies DataOf<"if">;
     case "and":
     case "or":
     case "xor":
@@ -409,6 +417,17 @@ export function summarizeFlowData(
         .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${filterValueText(c.value)}` : ""}`)
         .join("  AND  ");
       return `matching: ${text}`;
+    }
+    case "if": {
+      const ifData = data as DataOf<"if">;
+      const conditions = ifData.conditions ?? [];
+      const text = conditions
+        .map((c) => `${c.column} ${OP_SYMBOLS[c.op]}${c.value !== undefined ? ` ${filterValueText(c.value)}` : ""}`)
+        .join("  AND  ");
+      const quantifier = ifData.quantifier ?? "any";
+      const prefix =
+        quantifier === "all" ? "all rows" : quantifier === "none" ? "no row" : "any row";
+      return `${prefix}: ${text}`;
     }
     case "and":
       return "all inputs active";
