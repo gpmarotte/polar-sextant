@@ -3467,6 +3467,7 @@ export function App() {
                 onConnectEnd={onConnectEnd}
                 onNodeDragStart={handleNodeDragStart}
                 isValidConnection={isValidConnection}
+                deleteKeyCode={["Backspace", "Delete"]}
                 onSelectionChange={({ nodes: selected }) =>
                   setSelectedId(selected[0]?.id ?? null)
                 }
