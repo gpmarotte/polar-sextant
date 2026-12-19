@@ -28,6 +28,7 @@ import type {
   ColumnSchema,
   DbConnectionInfo,
   DerivedColumn,
+  ExportFormat,
   FilterCondition,
   FilterOp,
   Flow,
@@ -45,7 +46,12 @@ import type {
   RunFlowBinding,
   RunFlowData,
 } from "@polar-sextant/flow";
-import { extractSqlParameterRefs, normalizeFilterValue } from "@polar-sextant/flow";
+import {
+  extractSqlParameterRefs,
+  normalizeFilterValue,
+  sanitizeWriteFileName,
+  writeFileNameWithExtension,
+} from "@polar-sextant/flow";
 import { IconRefresh } from "@tabler/icons-react";
 import {
   InsertTableSchema,
@@ -1975,6 +1981,154 @@ function DbQueryForm({
   );
 }
 
+const WRITE_FORMAT_OPTIONS: Array<{ value: ExportFormat; label: string }> = [
+  { value: "csv", label: "CSV (.csv)" },
+  { value: "json", label: "JSON (.json)" },
+  { value: "ndjson", label: "NDJSON (.ndjson)" },
+  { value: "parquet", label: "Parquet (.parquet)" },
+];
+
+interface WriteFileDraft {
+  nameKind: "literal" | "param";
+  literal: string;
+  paramName: string;
+  format: ExportFormat;
+}
+
+function WriteFileForm({
+  initial,
+  parameters,
+  lastWritten,
+  onApply,
+}: {
+  initial: DataOf<"writeFile">;
+  parameters: FlowParameter[];
+  lastWritten?: { fileId: string; fileName: string; format: string };
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useAutoAppliedState<WriteFileDraft>(
+    {
+      nameKind: initial.name.kind,
+      literal: initial.name.kind === "literal" ? initial.name.value : "",
+      paramName: initial.name.kind === "param" ? initial.name.name : "",
+      format: initial.format,
+    },
+    (next) => ({
+      name:
+        next.nameKind === "literal"
+          ? { kind: "literal", value: next.literal }
+          : { kind: "param", name: next.paramName },
+      format: next.format,
+    }),
+    onApply,
+  );
+  const stringParams = parameters.filter((param) => param.type === "string");
+  const paramKnown = stringParams.some((param) => param.name === draft.paramName);
+  const paramDefault = stringParams.find((param) => param.name === draft.paramName)?.defaultValue;
+  const previewBase =
+    draft.nameKind === "literal"
+      ? sanitizeWriteFileName(draft.literal)
+      : paramKnown && typeof paramDefault === "string"
+        ? sanitizeWriteFileName(paramDefault)
+        : "";
+  const emptyLiteral = draft.nameKind === "literal" && draft.literal.trim().length > 0 && !previewBase;
+  return (
+    <Stack gap="sm">
+      <Alert color="yellow" variant="light">
+        Terminal sink: runs this node <b>only on a full flow run</b>, adding
+        its input DataFrame to this project's Sources Vault as a new file.
+        Previews and downloads never write.
+        {lastWritten && (
+          <>
+            {" "}
+            Last full run wrote <b>{lastWritten.fileName}</b>.
+          </>
+        )}
+      </Alert>
+      <Select
+        label="Output format"
+        description={`The .${draft.format} extension is applied automatically.`}
+        data={WRITE_FORMAT_OPTIONS}
+        value={draft.format}
+        allowDeselect={false}
+        onChange={(v) => {
+          if (v === "csv" || v === "json" || v === "ndjson" || v === "parquet") {
+            setDraft((prev) => ({ ...prev, format: v }));
+          }
+        }}
+      />
+      <SegmentedControl
+        size="xs"
+        data={[
+          { label: "Filename", value: "literal" },
+          { label: "Parameter", value: "param" },
+        ]}
+        value={draft.nameKind}
+        onChange={(v) => {
+          const kind = v === "param" ? "param" : "literal";
+          setDraft((prev) => ({
+            ...prev,
+            nameKind: kind,
+            paramName:
+              kind === "param" && !prev.paramName && stringParams[0]
+                ? stringParams[0].name
+                : prev.paramName,
+          }));
+        }}
+      />
+      {draft.nameKind === "literal" ? (
+        <TextInput
+          label="Filename"
+          placeholder="output"
+          description="Path separators and illegal characters are removed; a trailing data extension is replaced by the chosen format."
+          maxLength={200}
+          value={draft.literal}
+          error={
+            emptyLiteral
+              ? "Filename is empty after removing path and illegal characters."
+              : undefined
+          }
+          onChange={(e) =>
+            setDraft((prev) => ({ ...prev, literal: e.currentTarget.value }))
+          }
+        />
+      ) : stringParams.length === 0 ? (
+        <Text size="sm" c="dimmed">
+          Add a string parameter in the Parameters panel to use a parameter
+          filename.
+        </Text>
+      ) : (
+        <Select
+          label="Filename parameter"
+          placeholder="Pick a string parameter"
+          data={stringParams.map((param) => ({
+            value: param.name,
+            label: `$${param.name}`,
+          }))}
+          value={paramKnown ? draft.paramName : null}
+          onChange={(v) => {
+            if (v) setDraft((prev) => ({ ...prev, paramName: v }));
+          }}
+        />
+      )}
+      <Text size="xs" c={emptyLiteral ? "red" : "dimmed"}>
+        {previewBase ? (
+          <>
+            Will be saved as <b>{writeFileNameWithExtension(previewBase, draft.format)}</b>
+            {draft.nameKind === "param" ? " (using the parameter's default value)" : ""}.
+          </>
+        ) : emptyLiteral ? (
+          `The filename gets the .${draft.format} extension automatically once a valid name is entered.`
+        ) : draft.nameKind === "param" && !paramKnown ? (
+          `Pick a string parameter; its value is saved with the .${draft.format} extension added automatically.`
+        ) : (
+          `The filename gets the .${draft.format} extension automatically.`
+        )}
+      </Text>
+    </Stack>
+  );
+}
+
 function DbInsertForm({
   projectId,
   initial,
@@ -3075,6 +3229,14 @@ export function NodeInspector({
           parameters={parameters}
           lastExecuted={node.data.lastExecuted}
           lastRowsAffected={node.data.lastRowsAffected}
+          onApply={apply}
+        />
+      )}
+      {kind === "writeFile" && (
+        <WriteFileForm
+          initial={flowData as DataOf<"writeFile">}
+          parameters={parameters}
+          lastWritten={node.data.lastWritten}
           onApply={apply}
         />
       )}

@@ -168,6 +168,13 @@ export async function buildApp(): Promise<FastifyInstance> {
       insertRows: (connectionId, table, targets, rows) =>
         insertRows(projectId, connectionId, table, targets, rows),
       executeSql: (connectionId, sql) => executeSql(projectId, connectionId, sql),
+      writeFile: async (fileName, _format, buffer) => {
+        const uploaded = await saveUpload(projectId, {
+          originalName: fileName,
+          buffer,
+        });
+        return { fileId: uploaded.fileId, fileName: uploaded.fileName };
+      },
       fileExists: (fileId) => getStoredFile(projectId, fileId) !== undefined,
       connectionExists: (id) => connectionExists(projectId, id),
       connectionKind: (id) => getConnection(projectId, id)?.kind ?? "postgres",

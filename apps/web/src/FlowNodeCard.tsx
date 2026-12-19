@@ -193,6 +193,23 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
               : "executed"}
           </Badge>
         )}
+        {data.kind === "writeFile" && data.lastWritten && (
+          <Badge
+            color="orange"
+            variant="light"
+            size="sm"
+            title={`Wrote ${data.lastWritten.fileName} to the Sources Vault`}
+            style={{
+              maxWidth: 110,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              display: "inline-block",
+            }}
+          >
+            wrote {data.lastWritten.fileName}
+          </Badge>
+        )}
       </Group>
       <Text size="sm" mt={4} lineClamp={3} style={{ wordBreak: "break-word" }}>
         {(data.kind === "source" || data.kind === "excelSource" || data.kind === "dbQuery") && data.fileLabel

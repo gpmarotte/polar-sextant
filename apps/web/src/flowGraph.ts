@@ -9,8 +9,13 @@ import type {
   FlowNodeKind,
   FileInfo,
   PortType,
+  WriteFileName,
 } from "@polar-sextant/flow";
-import { normalizeFilterValue } from "@polar-sextant/flow";
+import {
+  ExportFormatSchema,
+  normalizeFilterValue,
+  writeFileNameWithExtension,
+} from "@polar-sextant/flow";
 
 /** Human label for a database dialect. */
 export function connectionKindLabel(kind: DbKind): string {
@@ -51,6 +56,8 @@ export interface GraphNodeData {
   lastExecuted?: boolean;
   /** Driver-reported affected rows for that execution, when known. */
   lastRowsAffected?: number;
+  /** File written by a `writeFile` node on the last full run, when known. */
+  lastWritten?: { fileId: string; fileName: string; format: string };
 }
 
 export type GraphNode = Node<GraphNodeData, "flowNode">;
@@ -112,6 +119,7 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   forEachRow: { label: "For Each Row", color: "green" },
   insert: { label: "Insert", color: "orange" },
   executeSql: { label: "Execute SQL", color: "orange" },
+  writeFile: { label: "Write file", color: "orange" },
   output: { label: "Output", color: "blue" },
 };
 
@@ -262,6 +270,11 @@ export function defaultFlowData(
         sql: "-- SQL command to run on full flow run",
       } satisfies DataOf<"executeSql">;
     }
+    case "writeFile":
+      return {
+        name: { kind: "literal", value: "output" },
+        format: "csv",
+      } satisfies DataOf<"writeFile">;
     case "output":
       return {} satisfies DataOf<"output">;
   }
@@ -485,6 +498,15 @@ export function summarizeFlowData(
       const kind = conn ? connectionKindLabel(conn.kind) : "DB";
       const sql = (execData.sql ?? "").replace(/\s+/g, " ").trim();
       return `${kind} · ${name} · ${sql.length > 80 ? sql.slice(0, 80) + "…" : sql}`;
+    }
+    case "writeFile": {
+      const writeData = data as Partial<DataOf<"writeFile">>;
+      const name: WriteFileName | undefined = writeData.name;
+      const format = ExportFormatSchema.catch("csv").parse(writeData.format);
+      if (!name) return `(no filename) · .${format}`;
+      if (name.kind === "param") return `$${name.name} · .${format}`;
+      const fileName = writeFileNameWithExtension(name.value, format);
+      return fileName ? `${fileName}` : `(no filename) · .${format}`;
     }
     case "output":
       return "Output";

@@ -4,6 +4,7 @@ import {
   extractSqlParameterRefs,
   filterValueParamName,
   parameterValueMatchesType,
+  sanitizeWriteFileName,
 } from "@polar-sextant/flow";
 import type {
   Flow,
@@ -374,6 +375,33 @@ function validateFlowInternal(
         `Execute SQL node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
         node.id,
       );
+    }
+    if (node.type === "writeFile") {
+      if (node.data.name.kind === "literal") {
+        if (!sanitizeWriteFileName(node.data.name.value)) {
+          throw new FlowError(
+            400,
+            `Write file node "${node.id}" needs a filename that is not empty after removing path and illegal characters.`,
+            node.id,
+          );
+        }
+      } else {
+        const param = parameters.get(node.data.name.name);
+        if (!param) {
+          throw new FlowError(
+            400,
+            `Write file node "${node.id}" references unknown parameter "$${node.data.name.name}" (define it in the Parameters panel).`,
+            node.id,
+          );
+        }
+        if (param.type !== "string") {
+          throw new FlowError(
+            400,
+            `Write file node "${node.id}" filename parameter "$${node.data.name.name}" must be a string parameter, not "${param.type}".`,
+            node.id,
+          );
+        }
+      }
     }
     if (node.type === "runFlow") {
       runFlowCallees.set(node.id, validateCalleeCall(node));

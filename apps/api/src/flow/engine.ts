@@ -6,6 +6,7 @@ import type {
   ColumnSchema,
   DbKind,
   DerivedColumn,
+  ExportFormat,
   Expression,
   FileFormat,
   FilterCondition,
@@ -28,6 +29,9 @@ import {
   renderSqlTemplate,
   resolveFilterValue,
   runFlowBindingParamNames,
+  sanitizeWriteFileName,
+  writeFileNameParamName,
+  writeFileNameWithExtension,
 } from "@polar-sextant/flow";
 import type { LogicNodeKind } from "@polar-sextant/flow";
 import {
@@ -37,6 +41,7 @@ import {
   previewFromRecords,
   readExcelFrame,
   readFrame,
+  serializeFrame,
 } from "../frames.js";
 import type { DbFieldInfo, Frame } from "../frames.js";
 import { FlowError, nodeErrorLabel } from "./errors.js";
@@ -67,6 +72,15 @@ export interface FlowSources {
   ): Promise<{ inserted: number }>;
   /** Run an arbitrary SQL command on a vault connection. */
   executeSql(connectionId: string, sql: string): Promise<{ rowsAffected?: number }>;
+  /**
+   * Store serialized output bytes as a new file in the active project's
+   * Sources Vault (for `writeFile` nodes on full runs).
+   */
+  writeFile?(
+    fileName: string,
+    format: ExportFormat,
+    buffer: Buffer,
+  ): Promise<{ fileId: string; fileName: string }>;
   fileExists(fileId: string): boolean;
   connectionExists(connectionId: string): boolean;
   /** Dialect of a vault connection, for `{{param}}` SQL rendering (default postgres). */
@@ -105,6 +119,20 @@ type PendingSideEffect =
       gateKeys: string[];
       errorNodeId?: string;
       errorCallLabel?: "Run Flow" | "For Each Row";
+    }
+  | {
+      kind: "writeFile";
+      nodeId: string;
+      fileName: string;
+      format: ExportFormat;
+      /** Key of the input frame in the built frames map. */
+      frameKey: string;
+      /** Scoped signal key of the main input's source node. */
+      inputGateKey: string;
+      gateKeys: string[];
+      errorNodeId?: string;
+      errorCallLabel?: "Run Flow" | "For Each Row";
+      frame?: LazyFrame;
     };
 
 export interface ExecuteOptions {
@@ -367,6 +395,9 @@ function referencedParameterNames(flow: Flow): Set<string> {
       for (const name of forEachRowBindingParamNames(node.data.bindings)) {
         names.add(name);
       }
+    } else if (node.type === "writeFile") {
+      const name = writeFileNameParamName(node.data.name);
+      if (name !== undefined) names.add(name);
     }
   }
   return names;
@@ -379,7 +410,13 @@ function flowHasSideEffectNodes(
   visited: Set<string> = new Set(),
 ): boolean {
   for (const node of flow.nodes) {
-    if (node.type === "insert" || node.type === "executeSql") return true;
+    if (
+      node.type === "insert" ||
+      node.type === "executeSql" ||
+      node.type === "writeFile"
+    ) {
+      return true;
+    }
     if (node.type !== "runFlow" && node.type !== "forEachRow") continue;
     const flowId = node.data.flowId;
     if (!flowId || visited.has(flowId)) continue;
@@ -966,11 +1003,14 @@ async function buildFrames(
                       remaining === undefined
                         ? await rowFrame.collect()
                         : await rowFrame.limit(remaining + 1).collect();
-                    // Resolve insert frames before dropping this row's scoped
+                    // Resolve sink frames before dropping this row's scoped
                     // frames so deferred full-run side effects keep their data.
                     for (let p = pendingStart; p < pendingSideEffects.length; p++) {
                       const pending = pendingSideEffects[p]!;
-                      if (pending.kind === "insert" && pending.frame === undefined) {
+                      if (
+                        (pending.kind === "insert" || pending.kind === "writeFile") &&
+                        pending.frame === undefined
+                      ) {
                         pending.frame = frames.get(pending.frameKey);
                       }
                     }
@@ -1104,6 +1144,48 @@ async function buildFrames(
             });
             break;
           }
+          case "writeFile": {
+            // Terminal sink: validate the input schema and queue a write for
+            // a full run (previews/exports must never write). Param names
+            // are resolved against effective (possibly per-row) overrides.
+            const rawName =
+              node.data.name.kind === "literal"
+                ? node.data.name.value
+                : parameters.get(node.data.name.name)?.defaultValue;
+            if (typeof rawName !== "string") {
+              throw new FlowError(
+                422,
+                node.data.name.kind === "param"
+                  ? `Write file node "${nodeId}" could not resolve parameter "$${node.data.name.name}" to a string.`
+                  : `Write file node "${nodeId}" needs a filename.`,
+                nodeId,
+              );
+            }
+            const baseName = sanitizeWriteFileName(rawName);
+            if (!baseName) {
+              throw new FlowError(
+                422,
+                `Write file node "${nodeId}" resolved filename is empty after removing path and illegal characters.`,
+                nodeId,
+              );
+            }
+            const inputSchemaDf = await mainInput().limit(0).collect();
+            const inputSchema = frameSchema(inputSchemaDf);
+            if (depth === 0) rootNodeSchemas[nodeId] = inputSchema;
+            pendingSideEffects.push({
+              kind: "writeFile",
+              nodeId,
+              fileName: writeFileNameWithExtension(baseName, node.data.format),
+              format: node.data.format,
+              frameKey: frameKey(mainEdge!.source, mainEdge!.sourceHandle ?? "out"),
+              inputGateKey: keyOf(mainEdge!.source),
+              gateKeys: [...ancestorGateKeys, nodeKey],
+              ...(rootCallNodeId !== undefined
+                ? { errorNodeId: rootCallNodeId, errorCallLabel: rootCallLabel }
+                : {}),
+            });
+            break;
+          }
           case "output":
             break;
         }
@@ -1133,7 +1215,7 @@ async function buildFrames(
         for (const key of [...frames.keys()]) {
           if (key.startsWith(`${nodeKey}#`)) frames.delete(key);
         }
-        if (dataAncestors.has(nodeId) || node.type === "if") {
+        if (dataAncestors.has(nodeId) || node.type === "if" || node.type === "writeFile") {
           if (err instanceof FlowError) throw err;
           throw new FlowError(422, `${nodeErrorLabel(node)} failed: ${detail(err)}`, nodeId);
         }
@@ -1155,7 +1237,10 @@ async function buildFrames(
   );
 
   for (const pending of pendingSideEffects) {
-    if (pending.kind === "insert" && pending.frame === undefined) {
+    if (
+      (pending.kind === "insert" || pending.kind === "writeFile") &&
+      pending.frame === undefined
+    ) {
       pending.frame = frames.get(pending.frameKey);
     }
   }
@@ -1212,6 +1297,14 @@ function frameForPreview(
   if (node.type === "executeSql") {
     // No data frame exists to preview (and previewing must not run it).
     return pl.DataFrame({}).lazy();
+  }
+  if (node.type === "writeFile") {
+    // Previewing a writeFile node shows the frame that *would* be written;
+    // the write happens only on a full run.
+    const mainEdge = validated.edges.find(
+      (e) => e.target === nodeId && e.targetHandle === "main",
+    )!;
+    return frames.get(`${mainEdge.source}#${mainEdge.sourceHandle}`)!;
   }
   return frames.get(`${nodeId}#out`) ?? frames.get(`${nodeId}#matching`)!;
 }
@@ -1315,6 +1408,7 @@ export async function executeValidatedFlow(
   // path (collectFlowFrame) never reach this code.
   const inserts: NonNullable<RunResponse["inserts"]> = {};
   const executes: NonNullable<RunResponse["executes"]> = {};
+  const writes: NonNullable<RunResponse["writes"]> = {};
   if (fullRun) {
     for (const pending of pendingSideEffects) {
       if (!pending.gateKeys.every((key) => scopedSignals.get(key) === true)) {
@@ -1347,6 +1441,41 @@ export async function executeValidatedFlow(
           if (err instanceof FlowError) throw err;
           throw sideEffectError(
             `Execute SQL node "${pending.nodeId}" failed: ${detail(err)}`,
+          );
+        }
+        continue;
+      }
+      if (pending.kind === "writeFile") {
+        // Skip writes on inactive data branches (the node or its main input
+        // source emitted signal false); active empty frames still write.
+        if (scopedSignals.get(pending.inputGateKey) !== true) continue;
+        if (!sources.writeFile) {
+          throw sideEffectError(
+            `Write file node "${pending.nodeId}" cannot write files in this environment.`,
+          );
+        }
+        if (!pending.frame) {
+          throw sideEffectError(
+            `Write file node "${pending.nodeId}" has no input frame.`,
+          );
+        }
+        try {
+          const df = await pending.frame.collect();
+          const buffer = serializeFrame(df, pending.format);
+          const written = await sources.writeFile(
+            pending.fileName,
+            pending.format,
+            buffer,
+          );
+          writes[pending.nodeId] = {
+            fileId: written.fileId,
+            fileName: written.fileName,
+            format: pending.format,
+          };
+        } catch (err) {
+          if (err instanceof FlowError) throw err;
+          throw sideEffectError(
+            `Write file node "${pending.nodeId}" failed: ${detail(err)}`,
           );
         }
         continue;
@@ -1415,6 +1544,7 @@ export async function executeValidatedFlow(
     ...(Object.keys(portSignals).length > 0 ? { portSignals } : {}),
     ...(Object.keys(inserts).length > 0 ? { inserts } : {}),
     ...(Object.keys(executes).length > 0 ? { executes } : {}),
+    ...(Object.keys(writes).length > 0 ? { writes } : {}),
     truncated: previewTruncated
       ? true
       : totalRows !== undefined

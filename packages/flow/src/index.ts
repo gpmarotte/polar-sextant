@@ -9,7 +9,7 @@
  * select / withColumn / sort / groupBy / join / union / split / if / and /
  * or / xor / not / limit / runFlow (call a saved flow) / forEachRow (call a
  * saved flow once per input row) / insert (terminal DB sink) / executeSql
- * (void-only SQL command) / output. The `if` node is a control gate over its
+ * (void-only SQL command) / writeFile (terminal Sources Vault sink) / output. The `if` node is a control gate over its
  * input table: it evaluates its conditions to one boolean and activates
  * either its `true` or `false` dependency output (never both).
  * The logic kinds are pure control nodes over boolean `void` dependency
@@ -37,6 +37,10 @@ export interface PreviewPayload {
 }
 
 export type FileFormat = "csv" | "json" | "ndjson" | "parquet" | "xlsx";
+
+/** Output formats shared by downloads and `writeFile` nodes. */
+export const ExportFormatSchema = z.enum(["csv", "json", "ndjson", "parquet"]);
+export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 
 export interface FrameShape {
   rows: number;
@@ -81,6 +85,7 @@ export const FLOW_NODE_KINDS = [
   "forEachRow",
   "insert",
   "executeSql",
+  "writeFile",
   "output",
 ] as const;
 
@@ -160,6 +165,9 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   // Void-only command node: runs arbitrary SQL on a full run; carries no
   // data frame — downstream nodes can only depend on it via `voidOut`.
   executeSql: { inputs: [voidIn], outputs: [voidOut] },
+  // Terminal sink: serializes its input table and stores it as a new file in
+  // the active project's Sources Vault on a full run. No table output.
+  writeFile: { inputs: [voidIn, tableIn("main")], outputs: [voidOut] },
   output: { inputs: [voidIn, tableIn("main")], outputs: [] },
 };
 
@@ -711,6 +719,48 @@ export const ExecuteSqlDataSchema = z.object({
 export type ExecuteSqlData = z.infer<typeof ExecuteSqlDataSchema>;
 
 /**
+ * A `writeFile` node saves its input frame into the active project's
+ * Sources Vault as a new file. `name` is either a literal base filename or
+ * a reference to a flow string parameter; the extension is assigned from
+ * the chosen Polars output format (`csv`, `json`, `ndjson`, `parquet`).
+ */
+export const WriteFileNameSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("literal"), value: z.string().trim().min(1).max(200) }),
+  z.object({ kind: z.literal("param"), name: ParameterNameSchema }),
+]);
+export type WriteFileName = z.infer<typeof WriteFileNameSchema>;
+
+export const WriteFileDataSchema = z.object({
+  name: WriteFileNameSchema,
+  format: ExportFormatSchema.default("csv"),
+});
+export type WriteFileData = z.infer<typeof WriteFileDataSchema>;
+
+/** Strip path parts and illegal filename characters from a write-file base name. */
+export function sanitizeWriteFileName(value: string): string {
+  let base = value.trim();
+  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\"));
+  if (slash >= 0) base = base.slice(slash + 1);
+  // Users may type the extension by habit; the chosen format always wins.
+  base = base.replace(/\.(csv|json|ndjson|jsonl|parquet|xlsx)$/i, "");
+  base = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  return base;
+}
+
+/** Final vault filename for a `writeFile` node (extension matches format). */
+export function writeFileNameWithExtension(base: string, format: ExportFormat): string {
+  return `${sanitizeWriteFileName(base)}.${format}`;
+}
+
+/** Parameter name referenced by a `writeFile` node's name, when it is a param ref. */
+export function writeFileNameParamName(name: WriteFileName | undefined): string | undefined {
+  return name?.kind === "param" ? name.name : undefined;
+}
+
+/**
  * Static argument for one callee input parameter of a `runFlow` node:
  * either a literal value (checked against the callee parameter type) or a
  * reference to a parameter declared by the *caller* flow.
@@ -882,6 +932,7 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({ ...nodeBase, type: z.literal("forEachRow"), data: ForEachRowDataSchema }),
   z.object({ ...nodeBase, type: z.literal("insert"), data: InsertDataSchema }),
   z.object({ ...nodeBase, type: z.literal("executeSql"), data: ExecuteSqlDataSchema }),
+  z.object({ ...nodeBase, type: z.literal("writeFile"), data: WriteFileDataSchema }),
   z.object({ ...nodeBase, type: z.literal("output"), data: z.object({}).default({}) }),
 ]);
 export type FlowNode = z.infer<typeof FlowNodeSchema>;
@@ -909,6 +960,7 @@ export type RunFlowNode = Extract<FlowNode, { type: "runFlow" }>;
 export type ForEachRowNode = Extract<FlowNode, { type: "forEachRow" }>;
 export type InsertNode = Extract<FlowNode, { type: "insert" }>;
 export type ExecuteSqlNode = Extract<FlowNode, { type: "executeSql" }>;
+export type WriteFileNode = Extract<FlowNode, { type: "writeFile" }>;
 export type OutputNode = Extract<FlowNode, { type: "output" }>;
 
 export const FlowEdgeSchema = z.object({
@@ -1079,9 +1131,6 @@ export interface FileInfo {
   sheets?: string[];
 }
 
-export const ExportFormatSchema = z.enum(["csv", "json", "ndjson", "parquet"]);
-export type ExportFormat = z.infer<typeof ExportFormatSchema>;
-
 export const ExportRequestSchema = z.object({
   flow: FlowSchema,
   format: ExportFormatSchema,
@@ -1168,6 +1217,11 @@ export interface RunResponse {
    * full-run-only gating as `inserts`.
    */
   executes?: Record<string, { rowsAffected?: number }>;
+  /**
+   * Files written into the project's Sources Vault by `writeFile` nodes
+   * during this run, keyed by node id. Full-run only, like `inserts`.
+   */
+  writes?: Record<string, { fileId: string; fileName: string; format: ExportFormat }>;
   /** True when the full frame has more rows than the preview. */
   truncated: boolean;
   totalRows?: number;

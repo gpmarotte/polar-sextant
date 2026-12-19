@@ -59,6 +59,7 @@ import {
   IconDatabaseImport,
   IconDeviceFloppy,
   IconFileExport,
+  IconFileDownload,
   IconFileImport,
   IconFileSpreadsheet,
   IconFileUpload,
@@ -103,6 +104,7 @@ import {
   filterValueParamName,
   forEachRowBindingParamNames,
   runFlowBindingParamNames,
+  writeFileNameParamName,
 } from "@polar-sextant/flow";
 import {
   checkApiHealth,
@@ -154,7 +156,7 @@ import {
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
-  { id: "io", label: "Input & output", kinds: ["source", "excelSource", "dbQuery", "insert", "executeSql", "output"] },
+  { id: "io", label: "Input & output", kinds: ["source", "excelSource", "dbQuery", "insert", "executeSql", "writeFile", "output"] },
   {
     id: "transform",
     label: "Transform",
@@ -195,6 +197,7 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   dbQuery: IconDatabase,
   insert: IconDatabaseImport,
   executeSql: IconSql,
+  writeFile: IconFileDownload,
   filter: IconFilter,
   columnFilter: IconColumns2,
   select: IconColumns3,
@@ -446,6 +449,15 @@ function nodeMatchesReference(
     return forEachRowBindingParamNames(
       bindings as Parameters<typeof forEachRowBindingParamNames>[0],
     ).includes(target);
+  }
+  if (node.kind === "writeFile") {
+    if (kind !== "parameter") return false;
+    const name = (node.data as { name?: unknown }).name;
+    return (
+      writeFileNameParamName(
+        name as Parameters<typeof writeFileNameParamName>[0],
+      ) === target
+    );
   }
   return false;
 }
@@ -1245,6 +1257,7 @@ export function App() {
             lastInserted: undefined,
             lastExecuted: undefined,
             lastRowsAffected: undefined,
+            lastWritten: undefined,
             ...(fileLabel ? { fileLabel } : {}),
           },
         };
@@ -1456,6 +1469,12 @@ export function App() {
         )) {
           names.add(name);
         }
+      } else if (node.data.kind === "writeFile") {
+        const name = (node.data.flowData as { name?: unknown }).name;
+        const paramName = writeFileNameParamName(
+          name as Parameters<typeof writeFileNameParamName>[0],
+        );
+        if (paramName !== undefined) names.add(paramName);
       }
     }
     return names;
@@ -1638,7 +1657,8 @@ export function App() {
           data.signalOuts === undefined &&
           data.lastInserted === undefined &&
           data.lastExecuted === undefined &&
-          data.lastRowsAffected === undefined
+          data.lastRowsAffected === undefined &&
+          data.lastWritten === undefined
         ) {
           return node;
         }
@@ -1654,6 +1674,7 @@ export function App() {
             lastInserted: undefined,
             lastExecuted: undefined,
             lastRowsAffected: undefined,
+            lastWritten: undefined,
           },
         };
       });
@@ -2534,6 +2555,7 @@ export function App() {
               lastExecuted:
                 result.executes && n.id in result.executes ? true : undefined,
               lastRowsAffected: result.executes?.[n.id]?.rowsAffected,
+              lastWritten: result.writes?.[n.id],
             },
           };
         }),
@@ -2553,6 +2575,14 @@ export function App() {
         }),
       );
       setResultsTab("preview");
+      if (result.writes && Object.keys(result.writes).length > 0) {
+        try {
+          const files = await fetchFiles(project.id);
+          if (activeProjectIdRef.current === project.id) setUploads(files);
+        } catch {
+          // The run succeeded; the periodic refresh will retry the vault list.
+        }
+      }
     } catch (err) {
       const runErr = err as RunError;
       const message = err instanceof Error ? err.message : "Run failed";
@@ -2575,6 +2605,7 @@ export function App() {
             lastInserted: undefined,
             lastExecuted: undefined,
             lastRowsAffected: undefined,
+            lastWritten: undefined,
           },
         })),
       );

@@ -13,6 +13,8 @@ import {
   isLogicKind,
   normalizeFilterValue,
   runFlowBindingParamNames,
+  writeFileNameParamName,
+  writeFileNameWithExtension,
 } from "./index.js";
 import type {
   ColumnFilterCondition,
@@ -278,6 +280,9 @@ function referencedParameterNames(flow: Flow): Set<string> {
       for (const name of runFlowBindingParamNames(node.data.bindings)) names.add(name);
     } else if (node.type === "forEachRow") {
       for (const name of forEachRowBindingParamNames(node.data.bindings)) names.add(name);
+    } else if (node.type === "writeFile") {
+      const name = writeFileNameParamName(node.data.name);
+      if (name !== undefined) names.add(name);
     }
   }
   return names;
@@ -360,6 +365,33 @@ const PY_SQL_RENDER_HELPERS: string[] = [
   "        return str(value)",
   "",
   '    return re.sub(r"\\{\\{\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\}\\}", lambda m: _value(m.group(1)), template)',
+  "",
+];
+
+/** TS helper resolving a parameterized `writeFile` name to its vault filename. */
+const TS_WRITE_FILE_HELPERS: string[] = [
+  "function polarSextantWriteFileName(value, format) {",
+  '  let base = String(value ?? "").trim();',
+  '  const slash = Math.max(base.lastIndexOf("/"), base.lastIndexOf("\\\\"));',
+  "  if (slash >= 0) base = base.slice(slash + 1);",
+  '  base = base.replace(/\\.(csv|json|ndjson|jsonl|parquet|xlsx)$/i, "");',
+  '  base = base.replace(/[<>:"/\\\\|?*\\x00-\\x1f]/g, "_").replace(/\\s+/g, " ").replace(/^[.\\s]+|[.\\s]+$/g, "");',
+  '  return base + "." + format;',
+  "}",
+];
+
+/** Python helper resolving a parameterized `writeFile` name to its vault filename. */
+const PY_WRITE_FILE_HELPERS: string[] = [
+  "def _write_file_name(value, format):",
+  '    base = str("" if value is None else value).strip()',
+  '    slash = max(base.rfind("/"), base.rfind("\\\\"))',
+  "    if slash >= 0:",
+  "        base = base[slash + 1:]",
+  '    base = re.sub(r"\\.(csv|json|ndjson|jsonl|parquet|xlsx)$", "", base, flags=re.IGNORECASE)',
+  '    base = re.sub(r"[<>:\\"/\\\\|?*\\x00-\\x1f]", "_", base)',
+  '    base = re.sub(r"\\s+", " ", base)',
+  '    base = re.sub(r"^[.\\s]+|[.\\s]+$", "", base)',
+  '    return base + "." + format',
   "",
 ];
 
@@ -706,7 +738,14 @@ function codegenResultNodeId(flow: Flow): string | undefined {
   const order = topoOrder(flow);
   for (let i = order.length - 1; i >= 0; i--) {
     const node = flow.nodes.find((n) => n.id === order[i]);
-    if (node?.type === "if") continue;
+    if (
+      node?.type === "if" ||
+      node?.type === "insert" ||
+      node?.type === "executeSql" ||
+      node?.type === "writeFile"
+    ) {
+      continue;
+    }
     return node?.id;
   }
   return undefined;
@@ -851,6 +890,8 @@ interface TsCodegenFlags {
   needsMssql: boolean;
   needsInsertHelpers: boolean;
   needsMssqlTypeHelper: boolean;
+  needsFsWrite: boolean;
+  needsWriteFileHelper: boolean;
 }
 
 function tsFlowBody(
@@ -1174,6 +1215,42 @@ function tsFlowBody(
         );
         break;
       }
+      case "writeFile": {
+        // Terminal sink: no frame variable. The write block runs after this
+        // node's `<v>_active` line and is gated on both the node's dependency
+        // signals and its main input source's active signal. Running this
+        // script writes the file; in-app previews/exports never do.
+        flags.needsFsWrite = true;
+        const format = node.data.format;
+        const nameExpr =
+          node.data.name.kind === "literal"
+            ? JSON.stringify(
+                writeFileNameWithExtension(node.data.name.value, format),
+              )
+            : `polarSextantWriteFileName(${tsParamRef(node.data.name.name)}, ${JSON.stringify(format)})`;
+        if (node.data.name.kind === "param") flags.needsWriteFileHelper = true;
+        const inputVar = input ?? "pl.DataFrame({}).lazy()";
+        const inputActive = mainEdge ? activeVar(names, mainEdge.source) : "true";
+        const serialize =
+          format === "csv"
+            ? `${v}_df.writeCSV()`
+            : format === "json"
+              ? `${v}_df.writeJSON({ format: "json" })`
+              : format === "ndjson"
+                ? `${v}_df.writeJSON({ format: "lines" })`
+                : `${v}_df.writeParquet()`;
+        sideEffectBlock.push(
+          `// write file (${format}) into the Sources Vault`,
+          `if (${v}_active && ${inputActive}) {`,
+          `  const ${v}_file = ${nameExpr};`,
+          `  const ${v}_df = await ${inputVar}.collect();`,
+          `  const ${v}_buffer = ${serialize};`,
+          `  await writeFile(${v}_file, ${v}_buffer);`,
+          `  console.log("wrote " + ${v}_buffer.length + " bytes to " + ${v}_file);`,
+          `}`,
+        );
+        break;
+      }
       case "output":
         body.push(`const ${v} = ${input ?? "pl.DataFrame({}).lazy()"};`);
         break;
@@ -1213,6 +1290,8 @@ export function generateTypeScriptCode(
     needsMssql: false,
     needsInsertHelpers: false,
     needsMssqlTypeHelper: false,
+    needsFsWrite: false,
+    needsWriteFileHelper: false,
   };
 
   const subflowFunctions: string[] = [];
@@ -1316,6 +1395,9 @@ export function generateTypeScriptCode(
   if (needsSqlTemplates) {
     moduleDefs.unshift(...TS_SQL_RENDER_HELPERS, "");
   }
+  if (flags.needsWriteFileHelper) {
+    moduleDefs.unshift(...TS_WRITE_FILE_HELPERS, "");
+  }
   if (flags.needsExcel) {
     moduleDefs.unshift(...TS_EXCEL_HELPERS, "");
   }
@@ -1345,14 +1427,24 @@ export function generateTypeScriptCode(
       "}",
     );
   }
-  if (flags.needsReadFile) lines.splice(2, 0, 'import { readFile } from "node:fs/promises";');
   if (flags.needsPg) lines.splice(2, 0, 'import { Client } from "pg";');
   if (flags.needsMssql) lines.splice(2, 0, 'import sql from "mssql";');
+  const fsImports: string[] = [];
+  if (flags.needsReadFile) fsImports.push("readFile");
+  if (flags.needsFsWrite) fsImports.push("writeFile");
+  if (fsImports.length > 0) {
+    lines.splice(
+      2,
+      0,
+      `import { ${fsImports.join(", ")} } from "node:fs/promises";`,
+    );
+  }
   return lines.join("\n") + "\n";
 }
 
 interface PyCodegenFlags {
   needsOs: boolean;
+  needsWriteFileHelper: boolean;
 }
 
 function pyFlowBody(
@@ -1604,6 +1696,35 @@ function pyFlowBody(
         );
         break;
       }
+      case "writeFile": {
+        // Terminal sink: no frame variable. Running this script writes the
+        // file; in-app previews/exports never do. Gated on the node's
+        // dependency signals plus its main input source's active signal.
+        const format = node.data.format;
+        const nameExpr =
+          node.data.name.kind === "literal"
+            ? pyLiteral(writeFileNameWithExtension(node.data.name.value, format))
+            : `_write_file_name(PARAMS[${JSON.stringify(node.data.name.name)}], ${JSON.stringify(format)})`;
+        if (node.data.name.kind === "param") flags.needsWriteFileHelper = true;
+        const inputVar = input ?? "pl.DataFrame()";
+        const inputActive = mainEdge ? activeVar(names, mainEdge.source) : "True";
+        const writer =
+          format === "csv"
+            ? "write_csv"
+            : format === "json"
+              ? "write_json"
+              : format === "ndjson"
+                ? "write_ndjson"
+                : "write_parquet";
+        sideEffectBlock.push(
+          `# write file (${format}) into the Sources Vault`,
+          `if ${v}_active and ${inputActive}:`,
+          `    ${v}_file_name = ${nameExpr}`,
+          `    ${inputVar}.${writer}(${v}_file_name)`,
+          `    print(f"wrote {${v}_file_name}")`,
+        );
+        break;
+      }
       case "output":
         body.push(`${v} = ${input ?? "pl.DataFrame()"}`);
         break;
@@ -1636,7 +1757,7 @@ export function generatePythonCode(
     "polar_sextant_flow",
     "run_flow_",
   );
-  const flags: PyCodegenFlags = { needsOs: false };
+  const flags: PyCodegenFlags = { needsOs: false, needsWriteFileHelper: false };
 
   const subflowFunctions: string[] = [];
   for (const entry of ordered) {
@@ -1669,7 +1790,8 @@ export function generatePythonCode(
   const rootParams = codegenParameters(flow);
   const rootBody = pyFlowBody(flow, sourceInfo, definitions, functionNames, flags);
   const allFlows = [flow, ...ordered.map((entry) => entry.flow)];
-  const needsRe = allFlows.some(flowHasSqlTemplates);
+  const needsSqlTemplates = allFlows.some(flowHasSqlTemplates);
+  const needsRe = needsSqlTemplates || flags.needsWriteFileHelper;
 
   const lines: string[] = [
     "# Generated by Polar Sextant from the flow graph.",
@@ -1692,8 +1814,11 @@ export function generatePythonCode(
     );
   }
 
-  if (needsRe) {
+  if (needsSqlTemplates) {
     lines.push(...PY_SQL_RENDER_HELPERS);
+  }
+  if (flags.needsWriteFileHelper) {
+    lines.push(...PY_WRITE_FILE_HELPERS);
   }
   lines.push(...subflowFunctions);
 
