@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FilterCondition, Flow, FlowNode } from "@polar-sextant/flow";
-import { FilterConditionSchema } from "@polar-sextant/flow";
+import {
+  FilterConditionSchema,
+  implicitFlowResultNodeId,
+  primaryTableOutputPort,
+} from "@polar-sextant/flow";
 import { runFlow } from "../src/flow/engine.js";
 import type { FlowSources } from "../src/flow/engine.js";
 import { FlowError } from "../src/flow/errors.js";
@@ -80,6 +84,48 @@ describe("FilterConditionSchema string ops", () => {
   });
 });
 
+describe("flow result target helpers", () => {
+  it("returns each kind's primary table output port", () => {
+    expect(primaryTableOutputPort("filter")?.id).toBe("out");
+    expect(primaryTableOutputPort("runFlow")?.id).toBe("out");
+    expect(primaryTableOutputPort("split")?.id).toBe("matching");
+    expect(primaryTableOutputPort("insert")).toBeUndefined();
+    expect(primaryTableOutputPort("writeFile")).toBeUndefined();
+    expect(primaryTableOutputPort("executeSql")).toBeUndefined();
+    expect(primaryTableOutputPort("if")).toBeUndefined();
+    expect(primaryTableOutputPort("not")).toBeUndefined();
+    expect(primaryTableOutputPort("output")).toBeUndefined();
+  });
+
+  it("ignores trailing sinks and logic nodes when picking the implicit result", () => {
+    const nodes: FlowNode[] = [
+      src("s", "orders"),
+      {
+        id: "f",
+        type: "filter",
+        data: {
+          conditions: [
+            { column: "category", op: "eq", value: { kind: "literal", value: "fruit" } },
+          ],
+        },
+      },
+      {
+        id: "w",
+        type: "writeFile",
+        data: { name: { kind: "literal", value: "report" }, format: "csv" },
+      },
+      { id: "n", type: "not", data: {} },
+    ];
+    expect(implicitFlowResultNodeId(nodes, ["s", "f", "w", "n"])).toBe("f");
+    expect(
+      implicitFlowResultNodeId(
+        [{ id: "exec", type: "executeSql" }],
+        ["exec"],
+      ),
+    ).toBeUndefined();
+  });
+});
+
 describe("validateFlow", () => {
   it("rejects duplicate node ids", () => {
     const flow = flowOf([src("s", "orders"), src("s", "orders"), out()], edges(["s", "out"]));
@@ -135,10 +181,26 @@ describe("validateFlow", () => {
     );
   });
 
+  it("accepts a side-effect sink branch not connected to the output", () => {
+    const f1: FlowNode = { id: "f1", type: "filter", data: { conditions: [{ column: "x", op: "gt", value: { kind: "literal", value: 1 } }] } };
+    const writeFile: FlowNode = {
+      id: "w",
+      type: "writeFile",
+      data: { name: { kind: "literal", value: "report" }, format: "csv" },
+    };
+    const flow = flowOf(
+      [src("s", "orders"), f1, writeFile, out()],
+      edges(["s", "f1"], ["f1", "w"], ["s", "out"]),
+    );
+    expect(() => validateFlow(flow, sources)).not.toThrow();
+  });
+
   it("accepts a flow with no output node", () => {
     const flow = flowOf([src("s", "orders")], []);
     expect(() => validateFlow(flow, sources)).not.toThrow();
-    expect(validateFlow(flow, sources).outputId).toBeUndefined();
+    const validated = validateFlow(flow, sources);
+    expect(validated.outputId).toBeUndefined();
+    expect(validated.resultNodeId).toBe("s");
   });
 
   it("accepts multiple output nodes (first declared is the run target)", () => {
@@ -146,7 +208,9 @@ describe("validateFlow", () => {
       [src("s", "orders"), out("out1"), out("out2")],
       edges(["s", "out1"], ["s", "out2"]),
     );
-    expect(validateFlow(flow, sources).outputId).toBe("out1");
+    const validated = validateFlow(flow, sources);
+    expect(validated.outputId).toBe("out1");
+    expect(validated.resultNodeId).toBe("out1");
   });
 
   it("allows disconnected nodes when the flow has no output", () => {

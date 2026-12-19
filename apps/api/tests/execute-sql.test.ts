@@ -93,6 +93,17 @@ describe("executeSql node execution", () => {
     expect(result.preview.rows).toHaveLength(2);
   });
 
+  it("with an output node, a full run executes an executeSql branch not wired to the output", async () => {
+    const flow = flowOf(
+      [db(), exec(), out()],
+      [{ source: "db", target: "out" }],
+    );
+    const result = await runFlow(flow, stubSources());
+    expect(result.previewedNodeId).toBe("out");
+    expect(order).toEqual(["execute:UPDATE orders SET category = category"]);
+    expect(result.executes).toEqual({ exec: { rowsAffected: 3 } });
+  });
+
   it("executeSql-only flow (no output, no data) still executes on a full run", async () => {
     const flow = flowOf([exec()], []);
     const result = await runFlow(flow, stubSources());

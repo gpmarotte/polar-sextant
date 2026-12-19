@@ -3,6 +3,8 @@ import {
   defaultSourcePort,
   extractSqlParameterRefs,
   filterValueParamName,
+  implicitFlowResultNodeId,
+  isSideEffectNodeKind,
   parameterValueMatchesType,
   sanitizeWriteFileName,
 } from "@polar-sextant/flow";
@@ -33,6 +35,12 @@ export interface ValidatedFlow {
   topoOrder: string[];
   /** First declared output node, when the flow has any (outputs are optional). */
   outputId?: string;
+  /**
+   * Node whose frame is the flow's table result: the first declared output
+   * node when present, else the last table-producing node in topological
+   * order. Undefined when the flow produces no table (e.g. executeSql-only).
+   */
+  resultNodeId?: string;
   /** Flow-global parameters keyed by name (filter/split/if `$param` refs). */
   parameters: Map<string, FlowParameter>;
   /** Validated callee graphs for `runFlow` nodes, keyed by caller node id. */
@@ -65,7 +73,9 @@ function duplicates(values: string[]): string | undefined {
  * endpoints, port existence + type compatibility + per-port arity (from
  * `PORTS`), acyclicity, every node connected upstream of an output (when
  * the flow has outputs), and known source files. Output nodes are
- * optional — any number is allowed; run/export target the first declared.
+ * optional — when absent, the flow result is its last table-producing
+ * node in topological order. Multiple outputs are allowed; run/export
+ * target the first declared.
  *
  * `sources` resolves `source` node vault references (upload registry and
  * connection vault in prod).
@@ -260,10 +270,10 @@ function validateFlowInternal(
         node.id,
       );
     }
-    if (!callee.outputId) {
+    if (!callee.resultNodeId) {
       throw new FlowError(
         400,
-        `${label} node "${node.id}" references flow "${flowId}", which has no output node.`,
+        `${label} node "${node.id}" references flow "${flowId}", which has no table result to return (add a table-producing node or an output node).`,
         node.id,
       );
     }
@@ -677,12 +687,19 @@ function validateFlowInternal(
     );
   }
 
-  // When the flow has outputs, every node must feed one of them (walk
-  // incoming edges back from all outputs). With no output node there is
-  // nothing to be orphaned from — disconnected nodes are allowed.
+  // When the flow has outputs, every node must feed one of them or a
+  // terminal side-effect sink (walk incoming edges back from all outputs
+  // and sinks). Sinks execute on full runs even when not wired into an
+  // output via a void edge. With no output node there is nothing to be
+  // orphaned from — disconnected nodes are allowed.
   if (outputs.length > 0) {
-    const upstream = new Set<string>(outputs.map((o) => o.id));
-    const stack = outputs.map((o) => o.id);
+    const rootIds = flow.nodes
+      .filter(
+        (n) => n.type === "output" || isSideEffectNodeKind(n.type),
+      )
+      .map((n) => n.id);
+    const upstream = new Set<string>(rootIds);
+    const stack = [...rootIds];
     while (stack.length > 0) {
       const id = stack.pop()!;
       for (const edge of incoming.get(id)!) {
@@ -696,12 +713,14 @@ function validateFlowInternal(
     if (orphan) {
       throw new FlowError(
         400,
-        `Node "${orphan.id}" (${orphan.type}) is not connected to an output.`,
+        `Node "${orphan.id}" (${orphan.type}) is not connected to an output or side-effect sink.`,
         orphan.id,
       );
     }
   }
 
+  const resultNodeId =
+    outputId ?? implicitFlowResultNodeId(flow.nodes, topoOrder);
   return {
     flow,
     nodeById,
@@ -709,6 +728,7 @@ function validateFlowInternal(
     edges: resolvedEdges,
     topoOrder,
     outputId,
+    resultNodeId,
     parameters,
     runFlowCallees,
     forEachRowCallees,

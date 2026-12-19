@@ -177,12 +177,49 @@ export function defaultSourcePort(kind: FlowNodeKind): PortDef | undefined {
   return outputs.find((p) => p.id === "out");
 }
 
+/**
+ * Primary table output port for a node kind: `out` when present, otherwise
+ * the first table port (e.g. `split` → `matching`). Undefined for kinds that
+ * produce no table frame (sinks, logic, `output`).
+ */
+export function primaryTableOutputPort(kind: FlowNodeKind): PortDef | undefined {
+  const tablePorts = PORTS[kind].outputs.filter((p) => p.type === "table");
+  return tablePorts.find((p) => p.id === "out") ?? tablePorts[0];
+}
+
+/**
+ * Implicit result node for a flow without an `output` node: the last node in
+ * topological order that produces a table frame. `topoOrder` must list node
+ * ids in topological order.
+ */
+export function implicitFlowResultNodeId(
+  nodes: readonly { id: string; type: FlowNodeKind }[],
+  topoOrder: readonly string[],
+): string | undefined {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  for (let i = topoOrder.length - 1; i >= 0; i--) {
+    const node = byId.get(topoOrder[i]!);
+    if (node && primaryTableOutputPort(node.type)) return node.id;
+  }
+  return undefined;
+}
+
 /** Boolean logic kinds — pure control nodes (void ports only, no data frame). */
 export const LOGIC_NODE_KINDS = ["and", "or", "xor", "not"] as const;
 export type LogicNodeKind = (typeof LOGIC_NODE_KINDS)[number];
 
 export function isLogicKind(kind: FlowNodeKind): kind is LogicNodeKind {
   return (LOGIC_NODE_KINDS as readonly string[]).includes(kind);
+}
+
+/**
+ * Terminal side-effect sink kinds. Full runs execute these even when they
+ * are not wired upstream of an Output node (they produce no table result).
+ */
+export const SIDE_EFFECT_NODE_KINDS = ["insert", "executeSql", "writeFile"] as const;
+
+export function isSideEffectNodeKind(kind: FlowNodeKind): boolean {
+  return (SIDE_EFFECT_NODE_KINDS as readonly string[]).includes(kind);
 }
 
 export type FlowNodeKind = (typeof FLOW_NODE_KINDS)[number];

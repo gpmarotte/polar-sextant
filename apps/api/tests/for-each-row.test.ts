@@ -389,18 +389,39 @@ describe("forEachRow validation", () => {
     expect(validated.forEachRowCallees.get("fr")?.outputId).toBe("cout");
   });
 
-  it("rejects a callee without an output node", () => {
+  it("accepts a callee without an output node and resolves its last table node", () => {
     const noOutput = flowOf([src("cs")], [], [numParam("minPrice", 2.5)]);
     const caller = callerFlow(
       { minPrice: { kind: "column", column: "min_price" } },
       { calleeId: "no-output" },
     );
+    const validated = validateFlow(
+      caller,
+      makeSources({ flows: { "no-output": noOutput } }),
+    );
+    const callee = validated.forEachRowCallees.get("fr");
+    expect(callee?.outputId).toBeUndefined();
+    expect(callee?.resultNodeId).toBe("cs");
+  });
+
+  it("rejects a callee with no table result", () => {
+    const tableless = flowOf(
+      [
+        {
+          id: "exec",
+          type: "executeSql",
+          data: { connectionId: "pg1", sql: "UPDATE orders SET price = price" },
+        },
+      ],
+      [],
+    );
+    const caller = callerFlow({}, { calleeId: "tableless" });
     expect(() =>
-      validateFlow(caller, makeSources({ flows: { "no-output": noOutput } })),
+      validateFlow(caller, makeSources({ flows: { tableless } })),
     ).toThrowError(expect.objectContaining({ status: 400, nodeId: "fr" }));
     expect(() =>
-      validateFlow(caller, makeSources({ flows: { "no-output": noOutput } })),
-    ).toThrowError(/For Each Row node "fr" references flow "no-output", which has no output node/);
+      validateFlow(caller, makeSources({ flows: { tableless } })),
+    ).toThrowError(/For Each Row node "fr" references flow "tableless", which has no table result/);
   });
 
   it("wraps callee validation errors with the For Each Row nodeId and label", () => {
@@ -477,6 +498,25 @@ describe("forEachRow execution", () => {
     expect(result.nodeSchemas["cf"]).toBeUndefined();
     expect(result.signals["fr"]).toBe(true);
     expect(result.signals["cf"]).toBeUndefined();
+  });
+
+  it("runs an output-less callee once per row using its last table node", async () => {
+    const outputless = flowOf(
+      [src("cs"), paramFilter("cf", "price", "minPrice")],
+      [{ source: "cs", target: "cf" }],
+      [numParam("minPrice", 2.5)],
+    );
+    const caller = callerFlow(
+      { minPrice: { kind: "column", column: "min_price" } },
+      { calleeId: "outputless" },
+    );
+    const result = await runFlow(
+      caller,
+      makeSources({ flows: { outputless } }),
+    );
+    expect(result.preview.rows.map((row) => row["order_id"])).toEqual([
+      2, 3, 4, 3, 4, 4,
+    ]);
   });
 
   it("supports literal and caller-parameter bindings and honors caller run-input overrides", async () => {
@@ -1068,6 +1108,27 @@ const codegenSources = new Map([
 ]);
 
 describe("forEachRow code generation", () => {
+  it("emits a callee result for an output-less callee using its last table node", () => {
+    const outputless = flowOf(
+      [src("cs"), paramFilter("cf", "price", "minPrice")],
+      [{ source: "cs", target: "cf" }],
+      [numParam("minPrice", 2.5)],
+    );
+    const caller = callerFlow(
+      { minPrice: { kind: "column", column: "min_price" } },
+      { calleeId: "outputless" },
+    );
+    const defs = new Map([["outputless", outputless]]);
+
+    const ts = generateTypeScriptCode(caller, codegenSources, undefined, defs);
+    expect(ts).toContain("async function runFlow_outputless(");
+    expect(ts).toContain("  return cf;");
+
+    const py = generatePythonCode(caller, codegenSources, undefined, defs);
+    expect(py).toContain("def run_flow_outputless(");
+    expect(py).toContain("    return cf");
+  });
+
   it("emits callee closure and a row loop with literal, caller-param, and column bindings in declaration order", () => {
     const callee = flowOf(
       [src("s"), out("cout")],

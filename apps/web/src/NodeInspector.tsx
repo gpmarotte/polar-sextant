@@ -3342,9 +3342,9 @@ export function NodeInspector({
       )}
       {kind === "output" && (
         <Text size="sm" c="dimmed">
-          Optional terminal node — when present, full runs and exports
-          preview through the first output node. Without one, they preview
-          the last data node instead.
+          Optional terminal node — when present, full runs, exports, and
+          subflow calls use its input as the flow result. Without one, they
+          use the last table-producing node in the flow instead.
         </Text>
       )}
 

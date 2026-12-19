@@ -2575,14 +2575,6 @@ export function App() {
         }),
       );
       setResultsTab("preview");
-      if (result.writes && Object.keys(result.writes).length > 0) {
-        try {
-          const files = await fetchFiles(project.id);
-          if (activeProjectIdRef.current === project.id) setUploads(files);
-        } catch {
-          // The run succeeded; the periodic refresh will retry the vault list.
-        }
-      }
     } catch (err) {
       const runErr = err as RunError;
       const message = err instanceof Error ? err.message : "Run failed";
@@ -2620,6 +2612,14 @@ export function App() {
       setResultsTab("errors");
     } finally {
       setRunning(false);
+      // Refresh the Sources Vault list after every run: a writeFile node may
+      // have added a file (possibly before a later side effect failed).
+      try {
+        const files = await fetchFiles(project.id);
+        if (activeProjectIdRef.current === project.id) setUploads(files);
+      } catch {
+        // The periodic refresh will retry the vault list.
+      }
     }
   }
 

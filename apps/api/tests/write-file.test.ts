@@ -431,6 +431,29 @@ describe("writeFile execution", () => {
     });
   });
 
+  it("writes on a full run even when not wired to the output node", async () => {
+    const flow = flowOf(
+      [src(), wf("w", { name: { kind: "literal", value: "side-branch" } }), out()],
+      [
+        { source: "s", target: "w" },
+        { source: "s", target: "out" },
+      ],
+    );
+    const result = await runFlow(flow, stubSources());
+    expect(result.previewedNodeId).toBe("out");
+    expect(result.preview.rows).toHaveLength(3);
+    expect(writeCalls).toHaveLength(1);
+    expect(writeCalls[0]?.fileName).toBe("side-branch.csv");
+    expect(result.writes).toEqual({
+      w: { fileId: "written-1", fileName: "side-branch.csv", format: "csv" },
+    });
+    expect(result.nodeSchemas["w"]?.map((c) => c.name)).toEqual([
+      "order_id",
+      "category",
+      "price",
+    ]);
+  });
+
   it("inactive void dependency skips the write", async () => {
     const flow = sinkFlow(
       {},

@@ -10,6 +10,7 @@ import {
   extractSqlParameterRefs,
   filterValueParamName,
   forEachRowBindingParamNames,
+  implicitFlowResultNodeId,
   isLogicKind,
   normalizeFilterValue,
   runFlowBindingParamNames,
@@ -735,20 +736,7 @@ function assignSubflowFunctionNames(
 function codegenResultNodeId(flow: Flow): string | undefined {
   const outputNode = flow.nodes.find((n) => n.type === "output");
   if (outputNode) return outputNode.id;
-  const order = topoOrder(flow);
-  for (let i = order.length - 1; i >= 0; i--) {
-    const node = flow.nodes.find((n) => n.id === order[i]);
-    if (
-      node?.type === "if" ||
-      node?.type === "insert" ||
-      node?.type === "executeSql" ||
-      node?.type === "writeFile"
-    ) {
-      continue;
-    }
-    return node?.id;
-  }
-  return undefined;
+  return implicitFlowResultNodeId(flow.nodes, topoOrder(flow));
 }
 
 function orderedRunFlowBindings(

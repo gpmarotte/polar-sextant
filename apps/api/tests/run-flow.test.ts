@@ -244,21 +244,40 @@ describe("runFlow validation", () => {
     ).toThrowError(/references parameter "\$threshold" of type "string", expected "number"/);
   });
 
-  it("rejects a callee without an output node", () => {
+  it("accepts a callee without an output node and resolves its last table node", () => {
     const noOutput = flowOf([src("cs")], [], [numParam("minPrice", 2.5)]);
     const caller = callerFlow(
       { minPrice: { kind: "literal", value: 2.5 } },
       undefined,
       "no-output",
     );
-    expect(() =>
-      validateFlow(caller, makeSources({ flows: { "no-output": noOutput } })),
-    ).toThrowError(
-      expect.objectContaining({ status: 400, nodeId: "rf" }),
+    const validated = validateFlow(
+      caller,
+      makeSources({ flows: { "no-output": noOutput } }),
     );
+    const callee = validated.runFlowCallees.get("rf");
+    expect(callee?.outputId).toBeUndefined();
+    expect(callee?.resultNodeId).toBe("cs");
+  });
+
+  it("rejects a callee with no table result", () => {
+    const tableless = flowOf(
+      [
+        {
+          id: "exec",
+          type: "executeSql",
+          data: { connectionId: "pg1", sql: "UPDATE orders SET price = price" },
+        },
+      ],
+      [],
+    );
+    const caller = callerFlow({}, undefined, "tableless");
     expect(() =>
-      validateFlow(caller, makeSources({ flows: { "no-output": noOutput } })),
-    ).toThrowError(/no output node/);
+      validateFlow(caller, makeSources({ flows: { tableless } })),
+    ).toThrowError(expect.objectContaining({ status: 400, nodeId: "rf" }));
+    expect(() =>
+      validateFlow(caller, makeSources({ flows: { tableless } })),
+    ).toThrowError(/has no table result/);
   });
 
   it("wraps callee validation errors with the caller Run Flow nodeId", () => {
@@ -343,6 +362,24 @@ describe("runFlow engine execution", () => {
       "price",
       "quantity",
     ]);
+  });
+
+  it("executes an output-less callee using its last table node", async () => {
+    const outputless = flowOf(
+      [src("cs"), paramFilter("cf", "price", "minPrice")],
+      [{ source: "cs", target: "cf" }],
+      [numParam("minPrice", 2.5)],
+    );
+    const caller = callerFlow(
+      { minPrice: { kind: "literal", value: 2.5 } },
+      undefined,
+      "outputless",
+    );
+    const result = await runFlow(
+      caller,
+      makeSources({ flows: { outputless } }),
+    );
+    expect(result.preview.rows.map((row) => row["order_id"])).toEqual([3, 4]);
   });
 
   it("binds a caller parameter and propagates runtime input overrides", async () => {
@@ -629,6 +666,28 @@ const codegenSources = new Map([
 ]);
 
 describe("runFlow code generation", () => {
+  it("emits a callee result for an output-less callee using its last table node", () => {
+    const outputless = flowOf(
+      [src("cs"), paramFilter("cf", "price", "minPrice")],
+      [{ source: "cs", target: "cf" }],
+      [numParam("minPrice", 2.5)],
+    );
+    const caller = callerFlow(
+      { minPrice: { kind: "literal", value: 3 } },
+      undefined,
+      "outputless",
+    );
+    const defs = new Map([["outputless", outputless]]);
+
+    const ts = generateTypeScriptCode(caller, codegenSources, undefined, defs);
+    expect(ts).toContain("async function runFlow_outputless(");
+    expect(ts).toContain("  return cf;");
+
+    const py = generatePythonCode(caller, codegenSources, undefined, defs);
+    expect(py).toContain("def run_flow_outputless(");
+    expect(py).toContain("    return cf");
+  });
+
   it("emits transitive closure functions in dependency order with subflow defaults and caller overrides separate", () => {
     const inner = flowOf(
       [src("innerSrc"), paramFilter("innerF", "price", "floor"), out("innerOut")],
@@ -1084,11 +1143,15 @@ describe("saved-flow run/export API integration", () => {
     expect(exportBody.nodeId).toBe("rf");
   });
 
-  it("rejects a saved callee without an output node with the caller nodeId", async () => {
+  it("runs a saved callee without an output node and returns its last table node", async () => {
     const fileId = await uploadCsv(ORDERS_CSV);
     const calleeId = await saveFlow(
       "No output callee",
-      flowOf([src("cs", fileId)], [], [numParam("minPrice", 2.5)]),
+      flowOf(
+        [src("cs", fileId), paramFilter("cf", "price", "minPrice")],
+        [{ source: "cs", target: "cf" }],
+        [numParam("minPrice", 2.5)],
+      ),
     );
     const caller = callerFlow(
       { minPrice: { kind: "literal", value: 2.5 } },
@@ -1100,9 +1163,10 @@ describe("saved-flow run/export API integration", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ flow: caller }),
     });
-    expect(res.status).toBe(400);
-    const body = (await res.json()) as { error: string; nodeId?: string };
-    expect(body.nodeId).toBe("rf");
-    expect(body.error).toContain("no output node");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      preview: { rows: Array<Record<string, unknown>> };
+    };
+    expect(body.preview.rows.map((row) => row["order_id"])).toEqual([3, 4]);
   });
 });

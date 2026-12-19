@@ -198,6 +198,21 @@ describe("insert node execution", () => {
     expect(result.preview.rows).toHaveLength(2);
   });
 
+  it("with an output node, a full run still executes an insert branch not wired to the output", async () => {
+    const flow = flowOf(
+      [db(), ins(), out()],
+      [
+        { source: "db", target: "ins" },
+        { source: "db", target: "out" },
+      ],
+    );
+    const result = await runFlow(flow, stubSources());
+    expect(result.previewedNodeId).toBe("out");
+    expect(result.preview.rows).toHaveLength(2);
+    expect(insertCalls).toHaveLength(1);
+    expect(result.inserts).toEqual({ ins: { table: "public.orders", rows: 2 } });
+  });
+
   it("explicitly previewing the output node writes nothing", async () => {
     const result = await runFlow(sinkFlow(), stubSources(), { nodeId: "out" });
     expect(insertCalls).toHaveLength(0);

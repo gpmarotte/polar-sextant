@@ -25,7 +25,9 @@ import {
   filterValueParamName,
   forEachRowBindingParamNames,
   isLogicKind,
+  isSideEffectNodeKind,
   parameterValueMatchesType,
+  primaryTableOutputPort,
   renderSqlTemplate,
   resolveFilterValue,
   runFlowBindingParamNames,
@@ -478,6 +480,7 @@ async function buildFrames(
   targetNodeId: string,
   runMode: boolean,
   previewRowCap?: { nodeId: string; limit: number },
+  includeSideEffectRoots = false,
 ): Promise<BuiltFrames> {
   const frames = new Map<string, LazyFrame>();
   const scopedSignals = new Map<string, boolean>();
@@ -505,8 +508,18 @@ async function buildFrames(
   ): Promise<void> => {
     const { nodeById, incoming, topoOrder, parameters } = scope;
 
-    const ancestors = new Set<string>([scopeTargetNodeId]);
-    const stack = [scopeTargetNodeId];
+    // Full runs also build terminal side-effect sinks that aren't wired
+    // upstream of the target (e.g. an Output branch alongside a writeFile
+    // branch); their side effects are queued like any other sink.
+    const rootIds = [scopeTargetNodeId];
+    if (includeSideEffectRoots) {
+      for (const node of nodeById.values()) {
+        if (isSideEffectNodeKind(node.type)) rootIds.push(node.id);
+      }
+    }
+
+    const ancestors = new Set<string>(rootIds);
+    const stack = [...rootIds];
     while (stack.length > 0) {
       const id = stack.pop()!;
       for (const edge of incoming.get(id)!) {
@@ -518,10 +531,10 @@ async function buildFrames(
     }
 
     // Nodes whose frames the target actually needs: reachable from the
-    // target through data edges only (target included). Any other ancestor
+    // targets through data edges only (targets included). Any other ancestor
     // contributes only a dependency signal.
-    const dataAncestors = new Set<string>([scopeTargetNodeId]);
-    const dataStack = [scopeTargetNodeId];
+    const dataAncestors = new Set<string>(rootIds);
+    const dataStack = [...rootIds];
     while (dataStack.length > 0) {
       const id = dataStack.pop()!;
       const owner = nodeById.get(id)!;
@@ -779,19 +792,19 @@ async function buildFrames(
                 nodeId,
               );
             }
-            if (!callee.outputId) {
+            const calleeTargetId = callee.resultNodeId;
+            if (!calleeTargetId) {
               throw new FlowError(
                 400,
-                `Run Flow node "${nodeId}" references a flow without an output node.`,
+                `Run Flow node "${nodeId}" references a flow without a table result.`,
                 nodeId,
               );
             }
             const nestedPrefix = `${nodeKey}:`;
-            const calleeOutputNodeId = callee.outputId;
             try {
               await buildScope(
                 callee,
-                calleeOutputNodeId,
+                calleeTargetId,
                 nestedPrefix,
                 depth + 1,
                 [...ancestorGateKeys, nodeKey],
@@ -815,12 +828,7 @@ async function buildFrames(
                 nodeId,
               );
             }
-            const outputEdge = callee.edges.find(
-              (e) => e.target === calleeOutputNodeId && e.targetHandle === "main",
-            );
-            const calleeFrame = outputEdge
-              ? frames.get(`${nestedPrefix}${outputEdge.source}#${outputEdge.sourceHandle}`)
-              : undefined;
+            const calleeFrame = calleeResultFrame(callee, frames, nestedPrefix);
             if (!calleeFrame) {
               throw new FlowError(
                 422,
@@ -840,11 +848,11 @@ async function buildFrames(
                 nodeId,
               );
             }
-            const calleeOutputId = callee.outputId;
-            if (!calleeOutputId) {
+            const calleeTargetId = callee.resultNodeId;
+            if (!calleeTargetId) {
               throw new FlowError(
                 400,
-                `For Each Row node "${nodeId}" references a flow without an output node.`,
+                `For Each Row node "${nodeId}" references a flow without a table result.`,
                 nodeId,
               );
             }
@@ -857,14 +865,7 @@ async function buildFrames(
               validatedCallee: ValidatedFlow,
               keyPrefix: string,
             ): LazyFrame => {
-              const outputEdge = validatedCallee.edges.find(
-                (e) => e.target === calleeOutputId && e.targetHandle === "main",
-              );
-              const frame = outputEdge
-                ? frames.get(
-                    `${keyPrefix}${outputEdge.source}#${outputEdge.sourceHandle}`,
-                  )
-                : undefined;
+              const frame = calleeResultFrame(validatedCallee, frames, keyPrefix);
               if (!frame) {
                 throw new FlowError(
                   422,
@@ -988,7 +989,7 @@ async function buildFrames(
                     const rowValidated = validateFlow(callee.flow, sources, overrides);
                     await buildScope(
                       rowValidated,
-                      calleeOutputId,
+                      calleeTargetId,
                       rowPrefix,
                       depth + 1,
                       [...ancestorGateKeys, nodeKey],
@@ -1056,7 +1057,7 @@ async function buildFrames(
                   const probeValidated = validateFlow(callee.flow, sources);
                   await buildScope(
                     probeValidated,
-                    calleeOutputId,
+                    calleeTargetId,
                     probePrefix,
                     depth + 1,
                     [...ancestorGateKeys, nodeKey],
@@ -1310,6 +1311,36 @@ function frameForPreview(
 }
 
 /**
+ * Frame a validated callee flow returns as its table result: the `main`
+ * input of its explicit output node when present, otherwise the primary
+ * table output of its implicit result node (last table-producing node in
+ * topological order).
+ */
+function calleeResultFrame(
+  callee: ValidatedFlow,
+  frames: Map<string, LazyFrame>,
+  keyPrefix: string,
+): LazyFrame | undefined {
+  const resultNodeId = callee.resultNodeId;
+  if (!resultNodeId) return undefined;
+  if (callee.outputId) {
+    const outputEdge = callee.edges.find(
+      (edge) => edge.target === callee.outputId && edge.targetHandle === "main",
+    );
+    return outputEdge
+      ? frames.get(
+          `${keyPrefix}${outputEdge.source}#${outputEdge.sourceHandle}`,
+        )
+      : undefined;
+  }
+  const resultNode = callee.nodeById.get(resultNodeId);
+  const port = resultNode ? primaryTableOutputPort(resultNode.type) : undefined;
+  return port
+    ? frames.get(`${keyPrefix}${resultNodeId}#${port.id}`)
+    : undefined;
+}
+
+/**
  * Node a full run/export previews when no per-node preview is requested:
  * the first declared output, else the last data-producing node in topo
  * order (an insert previews its would-be frame), else the last node
@@ -1386,6 +1417,7 @@ export async function executeValidatedFlow(
     fullRun
       ? undefined
       : forEachRowPreviewRowLimit(validated, previewedNodeId, limit),
+    fullRun,
   );
   const previewedLf = frameForPreview(validated, frames, previewedNodeId);
 
