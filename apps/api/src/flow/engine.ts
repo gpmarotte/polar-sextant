@@ -39,7 +39,7 @@ import {
   readFrame,
 } from "../frames.js";
 import type { DbFieldInfo, Frame } from "../frames.js";
-import { FlowError } from "./errors.js";
+import { FlowError, nodeErrorLabel } from "./errors.js";
 import { validateFlow } from "./validate.js";
 import type { ValidatedFlow } from "./validate.js";
 
@@ -1135,7 +1135,7 @@ async function buildFrames(
         }
         if (dataAncestors.has(nodeId) || node.type === "if") {
           if (err instanceof FlowError) throw err;
-          throw new FlowError(422, `Node "${nodeId}" (${node.type}) failed: ${detail(err)}`, nodeId);
+          throw new FlowError(422, `${nodeErrorLabel(node)} failed: ${detail(err)}`, nodeId);
         }
         scopedSignals.set(nodeKey, false);
         if (depth === 0) rootSignals[nodeId] = false;
@@ -1300,9 +1300,10 @@ export async function executeValidatedFlow(
   try {
     collected = await previewedLf.limit(limit).collect();
   } catch (err) {
+    const previewedNode = validated.nodeById.get(previewedNodeId);
     throw new FlowError(
       422,
-      `Node "${previewedNodeId}" failed during execution: ${detail(err)}`,
+      `${previewedNode ? nodeErrorLabel(previewedNode) : `Node "${previewedNodeId}"`} failed during execution: ${detail(err)}`,
       previewedNodeId,
     );
   }
@@ -1449,6 +1450,11 @@ export async function collectFlowFrame(
   try {
     return await frameForPreview(validated, frames, targetId).collect();
   } catch (err) {
-    throw new FlowError(422, `Node "${targetId}" failed during execution: ${detail(err)}`, targetId);
+    const targetNode = validated.nodeById.get(targetId);
+    throw new FlowError(
+      422,
+      `${targetNode ? nodeErrorLabel(targetNode) : `Node "${targetId}"`} failed during execution: ${detail(err)}`,
+      targetId,
+    );
   }
 }

@@ -179,6 +179,35 @@ export async function fetchFiles(projectId: string): Promise<FileInfo[]> {
   return Array.isArray(body) ? (body as FileInfo[]) : [];
 }
 
+/** Download a stored upload's original bytes from a project's vault. */
+export async function downloadFileRequest(
+  projectId: string,
+  fileId: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(
+    `${projectBase(projectId)}/files/${encodeURIComponent(fileId)}/download`,
+  ).catch(() => null);
+  if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1];
+  const quoted = /filename="([^"]+)"/.exec(disposition)?.[1];
+  let filename = "file";
+  if (encoded) {
+    try {
+      filename = decodeURIComponent(encoded);
+    } catch {
+      filename = quoted ?? filename;
+    }
+  } else if (quoted) {
+    filename = quoted;
+  }
+  return { blob: await res.blob(), filename };
+}
+
 /** Delete a stored upload from a project's vault. */
 export async function deleteFileRequest(projectId: string, fileId: string): Promise<void> {
   const res = await fetch(

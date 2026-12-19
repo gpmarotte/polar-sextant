@@ -29,6 +29,8 @@ export interface GraphNodeData {
   [key: string]: unknown;
   kind: FlowNodeKind;
   flowData: Record<string, unknown>;
+  /** Optional user note shown on the card and reused in errors/code comments. */
+  description?: string;
   /** Output schema from the last run, when known. */
   schema?: ColumnSchema[];
   /** True when the last run failed at this node. */

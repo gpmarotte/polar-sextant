@@ -47,7 +47,10 @@ import type {
 } from "@polar-sextant/flow";
 import { extractSqlParameterRefs, normalizeFilterValue } from "@polar-sextant/flow";
 import { IconRefresh } from "@tabler/icons-react";
-import { InsertTableSchema } from "@polar-sextant/flow";
+import {
+  InsertTableSchema,
+  NODE_DESCRIPTION_MAX_LENGTH,
+} from "@polar-sextant/flow";
 import { fetchConnectionColumns, fetchConnectionTables } from "./api";
 import type { GraphNode } from "./flowGraph";
 import {
@@ -69,6 +72,8 @@ export interface NodeInspectorProps {
   /** Input columns with dtypes (drives which filter operators are offered). */
   inputSchema: ColumnSchema[];
   onApply: (nodeId: string, flowData: Record<string, unknown>) => void;
+  /** Update the node's optional short description. */
+  onDescriptionChange: (nodeId: string, description: string) => void;
   onPreview: (nodeId: string) => void;
   onDelete: (nodeId: string) => void;
   previewLoading: boolean;
@@ -3001,6 +3006,7 @@ export function NodeInspector({
   columnNames,
   inputSchema,
   onApply,
+  onDescriptionChange,
   onPreview,
   onDelete,
   previewLoading,
@@ -3022,6 +3028,17 @@ export function NodeInspector({
       <Text size="xs" c="dimmed">
         Changes apply immediately — press Ctrl+Z (Cmd+Z on macOS) to undo.
       </Text>
+      <TextInput
+        label="Description"
+        aria-label="Node description"
+        description="Optional note shown on the card and in code comments."
+        placeholder="Add a short note for this node…"
+        maxLength={NODE_DESCRIPTION_MAX_LENGTH}
+        value={node.data.description ?? ""}
+        onChange={(event) =>
+          onDescriptionChange(node.id, event.currentTarget.value)
+        }
+      />
 
       {kind === "source" && (
         <SourceFileForm initial={flowData as DataOf<"source">} uploads={uploads} onApply={apply} />

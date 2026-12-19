@@ -15,6 +15,7 @@ import {
 import { Dropzone } from "@mantine/dropzone";
 import {
   IconDatabase,
+  IconDownload,
   IconFileCode2,
   IconFileSpreadsheet,
   IconFileTypeCsv,
@@ -60,6 +61,7 @@ interface SourcesVaultProps {
   uploadError: string | null;
   onDropFiles: (files: File[]) => void;
   onRejectFile: () => void;
+  onDownloadFile: (fileId: string) => Promise<void>;
   onDeleteFile: (fileId: string) => Promise<void>;
   onCreateConnection: (input: DbConnectionInput) => Promise<void>;
   onUpdateConnection: (id: string, input: DbConnectionInput) => Promise<void>;
@@ -235,6 +237,7 @@ export function SourcesVault({
   uploadError,
   onDropFiles,
   onRejectFile,
+  onDownloadFile,
   onDeleteFile,
   onCreateConnection,
   onUpdateConnection,
@@ -329,15 +332,26 @@ export function SourcesVault({
                   </Text>
                 </Stack>
               </Group>
-              <ActionIcon
-                variant="subtle"
-                color="red"
-                title="Delete file"
-                aria-label={`Delete file ${u.fileName}`}
-                onClick={() => void handleDeleteFile(u.fileId)}
-              >
-                <IconTrash size={16} stroke={1.75} />
-              </ActionIcon>
+              <Group gap={2} wrap="nowrap">
+                <ActionIcon
+                  variant="subtle"
+                  color="gray"
+                  title="Download file"
+                  aria-label={`Download file ${u.fileName}`}
+                  onClick={() => void onDownloadFile(u.fileId)}
+                >
+                  <IconDownload size={16} stroke={1.75} />
+                </ActionIcon>
+                <ActionIcon
+                  variant="subtle"
+                  color="red"
+                  title="Delete file"
+                  aria-label={`Delete file ${u.fileName}`}
+                  onClick={() => void handleDeleteFile(u.fileId)}
+                >
+                  <IconTrash size={16} stroke={1.75} />
+                </ActionIcon>
+              </Group>
             </Group>
             );
           })}

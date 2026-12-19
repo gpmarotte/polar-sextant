@@ -48,6 +48,7 @@ import {
   getFilePreview,
   getStoredFile,
   listStoredFiles,
+  readStoredFileDownload,
   saveUpload,
 } from "./files.js";
 import {
@@ -230,6 +231,33 @@ export async function buildApp(): Promise<FastifyInstance> {
       request.query.limit,
     );
   });
+
+  const FILE_CONTENT_TYPES: Record<string, string> = {
+    csv: "text/csv",
+    json: "application/json",
+    ndjson: "application/x-ndjson",
+    parquet: "application/vnd.apache.parquet",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  };
+
+  app.get<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/files/:id/download",
+    async (request, reply) => {
+      await getProjectRecord(request.params.projectId);
+      const { fileName, format, buffer } = await readStoredFileDownload(
+        request.params.projectId,
+        request.params.id,
+      );
+      const fallback =
+        fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") ||
+        `file.${format}`;
+      const disposition = `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+      return reply
+        .header("Content-Type", FILE_CONTENT_TYPES[format] ?? "application/octet-stream")
+        .header("Content-Disposition", disposition)
+        .send(buffer);
+    },
+  );
 
   app.delete<{ Params: { projectId: string; id: string } }>(
     "/api/projects/:projectId/files/:id",

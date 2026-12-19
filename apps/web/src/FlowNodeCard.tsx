@@ -145,6 +145,7 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
       : "var(--mantine-color-gray-4)";
 
   const defs = PORTS[data.kind];
+  const description = data.description?.trim();
   const flowId = (data.flowData as { flowId?: string }).flowId ?? "";
   const flowNamesById =
     (data.kind === "runFlow" || data.kind === "forEachRow") && data.flowLabel
@@ -198,6 +199,18 @@ export function FlowNodeCard({ data, selected }: NodeProps<GraphNode>) {
           ? data.fileLabel
           : summarizeFlowData(data.kind, data.flowData, EMPTY_UPLOADS, undefined, flowNamesById)}
       </Text>
+      {description && (
+        <Text
+          size="xs"
+          c="dimmed"
+          mt={4}
+          lineClamp={2}
+          title={description}
+          style={{ fontStyle: "italic", wordBreak: "break-word" }}
+        >
+          {description}
+        </Text>
+      )}
       {data.schema && data.schema.length > 0 && (
         <Group gap={4} mt={4}>
           {data.schema.slice(0, 4).map((c) => (

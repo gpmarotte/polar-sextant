@@ -112,6 +112,7 @@ import {
   deleteFileRequest,
   deleteProjectRequest,
   deleteSavedFlow,
+  downloadFileRequest,
   exportFlowRequest,
   fetchConnections,
   fetchFiles,
@@ -332,8 +333,14 @@ function describeRunError(error: RunErrorState, nodes: GraphNode[]) {
       raw: error.message,
     };
   }
+  const failedNode = error.nodeId
+    ? nodes.find((n) => n.id === error.nodeId)
+    : undefined;
+  const description = failedNode?.data.description?.replace(/\s+/g, " ").trim();
   return {
-    title: error.nodeId ? `${nodeDisplayName(error.nodeId, nodes)} failed` : "Run failed",
+    title: error.nodeId
+      ? `${nodeDisplayName(error.nodeId, nodes)}${description ? ` ("${description}")` : ""} failed`
+      : "Run failed",
     next: error.nodeId
       ? nextStepForError(error.message)
       : nextStepForError(error.message).replace("Fix the highlighted node", "Fix the flow"),
@@ -472,6 +479,7 @@ function graphNodesFromFlow(
     data: {
       kind: node.type,
       flowData: node.data as Record<string, unknown>,
+      ...(node.description ? { description: node.description } : {}),
       ...(node.type === "source"
         ? { fileLabel: uploadsById.get(node.data.fileId)?.fileName ?? "missing upload" }
         : node.type === "dbQuery"
@@ -489,6 +497,18 @@ function graphEdgesFromFlow(flow: Flow): Edge[] {
     ...(edge.sourceHandle ? { sourceHandle: edge.sourceHandle } : {}),
     ...(edge.targetHandle ? { targetHandle: edge.targetHandle } : {}),
   }));
+}
+
+/** Strip cosmetic node descriptions so annotating a node doesn't stale run results. */
+function flowForRunKey(flow: Flow): Flow {
+  return {
+    ...flow,
+    nodes: flow.nodes.map((node) => {
+      if (node.description === undefined) return node;
+      const { description: _description, ...rest } = node;
+      return rest as FlowNode;
+    }),
+  };
 }
 
 function flowSnapshot(
@@ -861,7 +881,7 @@ export function App() {
   const currentRunKey = useMemo(
     () =>
       JSON.stringify({
-        flow: serializedFlow,
+        flow: flowForRunKey(serializedFlow),
         parameters: resolvedRunInputs.values,
       }),
     [serializedFlow, resolvedRunInputs.values],
@@ -1183,6 +1203,23 @@ export function App() {
     setRunError(null);
   }
 
+  function setNodeDescription(nodeId: string, description: string) {
+    pushHistory(`node:${nodeId}:description`);
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (n.id !== nodeId) return n;
+        if ((n.data.description ?? "") === description) return n;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            description: description.length > 0 ? description : undefined,
+          },
+        };
+      }),
+    );
+  }
+
   function applyNodeData(nodeId: string, flowData: Record<string, unknown>) {
     pushHistory(`node:${nodeId}`);
     setNodes((prev) =>
@@ -1367,11 +1404,15 @@ export function App() {
       version: 1,
       // Omitted when empty so legacy snapshots stay byte-identical.
       ...(parameters.length > 0 ? { parameters } : {}),
-      nodes: nodes.map((n) => ({
-        id: n.id,
-        type: n.data.kind,
-        data: n.data.flowData,
-      })) as Flow["nodes"],
+      nodes: nodes.map((n) => {
+        const description = n.data.description?.trim();
+        return {
+          id: n.id,
+          ...(description ? { description } : {}),
+          type: n.data.kind,
+          data: n.data.flowData,
+        };
+      }) as Flow["nodes"],
       edges: edges.map((e) => ({
         source: e.source,
         target: e.target,
@@ -1467,6 +1508,22 @@ export function App() {
       }
     }
     return { flows, nodeCount };
+  }
+
+  async function handleDownloadFile(fileId: string) {
+    if (!project) return;
+    const file = uploads.find((item) => item.fileId === fileId);
+    try {
+      const { blob, filename } = await downloadFileRequest(project.id, fileId);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename || file?.fileName || "file";
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : "Download failed");
+    }
   }
 
   async function handleDeleteFile(fileId: string) {
@@ -3137,6 +3194,7 @@ export function App() {
                   onRejectFile={() =>
                     setUploadError("File rejected: unsupported type or over the 50 MB limit.")
                   }
+                  onDownloadFile={handleDownloadFile}
                   onDeleteFile={handleDeleteFile}
                   onCreateConnection={async (input) => {
                     if (!project) throw new Error("No project loaded.");
@@ -3197,6 +3255,7 @@ export function App() {
               columnNames={inputColumnsFor(selectedNode.id)}
               inputSchema={inputSchemaFor(selectedNode.id)}
               onApply={applyNodeData}
+              onDescriptionChange={setNodeDescription}
               onPreview={(id) => void execute(id)}
               onDelete={deleteNode}
               previewLoading={running}

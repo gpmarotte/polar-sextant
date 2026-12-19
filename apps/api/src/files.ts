@@ -276,6 +276,19 @@ export async function getFileInfo(projectId: string, fileId: string) {
   };
 }
 
+/** Read a stored file's raw bytes plus display name/format for download. */
+export async function readStoredFileDownload(
+  projectId: string,
+  fileId: string,
+): Promise<{ fileName: string; format: FileFormat; buffer: Buffer }> {
+  const registry = await ensureProjectFiles(projectId);
+  const stored = registry.get(fileId);
+  if (!stored) throw new HttpError(404, `Unknown file: ${fileId}`);
+  const buffer = await readFile(stored.path).catch(() => null);
+  if (!buffer) throw new HttpError(404, `Stored file is missing: ${fileId}`);
+  return { fileName: stored.fileName, format: stored.format, buffer };
+}
+
 export async function getFilePreview(
   projectId: string,
   fileId: string,

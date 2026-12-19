@@ -89,6 +89,25 @@ describe("POST /api/flows/run (integration)", () => {
     expect(delAgain.status).toBe(404);
   });
 
+  it("downloads an uploaded file's original bytes and headers", async () => {
+    const form = new FormData();
+    form.append("file", new Blob([ORDERS_CSV], { type: "text/csv" }), "orders.csv");
+    const uploadRes = await fetch(`${projectPath}/files`, { method: "POST", body: form });
+    expect(uploadRes.status).toBe(201);
+    const uploaded = (await uploadRes.json()) as { fileId: string };
+
+    const res = await fetch(`${projectPath}/files/${uploaded.fileId}/download`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/csv");
+    expect(res.headers.get("content-disposition")).toContain('filename="orders.csv"');
+    expect(await res.text()).toBe(ORDERS_CSV);
+  });
+
+  it("returns 404 when downloading an unknown file", async () => {
+    const res = await fetch(`${projectPath}/files/nope/download`);
+    expect(res.status).toBe(404);
+  });
+
   it("returns 400 with nodeId for an unknown preview node", async () => {
     const res = await fetch(`${projectPath}/flows/run`, {
       method: "POST",

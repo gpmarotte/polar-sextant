@@ -622,7 +622,14 @@ export type DerivedColumn = z.infer<typeof DerivedColumnSchema>;
 const JoinHowSchema = z.enum(["inner", "left", "right", "full"]);
 export type JoinHow = z.infer<typeof JoinHowSchema>;
 
-const nodeBase = { id };
+/** Maximum length of a node's optional user description (after trimming). */
+export const NODE_DESCRIPTION_MAX_LENGTH = 280;
+
+const nodeBase = {
+  id,
+  /** Optional short user note shown on the node card, errors, and code comments. */
+  description: z.string().trim().max(NODE_DESCRIPTION_MAX_LENGTH).optional(),
+};
 
 /**
  * A `source` node references an uploaded file (`fileId`). A `dbQuery` node

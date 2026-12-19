@@ -53,6 +53,11 @@ function sourceMap(sources: CodegenSources | undefined): Map<string, CodegenSour
   return sources instanceof Map ? new Map(sources) : new Map(Object.entries(sources));
 }
 
+/** Single-line node description for generated comments (empty when unset/blank). */
+function nodeDescriptionText(description: string | undefined): string {
+  return (description ?? "").replace(/\s+/g, " ").trim();
+}
+
 function formatFromLabel(label: string, fallback: FileFormat): FileFormat {
   if (label.endsWith(".xlsx")) return "xlsx";
   if (label.endsWith(".parquet")) return "parquet";
@@ -874,6 +879,8 @@ function tsFlowBody(
       ? portVar(names, rightEdge.source, rightEdge.sourceHandle)
       : null;
     body.push(`// ${node.id} (${node.type})`);
+    const description = nodeDescriptionText(node.description);
+    if (description) body.push(`// description: ${description}`);
     for (const dep of voidDependencies(flow, nodeId)) body.push(`// depends on: ${dep}`);
     let sideEffectBlock: string[] = [];
     switch (node.type) {
@@ -1374,6 +1381,8 @@ function pyFlowBody(
       ? portVar(names, rightEdge.source, rightEdge.sourceHandle)
       : null;
     body.push(`# ${node.id} (${node.type})`);
+    const description = nodeDescriptionText(node.description);
+    if (description) body.push(`# description: ${description}`);
     for (const dep of voidDependencies(flow, nodeId)) body.push(`# depends on: ${dep}`);
     let sideEffectBlock: string[] = [];
     switch (node.type) {
