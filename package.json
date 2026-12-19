@@ -1,6 +1,6 @@
 {
   "name": "polar-sextant",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "A Web-UI for Pola.rs data flows",
   "license": "ISC",
   "private": true,
