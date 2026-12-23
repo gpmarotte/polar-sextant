@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ActionIcon,
+  Autocomplete,
   Badge,
   Button,
   Modal,
@@ -55,6 +56,7 @@ const theme = createTheme({
     Button: Button.extend({ defaultProps: { size: "xs", radius: "sm" } }),
     TextInput: TextInput.extend({ defaultProps: { size: "xs" } }),
     Select: Select.extend({ defaultProps: { size: "xs" } }),
+    Autocomplete: Autocomplete.extend({ defaultProps: { size: "xs" } }),
     NumberInput: NumberInput.extend({ defaultProps: { size: "xs" } }),
     MultiSelect: MultiSelect.extend({ defaultProps: { size: "xs" } }),
     SegmentedControl: SegmentedControl.extend({ defaultProps: { size: "xs" } }),

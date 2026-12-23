@@ -3115,7 +3115,7 @@ export function App() {
                   style={{ flexShrink: 0 }}
                 />
                 <ScrollArea style={{ flex: 1, minHeight: 0 }} offsetScrollbars>
-                  <div style={{ paddingRight: 14, paddingBottom: "var(--mantine-spacing-xs)" }}>
+                  <div style={{ paddingBottom: "var(--mantine-spacing-xs)" }}>
                     {visiblePaletteCategories.length === 0 ? (
                       <Text size="sm" c="dimmed">
                         No nodes match “{paletteQuery.trim()}”.
