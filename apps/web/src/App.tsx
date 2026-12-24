@@ -82,6 +82,7 @@ import {
   IconLogicNot,
   IconLogicOr,
   IconLogicXor,
+  IconMail,
   IconPencil,
   IconPlayerPlayFilled,
   IconRepeat,
@@ -132,6 +133,7 @@ import {
 } from "./api";
 import type { RunError } from "./api";
 import { CodePanel } from "./CodePanel";
+import { CONTACT_MAILTO } from "./CompanyCredit";
 import { FlowPickerDialog } from "./FlowPickerDialog";
 import { ParametersPanel } from "./ParametersPanel";
 import { RunInputsPanel } from "./RunInputsPanel";
@@ -153,6 +155,11 @@ import {
   nodeDisplayName,
   summarizeFlowData,
 } from "./flowGraph";
+
+/** Keeps text aligned under icon menu items when an item has no icon of its own. */
+const MENU_ICON_SPACER = (
+  <span aria-hidden="true" style={{ display: "block", width: 14, height: 14 }} />
+);
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
@@ -2809,7 +2816,12 @@ export function App() {
               >
                 Rename project…
               </Menu.Item>
-              <Menu.Item onClick={() => void closeProject()}>Close project</Menu.Item>
+              <Menu.Item
+                leftSection={MENU_ICON_SPACER}
+                onClick={() => void closeProject()}
+              >
+                Close project
+              </Menu.Item>
               <Menu.Divider />
               <Menu.Item
                 leftSection={<IconSettings size={14} stroke={1.75} />}
@@ -2817,9 +2829,17 @@ export function App() {
               >
                 Settings…
               </Menu.Item>
+              <Menu.Item
+                component="a"
+                href={CONTACT_MAILTO}
+                leftSection={<IconMail size={14} stroke={1.75} />}
+              >
+                Contact support
+              </Menu.Item>
               <Menu.Divider />
               <Menu.Item
                 color="red"
+                leftSection={MENU_ICON_SPACER}
                 onClick={() => void removeProject(project.id)}
               >
                 Delete project…
@@ -2855,6 +2875,7 @@ export function App() {
                 Save flow
               </Menu.Item>
               <Menu.Item
+                leftSection={MENU_ICON_SPACER}
                 onClick={() => {
                   if (activeTabKey) void closeFlowTab(activeTabKey);
                 }}
@@ -2869,6 +2890,7 @@ export function App() {
                 Run flow
               </Menu.Item>
               <Menu.Item
+                leftSection={MENU_ICON_SPACER}
                 disabled={!selectedNode}
                 onClick={() => {
                   if (selectedNode) void execute(selectedNode.id);
@@ -2885,6 +2907,7 @@ export function App() {
               </Menu.Item>
               <Menu.Item
                 color="red"
+                leftSection={MENU_ICON_SPACER}
                 disabled={savedId === null}
                 onClick={() => {
                   if (savedId) void deleteFlowById(savedId);

@@ -73,6 +73,13 @@ select:focus-visible,
   outline-offset: 1px;
 }
 
+/* Galo Labs wordmark: Anta is the company brand face (loaded in index.html). */
+.galo-labs-wordmark {
+  font-family: "Anta", sans-serif;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+}
+
 /* Slim scrollbars to match the compact density. */
 *::-webkit-scrollbar {
   width: 8px;

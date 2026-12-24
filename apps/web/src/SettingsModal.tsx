@@ -1,4 +1,5 @@
 import {
+  Divider,
   Group,
   Modal,
   NumberInput,
@@ -8,6 +9,7 @@ import {
   useMantineColorScheme,
 } from "@mantine/core";
 import { MAX_PREVIEW_ROWS } from "@polar-sextant/flow";
+import { ContactLink, GaloLabsWordmark } from "./CompanyCredit";
 
 /**
  * App settings dialog, opened from the header Settings button.
@@ -91,6 +93,21 @@ export function SettingsModal({
             clampBehavior="strict"
             w={132}
           />
+        </Stack>
+        <Divider />
+        <Stack gap={6}>
+          <Text size="sm" fw={600}>
+            About
+          </Text>
+          <Group justify="space-between" wrap="nowrap">
+            <Group gap="sm" wrap="nowrap">
+              <GaloLabsWordmark logoSize={28} />
+              <Text size="xs" c="dimmed">
+                Polar Sextant
+              </Text>
+            </Group>
+            <ContactLink />
+          </Group>
         </Stack>
       </Stack>
     </Modal>

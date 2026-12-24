@@ -13,6 +13,7 @@ import {
 import { IconFolderPlus, IconSearch, IconTrash } from "@tabler/icons-react";
 import { useState } from "react";
 import type { Project } from "@polar-sextant/flow";
+import { ContactLink, GaloLabsWordmark } from "./CompanyCredit";
 
 function formatTimestamp(iso: string): string {
   return new Date(iso).toLocaleString();
@@ -166,6 +167,15 @@ export function ProjectPickerDialog({
             )}
           </Stack>
         </ScrollArea.Autosize>
+        <Group
+          justify="space-between"
+          wrap="nowrap"
+          pt="xs"
+          style={{ borderTop: "1px solid var(--mantine-color-default-border)" }}
+        >
+          <GaloLabsWordmark logoSize={22} />
+          <ContactLink />
+        </Group>
       </Stack>
     </Modal>
   );

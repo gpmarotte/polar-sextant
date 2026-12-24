@@ -243,8 +243,15 @@ export function ResultPreview({
   // Grid -> cards horizontal scroll sync: mirror the table viewport's x
   // offset onto the facet cards strip above it. Memoized so the prop object
   // keeps its identity across facet-slice commits.
+  // Scrollbar tuning: DataGrid hardcodes ScrollArea `scrollbarSize: 4` and
+  // ScrollArea defaults to hover-only bars (and the inner padding leaves a
+  // ~2.4px thumb) — too thin/hidden to be usable. `scrollAreaProps` is spread
+  // after DataGrid's defaults, so these override them.
   const gridScrollAreaProps = useMemo(
     () => ({
+      scrollbarSize: 10,
+      type: "auto" as const,
+      scrollHideDelay: 1500,
       onScrollPositionChange: ({ x }: { x: number }) => {
         if (cardsRef.current) cardsRef.current.scrollLeft = x;
       },
