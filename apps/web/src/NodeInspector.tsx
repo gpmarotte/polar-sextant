@@ -56,7 +56,14 @@ import {
   sanitizeWriteFileName,
   writeFileNameWithExtension,
 } from "@polar-sextant/flow";
-import { IconRefresh } from "@tabler/icons-react";
+import {
+  IconCheck,
+  IconChevronRight,
+  IconEye,
+  IconRefresh,
+  IconSchema,
+  IconTable,
+} from "@tabler/icons-react";
 import {
   InsertTableSchema,
   NODE_DESCRIPTION_MAX_LENGTH,
@@ -2106,6 +2113,78 @@ function parseDbObjectValue(
   };
 }
 
+function dbObjectTreeNodeIcon(value: string) {
+  if (value.startsWith("dbschema:")) return IconSchema;
+  if (value.startsWith("dbtype:")) {
+    return value.endsWith(":view") ? IconEye : IconTable;
+  }
+  return parseDbObjectValue(value)?.objectType === "view" ? IconEye : IconTable;
+}
+
+function renderDbObjectTreeNode({
+  node,
+  expanded,
+  hasChildren,
+  selected,
+  expand,
+}: {
+  node: TreeNodeData;
+  expanded: boolean;
+  hasChildren: boolean;
+  selected: boolean;
+  expand: (event?: React.MouseEvent) => void;
+}) {
+  const Icon = dbObjectTreeNodeIcon(node.value);
+  return (
+    <span
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 6,
+        flex: 1,
+        minWidth: 0,
+      }}
+    >
+      {hasChildren && (
+        <span
+          role="button"
+          tabIndex={-1}
+          aria-label={expanded ? "Collapse" : "Expand"}
+          onClick={expand}
+          onMouseDown={(event) => event.preventDefault()}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            flexShrink: 0,
+            opacity: 0.75,
+            transform: expanded ? "rotate(90deg)" : undefined,
+            transition: "transform 100ms ease",
+          }}
+        >
+          <IconChevronRight size={14} stroke={1.75} />
+        </span>
+      )}
+      <Icon size={16} stroke={1.75} style={{ flexShrink: 0, opacity: 0.75 }} />
+      <span
+        style={{
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {node.label}
+      </span>
+      {selected && !hasChildren && (
+        <IconCheck
+          size={14}
+          stroke={1.75}
+          style={{ flexShrink: 0, marginInlineStart: "auto" }}
+        />
+      )}
+    </span>
+  );
+}
+
 function buildDbObjectTree(objects: DbObjectInfo[]): TreeNodeData[] {
   const schemas = new Map<string, { tables: string[]; views: string[] }>();
   for (const object of objects) {
@@ -2247,6 +2326,7 @@ function DbTableForm({
         }
         data={treeData}
         value={selectedValue}
+        renderNode={renderDbObjectTreeNode}
         onChange={(v) => {
           const parsed = v ? parseDbObjectValue(v) : null;
           if (parsed) setDraft((prev) => ({ ...prev, ...parsed }));
