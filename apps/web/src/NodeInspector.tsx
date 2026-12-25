@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import {
   ActionIcon,
@@ -17,7 +17,9 @@ import {
   Text,
   Textarea,
   TextInput,
+  TreeSelect,
 } from "@mantine/core";
+import type { TreeNodeData } from "@mantine/core";
 import type {
   AggFn,
   BinaryOp,
@@ -27,6 +29,8 @@ import type {
   ColumnFilterOp,
   ColumnSchema,
   DbConnectionInfo,
+  DbObjectInfo,
+  DbObjectType,
   DerivedColumn,
   ExportFormat,
   FilterCondition,
@@ -57,7 +61,11 @@ import {
   InsertTableSchema,
   NODE_DESCRIPTION_MAX_LENGTH,
 } from "@polar-sextant/flow";
-import { fetchConnectionColumns, fetchConnectionTables } from "./api";
+import {
+  fetchConnectionColumns,
+  fetchConnectionObjects,
+  fetchConnectionTables,
+} from "./api";
 import type { GraphNode } from "./flowGraph";
 import {
   KIND_META,
@@ -75,6 +83,8 @@ export interface NodeInspectorProps {
   parameters: FlowParameter[];
   /** Column names available at this node's input (for pickers). */
   columnNames: string[];
+  /** Column names available at a join node's right input (for key mapping). */
+  rightColumnNames?: string[];
   /** Input columns with dtypes (drives which filter operators are offered). */
   inputSchema: ColumnSchema[];
   onApply: (nodeId: string, flowData: Record<string, unknown>) => void;
@@ -1621,30 +1631,122 @@ function UnpivotForm({
 function JoinForm({
   initial,
   columnNames,
+  rightColumnNames,
   onApply,
 }: {
   initial: DataOf<"join">;
   columnNames: string[];
+  rightColumnNames: string[];
   onApply: (data: Record<string, unknown>) => void;
 }) {
-  const [draft, setDraft] = useAutoAppliedState<{ on: string[]; how: JoinHow }>(
-    { on: initial.on ?? [], how: initial.how ?? "left" },
-    (next) => ({ on: next.on, how: next.how }),
+  type KeyPair = { left: string; right: string };
+  const [draft, setDraft] = useAutoAppliedState<{
+    on: string[];
+    pairs: KeyPair[];
+    how: JoinHow;
+  }>(
+    {
+      on: initial.on ?? [],
+      pairs: (initial.leftOn ?? []).map((left, i) => ({
+        left,
+        right: initial.rightOn?.[i] ?? "",
+      })),
+      how: initial.how ?? "left",
+    },
+    (next) => {
+      // Only complete pairs are committed; a half-filled row stays local
+      // until both sides have a column name.
+      const complete = next.pairs.filter((pair) => pair.left && pair.right);
+      const data: Record<string, unknown> = { on: next.on, how: next.how };
+      if (complete.length > 0) {
+        data.leftOn = complete.map((pair) => pair.left);
+        data.rightOn = complete.map((pair) => pair.right);
+      }
+      return data;
+    },
     onApply,
   );
-  const { on, how } = draft;
+  const { on, pairs, how } = draft;
   const patch = (next: Partial<typeof draft>) =>
     setDraft((prev) => ({ ...prev, ...next }));
+  const patchPair = (index: number, next: Partial<KeyPair>) =>
+    patch({
+      pairs: pairs.map((pair, i) => (i === index ? { ...pair, ...next } : pair)),
+    });
+  // Keep currently selected columns in the option lists when the connected
+  // schema is unavailable (e.g. before a preview) so existing pairs still show.
+  const leftOptions = [
+    ...new Set([...columnNames, ...pairs.map((pair) => pair.left).filter(Boolean)]),
+  ];
+  const rightOptions = [
+    ...new Set([...rightColumnNames, ...pairs.map((pair) => pair.right).filter(Boolean)]),
+  ];
   return (
     <Stack gap="sm">
       <MultiSelect
-        label="Join keys (same name both sides)"
+        label="Join keys (same name on both sides)"
         placeholder="Pick key columns"
         searchable
         data={columnNames}
         value={on}
         onChange={(v) => patch({ on: v })}
       />
+      <Stack gap="xs">
+        <Text size="xs" fw={600}>
+          Different column names
+        </Text>
+        {pairs.map((pair, i) => (
+          <Group key={i} gap="xs" wrap="nowrap" align="flex-end">
+            <Select
+              style={{ flex: 1 }}
+              label={i === 0 ? "Main column" : undefined}
+              aria-label={`Main key column ${i + 1}`}
+              placeholder="Select column"
+              searchable
+              clearable
+              data={leftOptions}
+              value={pair.left || null}
+              onChange={(v) => patchPair(i, { left: v ?? "" })}
+              nothingFoundMessage={
+                columnNames.length === 0 ? "Connect or preview main input" : "No columns"
+              }
+            />
+            <Select
+              style={{ flex: 1 }}
+              label={i === 0 ? "Right column" : undefined}
+              aria-label={`Right key column ${i + 1}`}
+              placeholder="Select column"
+              searchable
+              clearable
+              data={rightOptions}
+              value={pair.right || null}
+              onChange={(v) => patchPair(i, { right: v ?? "" })}
+              nothingFoundMessage={
+                rightColumnNames.length === 0 ? "Connect or preview right input" : "No columns"
+              }
+            />
+            <RemoveButton
+              label={`Remove key pair ${i + 1}`}
+              onClick={() => patch({ pairs: pairs.filter((_, j) => j !== i) })}
+            />
+          </Group>
+        ))}
+        <Button
+          variant="light"
+          size="xs"
+          onClick={() =>
+            patch({
+              pairs: [...pairs, { left: "", right: "" }],
+            })
+          }
+        >
+          + Add key pair
+        </Button>
+        <Text size="xs" c="dimmed">
+          Pair a main-input column with a differently named right-input column. Pairs can be
+          combined with same-name keys above.
+        </Text>
+      </Stack>
       <Select
         label="Join type"
         data={[
@@ -1658,6 +1760,9 @@ function JoinForm({
       />
       <Text size="xs" c="dimmed">
         Main input: left handle. Right input: bottom handle of the join node.
+        {columnNames.length === 0 || rightColumnNames.length === 0
+          ? " Connect the inputs and preview upstream Source Query nodes to populate column lists."
+          : ""}
       </Text>
     </Stack>
   );
@@ -1977,6 +2082,218 @@ function DbQueryForm({
             setDraft((prev) => ({ ...prev, query: next })), name)
         }
       />
+    </Stack>
+  );
+}
+
+function dbObjectValue(object: {
+  objectType: DbObjectType;
+  schema: string;
+  name: string;
+}): string {
+  return `dbobj:${object.objectType}:${object.schema}:${object.name}`;
+}
+
+function parseDbObjectValue(
+  value: string,
+): { objectType: DbObjectType; schema: string; name: string } | null {
+  const match = /^dbobj:(table|view):([^:]+):([^:]+)$/.exec(value);
+  if (!match) return null;
+  return {
+    objectType: match[1] as DbObjectType,
+    schema: match[2]!,
+    name: match[3]!,
+  };
+}
+
+function buildDbObjectTree(objects: DbObjectInfo[]): TreeNodeData[] {
+  const schemas = new Map<string, { tables: string[]; views: string[] }>();
+  for (const object of objects) {
+    let group = schemas.get(object.schema);
+    if (!group) {
+      group = { tables: [], views: [] };
+      schemas.set(object.schema, group);
+    }
+    (object.objectType === "view" ? group.views : group.tables).push(object.name);
+  }
+  return [...schemas.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([schema, group]) => {
+      const children: TreeNodeData[] = [];
+      for (const [objectType, names] of [
+        ["table", group.tables],
+        ["view", group.views],
+      ] as const) {
+        if (names.length === 0) continue;
+        children.push({
+          value: `dbtype:${schema}:${objectType}`,
+          label: objectType === "table" ? "Table" : "View",
+          children: [...names].sort((a, b) => a.localeCompare(b)).map((name) => ({
+            value: dbObjectValue({ objectType, schema, name }),
+            label: name,
+          })),
+        });
+      }
+      return { value: `dbschema:${schema}`, label: schema, children };
+    });
+}
+
+function DbTableForm({
+  projectId,
+  initial,
+  connections,
+  onApply,
+}: {
+  projectId: string;
+  initial: DataOf<"dbTable">;
+  connections: DbConnectionInfo[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [draft, setDraft] = useAutoAppliedState<{
+    connectionId: string;
+    schema: string;
+    name: string;
+    objectType: DbObjectType;
+  }>(
+    {
+      connectionId: initial.connectionId,
+      schema: initial.schema,
+      name: initial.name,
+      objectType: initial.objectType,
+    },
+    (next) => ({
+      connectionId: next.connectionId,
+      schema: next.schema,
+      name: next.name,
+      objectType: next.objectType,
+    }),
+    onApply,
+  );
+  const selectedConnectionId = draft.connectionId;
+  const connectionKnown = connections.some((c) => c.id === selectedConnectionId);
+  const [objects, setObjects] = useState<DbObjectInfo[] | null>(null);
+  const [objectsLoading, setObjectsLoading] = useState(false);
+  const [objectsError, setObjectsError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  useEffect(() => {
+    if (!selectedConnectionId || !connections.some((c) => c.id === selectedConnectionId)) {
+      setObjects(null);
+      setObjectsError(null);
+      setObjectsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setObjects(null);
+    setObjectsLoading(true);
+    setObjectsError(null);
+    fetchConnectionObjects(projectId, selectedConnectionId)
+      .then((next) => {
+        if (!cancelled) setObjects(next);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setObjects(null);
+          setObjectsError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setObjectsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, selectedConnectionId, retryNonce, connections]);
+  const treeData = useMemo(() => buildDbObjectTree(objects ?? []), [objects]);
+  if (connections.length === 0) {
+    return (
+      <Text size="sm">
+        Add a database connection in the Sources tab first.
+      </Text>
+    );
+  }
+  const selectedValue = objects?.some(
+    (object) =>
+      object.schema === draft.schema &&
+      object.name === draft.name &&
+      object.objectType === draft.objectType,
+  )
+    ? dbObjectValue(draft)
+    : null;
+  return (
+    <Stack gap="sm">
+      <Select
+        label="Connection"
+        placeholder="Pick a connection"
+        data={connections.map((c) => ({
+          value: c.id,
+          label: `${c.name} · ${connectionKindLabel(c.kind)} (${connectionDetail(c)})`,
+        }))}
+        value={connectionKnown ? selectedConnectionId : null}
+        onChange={(v) => {
+          if (v) setDraft((prev) => ({ ...prev, connectionId: v }));
+        }}
+      />
+      <TreeSelect
+        label="Table or view"
+        description="Pick a schema, then Table or View, then the object name. Reads its full contents (SELECT *)."
+        placeholder={
+          objectsLoading
+            ? "Loading tables and views…"
+            : connectionKnown
+              ? objects && objects.length > 0
+                ? "Pick schema → Table/View → name"
+                : "No tables or views found"
+              : "Pick a connection first"
+        }
+        data={treeData}
+        value={selectedValue}
+        onChange={(v) => {
+          const parsed = v ? parseDbObjectValue(v) : null;
+          if (parsed) setDraft((prev) => ({ ...prev, ...parsed }));
+        }}
+        searchable
+        allowDeselect={false}
+        expandOnClick
+        defaultExpandAll
+        maxDropdownHeight={320}
+        disabled={!connectionKnown || objectsLoading || !objects || objects.length === 0}
+        nothingFoundMessage={
+          objectsLoading
+            ? "Loading tables and views…"
+            : objectsError
+              ? "Could not load tables and views"
+              : "No tables or views"
+        }
+        error={
+          objectsError ? (
+            <span title={objectsError}>Could not load tables and views.</span>
+          ) : undefined
+        }
+        rightSection={
+          objectsLoading ? (
+            <Loader size="xs" />
+          ) : connectionKnown ? (
+            <ActionIcon
+              variant="transparent"
+              aria-label="Refresh tables and views"
+              title="Refresh tables and views"
+              onClick={() => setRetryNonce((n) => n + 1)}
+            >
+              <IconRefresh size={16} />
+            </ActionIcon>
+          ) : undefined
+        }
+        rightSectionPointerEvents={objectsLoading ? "none" : "auto"}
+      />
+      {draft.schema && draft.name && (
+        <Text size="xs" c="dimmed">
+          Reading {draft.objectType === "view" ? "view" : "table"}{" "}
+          <b>
+            {draft.schema}.{draft.name}
+          </b>{" "}
+          — full contents (SELECT *).
+        </Text>
+      )}
     </Stack>
   );
 }
@@ -3158,6 +3475,7 @@ export function NodeInspector({
   connections,
   parameters,
   columnNames,
+  rightColumnNames = [],
   inputSchema,
   onApply,
   onDescriptionChange,
@@ -3209,6 +3527,14 @@ export function NodeInspector({
           initial={flowData as DataOf<"dbQuery">}
           connections={connections}
           parameters={parameters}
+          onApply={apply}
+        />
+      )}
+      {kind === "dbTable" && (
+        <DbTableForm
+          projectId={projectId}
+          initial={flowData as DataOf<"dbTable">}
+          connections={connections}
           onApply={apply}
         />
       )}
@@ -3318,7 +3644,12 @@ export function NodeInspector({
         />
       )}
       {kind === "join" && (
-        <JoinForm initial={flowData as DataOf<"join">} columnNames={columnNames} onApply={apply} />
+        <JoinForm
+          initial={flowData as DataOf<"join">}
+          columnNames={columnNames}
+          rightColumnNames={rightColumnNames}
+          onApply={apply}
+        />
       )}
       {kind === "limit" && <LimitForm initial={flowData as DataOf<"limit">} onApply={apply} />}
       {kind === "runFlow" && (

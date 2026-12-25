@@ -26,6 +26,12 @@ const CUSTOMERS_CSV = `customer_id,name
 12,Carol
 `;
 
+const CUSTOMER_KEYS_CSV = `cid,name
+10,Alice
+11,Bob
+12,Carol
+`;
+
 let dir: string;
 let sources: FlowSources;
 
@@ -33,12 +39,15 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "polar-sextant-test-"));
   const ordersPath = join(dir, "orders.csv");
   const customersPath = join(dir, "customers.csv");
+  const customerKeysPath = join(dir, "customer_keys.csv");
   await writeFile(ordersPath, ORDERS_CSV);
   await writeFile(customersPath, CUSTOMERS_CSV);
+  await writeFile(customerKeysPath, CUSTOMER_KEYS_CSV);
 
   const files = new Map<string, { path: string; format: "csv" }>([
     ["orders", { path: ordersPath, format: "csv" }],
     ["customers", { path: customersPath, format: "csv" }],
+    ["customer_keys", { path: customerKeysPath, format: "csv" }],
   ]);
   sources = {
     resolveFile: (fileId) => {
@@ -160,6 +169,47 @@ describe("validateFlow", () => {
     expect(() => validateFlow(flow, sources)).toThrowError(
       expect.objectContaining({ status: 400, nodeId: "j" }),
     );
+  });
+
+  it("rejects a join with mismatched leftOn/rightOn lengths", () => {
+    const join: FlowNode = {
+      id: "j",
+      type: "join",
+      data: { on: [], leftOn: ["customer_id"], rightOn: ["cid", "name"], how: "left" },
+    };
+    const flow = flowOf(
+      [src("o", "orders"), src("c", "customer_keys"), join, out()],
+      [
+        { source: "o", target: "j" },
+        { source: "c", target: "j", targetHandle: "right" },
+        { source: "j", target: "out" },
+      ],
+    );
+    expect(() => validateFlow(flow, sources)).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "j" }),
+    );
+  });
+
+  it("rejects duplicate join keys across on and leftOn/rightOn", () => {
+    const join: FlowNode = {
+      id: "j",
+      type: "join",
+      data: {
+        on: ["customer_id"],
+        leftOn: ["customer_id"],
+        rightOn: ["cid"],
+        how: "left",
+      },
+    };
+    const flow = flowOf(
+      [src("o", "orders"), src("c", "customer_keys"), join, out()],
+      [
+        { source: "o", target: "j" },
+        { source: "c", target: "j", targetHandle: "right" },
+        { source: "j", target: "out" },
+      ],
+    );
+    expect(() => validateFlow(flow, sources)).toThrowError(/repeats main-side join key/);
   });
 
   it("rejects unknown source files", () => {
@@ -407,6 +457,136 @@ describe("runFlow", () => {
       { order_id: 2, name: "Bob" },
       { order_id: 3, name: "Alice" },
       { order_id: 4, name: "Carol" },
+    ]);
+  });
+
+  it("runs a left join on differently named columns", async () => {
+    const flow = flowOf(
+      [
+        src("orders", "orders"),
+        src("customerKeys", "customer_keys"),
+        {
+          id: "j",
+          type: "join",
+          data: {
+            on: [],
+            leftOn: ["customer_id"],
+            rightOn: ["cid"],
+            how: "left",
+          },
+        },
+        {
+          id: "sel",
+          type: "select",
+          data: {
+            columns: [
+              { name: "order_id" },
+              { name: "customer_id" },
+              { name: "cid" },
+              { name: "name" },
+            ],
+          },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "order_id", descending: false }] } },
+        out(),
+      ],
+      [
+        { source: "orders", target: "j" },
+        { source: "customerKeys", target: "j", targetHandle: "right" },
+        ...edges(["j", "sel"], ["sel", "sort"], ["sort", "out"]),
+      ],
+    );
+
+    const result = await runFlow(flow, sources);
+    expect(result.preview.rows).toEqual([
+      { order_id: 1, customer_id: 10, cid: 10, name: "Alice" },
+      { order_id: 2, customer_id: 11, cid: 11, name: "Bob" },
+      { order_id: 3, customer_id: 10, cid: 10, name: "Alice" },
+      { order_id: 4, customer_id: 12, cid: 12, name: "Carol" },
+    ]);
+  });
+
+  it("runs a right join on differently named columns (frames and keys swapped)", async () => {
+    const flow = flowOf(
+      [
+        src("orders", "orders"),
+        src("customerKeys", "customer_keys"),
+        {
+          id: "j",
+          type: "join",
+          data: {
+            on: [],
+            leftOn: ["customer_id"],
+            rightOn: ["cid"],
+            how: "right",
+          },
+        },
+        {
+          id: "sel",
+          type: "select",
+          data: {
+            columns: [
+              { name: "cid" },
+              { name: "customer_id" },
+              { name: "order_id" },
+            ],
+          },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "order_id", descending: false }] } },
+        out(),
+      ],
+      [
+        { source: "orders", target: "j" },
+        { source: "customerKeys", target: "j", targetHandle: "right" },
+        ...edges(["j", "sel"], ["sel", "sort"], ["sort", "out"]),
+      ],
+    );
+
+    const result = await runFlow(flow, sources);
+    expect(result.preview.rows).toEqual([
+      { cid: 10, customer_id: 10, order_id: 1 },
+      { cid: 11, customer_id: 11, order_id: 2 },
+      { cid: 10, customer_id: 10, order_id: 3 },
+      { cid: 12, customer_id: 12, order_id: 4 },
+    ]);
+  });
+
+  it("coalesces same-name keys in a paired join (no temp column leaks)", async () => {
+    const flow = flowOf(
+      [
+        src("orders", "orders"),
+        src("customers", "customers"),
+        {
+          id: "j",
+          type: "join",
+          data: {
+            on: [],
+            leftOn: ["customer_id"],
+            rightOn: ["customer_id"],
+            how: "left",
+          },
+        },
+        {
+          id: "sel",
+          type: "select",
+          data: { columns: [{ name: "customer_id" }, { name: "name" }] },
+        },
+        { id: "sort", type: "sort", data: { by: [{ column: "customer_id", descending: false }] } },
+        out(),
+      ],
+      [
+        { source: "orders", target: "j" },
+        { source: "customers", target: "j", targetHandle: "right" },
+        ...edges(["j", "sel"], ["sel", "sort"], ["sort", "out"]),
+      ],
+    );
+
+    const result = await runFlow(flow, sources);
+    expect(result.preview.rows).toEqual([
+      { customer_id: 10, name: "Alice" },
+      { customer_id: 10, name: "Alice" },
+      { customer_id: 11, name: "Bob" },
+      { customer_id: 12, name: "Carol" },
     ]);
   });
 

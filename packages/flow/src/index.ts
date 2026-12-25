@@ -5,7 +5,7 @@
  * so the graph editor and the executor always agree on the contract.
  *
  * MVP node catalog: source (file) / excelSource (spreadsheet) / dbQuery
- * (database query) / filter /
+ * (database query) / dbTable (table/view source) / filter /
  * select / withColumn / sort / groupBy / join / union / split / if / and /
  * or / xor / not / limit / runFlow (call a saved flow) / forEachRow (call a
  * saved flow once per input row) / insert (terminal DB sink) / executeSql
@@ -64,6 +64,7 @@ export const FLOW_NODE_KINDS = [
   "source",
   "excelSource",
   "dbQuery",
+  "dbTable",
   "filter",
   "columnFilter",
   "select",
@@ -115,6 +116,7 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   source: { inputs: [], outputs: [voidOut, tableOut("out")] },
   excelSource: { inputs: [], outputs: [voidOut, tableOut("out")] },
   dbQuery: { inputs: [], outputs: [voidOut, tableOut("out")] },
+  dbTable: { inputs: [], outputs: [voidOut, tableOut("out")] },
   filter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   columnFilter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   select: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
@@ -718,6 +720,29 @@ export type ExcelSourceData = z.infer<typeof ExcelSourceDataSchema>;
 export const DbQueryDataSchema = z.object({ connectionId: id, query: z.string().trim().min(1) });
 export type DbQueryData = z.infer<typeof DbQueryDataSchema>;
 
+/** Database object kind listed by the Table/View picker. */
+export const DbObjectTypeSchema = z.enum(["table", "view"]);
+export type DbObjectType = z.infer<typeof DbObjectTypeSchema>;
+
+/** Plain SQL identifier (schema, table, or view name) — quoted per dialect server-side. */
+export const DbIdentifierSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Expected a plain SQL identifier");
+
+/**
+ * A `dbTable` node reads the full contents (`SELECT *`) of a schema-qualified
+ * table or view on a vault connection. `objectType` records how the object
+ * was picked in the schema → Table/View → name tree.
+ */
+export const DbTableDataSchema = z.object({
+  connectionId: id,
+  schema: DbIdentifierSchema,
+  name: DbIdentifierSchema,
+  objectType: DbObjectTypeSchema,
+});
+export type DbTableData = z.infer<typeof DbTableDataSchema>;
+
 /**
  * An `insert` node (terminal sink) appends its input frame to a database
  * table on the referenced connection. `table` is `name` or `schema.name`
@@ -864,6 +889,7 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({ ...nodeBase, type: z.literal("source"), data: SourceDataSchema }),
   z.object({ ...nodeBase, type: z.literal("excelSource"), data: ExcelSourceDataSchema }),
   z.object({ ...nodeBase, type: z.literal("dbQuery"), data: DbQueryDataSchema }),
+  z.object({ ...nodeBase, type: z.literal("dbTable"), data: DbTableDataSchema }),
   z.object({
     ...nodeBase,
     type: z.literal("filter"),
@@ -927,7 +953,32 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   z.object({
     ...nodeBase,
     type: z.literal("join"),
-    data: z.object({ on: z.array(id).min(1), how: JoinHowSchema }),
+    data: z
+      .object({
+        /** Join keys with the same column name on both inputs. */
+        on: z.array(id).default([]),
+        /** Main-input key columns paired positionally with `rightOn`. */
+        leftOn: z.array(id).optional(),
+        /** Right-input key columns paired positionally with `leftOn`. */
+        rightOn: z.array(id).optional(),
+        how: JoinHowSchema,
+      })
+      .superRefine((data, ctx) => {
+        if (data.on.length + (data.leftOn?.length ?? 0) === 0) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["on"],
+            message: "Join requires at least one key column.",
+          });
+        }
+        if ((data.leftOn?.length ?? 0) !== (data.rightOn?.length ?? 0)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["rightOn"],
+            message: "leftOn and rightOn must list the same number of columns.",
+          });
+        }
+      }),
   }),
   z.object({
     ...nodeBase,
@@ -976,6 +1027,7 @@ export type FlowNode = z.infer<typeof FlowNodeSchema>;
 export type SourceNode = Extract<FlowNode, { type: "source" }>;
 export type ExcelSourceNode = Extract<FlowNode, { type: "excelSource" }>;
 export type DbQueryNode = Extract<FlowNode, { type: "dbQuery" }>;
+export type DbTableNode = Extract<FlowNode, { type: "dbTable" }>;
 export type FilterNode = Extract<FlowNode, { type: "filter" }>;
 export type ColumnFilterNode = Extract<FlowNode, { type: "columnFilter" }>;
 export type SelectNode = Extract<FlowNode, { type: "select" }>;
@@ -1034,7 +1086,7 @@ export const FlowFileSchema = z.object({
   sources: z
     .array(z.object({ fileId: z.string(), fileName: z.string() }))
     .optional(),
-  /** Database connections referenced by dbQuery/insert/executeSql nodes, for id remapping by name on import. */
+  /** Database connections referenced by dbQuery/dbTable/insert/executeSql nodes, for id remapping by name on import. */
   connections: z
     .array(z.object({ connectionId: z.string(), name: z.string() }))
     .optional(),
@@ -1119,9 +1171,37 @@ export interface SqlServerConnectionInfo {
 
 export type DbConnectionInfo = PostgresConnectionInfo | SqlServerConnectionInfo;
 
+/** One schema-qualified table or view from a connection's metadata. */
+export interface DbObjectInfo {
+  schema: string;
+  name: string;
+  objectType: DbObjectType;
+}
+
 /** Response of `GET /api/connections/:id/tables` (schema-qualified names). */
 export interface DbTablesResponse {
   tables: string[];
+}
+
+/** Response of `GET /api/connections/:id/objects` (tables and views for the picker). */
+export interface DbObjectsResponse {
+  objects: DbObjectInfo[];
+}
+
+/** Dialect-quoted SQL identifier (double quotes for Postgres, brackets for SQL Server). */
+export function quoteDbIdentifier(kind: DbKind, part: string): string {
+  return kind === "sqlserver"
+    ? `[${part.replaceAll("]", "]]")}]`
+    : `"${part.replaceAll('"', '""')}"`;
+}
+
+/** `SELECT * FROM <dialect-quoted schema.name>` for a Table/View source node. */
+export function buildTableSelectSql(
+  kind: DbKind,
+  schema: string,
+  name: string,
+): string {
+  return `SELECT * FROM ${quoteDbIdentifier(kind, schema)}.${quoteDbIdentifier(kind, name)}`;
 }
 
 /** Response of `GET /api/connections/:id/tables/:table/columns` (definition order). */

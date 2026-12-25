@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Pool, Client, types } from "pg";
 import sql from "mssql";
-import type { DbConnectionInfo, DbConnectionInput } from "@polar-sextant/flow";
+import type { DbConnectionInfo, DbConnectionInput, DbObjectInfo } from "@polar-sextant/flow";
 import { HttpError } from "./errors.js";
 import type { DbDtype, DbFieldInfo } from "./frames.js";
 import { projectConnectionsDir, projectDir } from "./projects.js";
@@ -759,6 +759,77 @@ async function listSqlServerTables(projectId: string, record: SqlServerRecord): 
        ORDER BY 1, 2`,
     );
   return toTableRefs(result.recordset as Array<{ schema: string; table: string }>);
+}
+
+const DB_OBJECT_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Keep only table/view catalog rows whose schema and name fit the flow IR. */
+export function toDbObjects(
+  rows: Array<{ schema: string; name: string; objectType: string }>,
+): DbObjectInfo[] {
+  return rows.flatMap((row) => {
+    if (!DB_OBJECT_IDENTIFIER.test(row.schema) || !DB_OBJECT_IDENTIFIER.test(row.name)) {
+      return [];
+    }
+    if (row.objectType !== "table" && row.objectType !== "view") return [];
+    return [{ schema: row.schema, name: row.name, objectType: row.objectType }];
+  });
+}
+
+/** List tables and views on a vault connection, for the Table/View picker. */
+export async function listObjects(
+  projectId: string,
+  connectionId: string,
+): Promise<DbObjectInfo[]> {
+  assertValidId(connectionId);
+  const registry = await ensureProjectConnections(projectId);
+  const record = registry.get(connectionId);
+  if (!record) throw new HttpError(404, `Unknown connection: ${connectionId}`);
+  try {
+    return await (record.kind === "sqlserver"
+      ? listSqlServerObjects(projectId, record)
+      : listPostgresObjects(projectId, record));
+  } catch (err) {
+    const detail =
+      err instanceof Error ? err.message.split("\n")[0].slice(0, 300) : String(err);
+    throw new HttpError(502, `Failed to list tables and views: ${detail}`);
+  }
+}
+
+async function listPostgresObjects(
+  projectId: string,
+  record: PostgresRecord,
+): Promise<DbObjectInfo[]> {
+  const result = await postgresPoolFor(projectId, record).query(
+    `SELECT table_schema AS schema, table_name AS name,
+       CASE WHEN table_type = 'VIEW' THEN 'view' ELSE 'table' END AS "objectType"
+     FROM information_schema.tables
+     WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+       AND table_type IN ('BASE TABLE', 'VIEW')
+     ORDER BY 1, 3, 2`,
+  );
+  return toDbObjects(
+    result.rows as Array<{ schema: string; name: string; objectType: string }>,
+  );
+}
+
+async function listSqlServerObjects(
+  projectId: string,
+  record: SqlServerRecord,
+): Promise<DbObjectInfo[]> {
+  const pool = sqlServerPoolFor(projectId, record);
+  const result = await pool
+    .request()
+    .query(
+      `SELECT TABLE_SCHEMA AS schema, TABLE_NAME AS name,
+         CASE WHEN TABLE_TYPE = 'VIEW' THEN 'view' ELSE 'table' END AS [objectType]
+       FROM INFORMATION_SCHEMA.TABLES
+       WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+       ORDER BY 1, 3, 2`,
+    );
+  return toDbObjects(
+    result.recordset as Array<{ schema: string; name: string; objectType: string }>,
+  );
 }
 
 /** List a table's columns (definition order) on a vault connection, for the insert-node column lookup. */

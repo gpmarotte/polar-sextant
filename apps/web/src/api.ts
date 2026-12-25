@@ -2,6 +2,8 @@ import type {
   DbConnectionInfo,
   DbColumnsResponse,
   DbConnectionInput,
+  DbObjectInfo,
+  DbObjectsResponse,
   DbTablesResponse,
   ExportFormat,
   FileInfo,
@@ -341,6 +343,23 @@ export async function fetchConnectionTables(
   }
   const body = (await res.json().catch(() => null)) as DbTablesResponse | null;
   return Array.isArray(body?.tables) ? body.tables : [];
+}
+
+/** List tables and views (with schema/type) on a saved connection for the Table/View picker. */
+export async function fetchConnectionObjects(
+  projectId: string,
+  id: string,
+): Promise<DbObjectInfo[]> {
+  const res = await fetch(
+    `${projectBase(projectId)}/connections/${encodeURIComponent(id)}/objects`,
+  ).catch(() => null);
+  if (!res) throw new Error(`Could not reach the API server. ${API_HINT}`);
+  if (!res.ok) {
+    const { error } = await parseErrorBody(res);
+    throw new Error(error);
+  }
+  const body = (await res.json().catch(() => null)) as DbObjectsResponse | null;
+  return Array.isArray(body?.objects) ? body.objects : [];
 }
 
 /** List a table's columns on a saved connection, for the insert column lookup. */

@@ -7,6 +7,7 @@
  * - Python output is idiomatic eager Polars.
  */
 import {
+  buildTableSelectSql,
   extractSqlParameterRefs,
   filterValueParamName,
   forEachRowBindingParamNames,
@@ -964,6 +965,30 @@ function tsFlowBody(
         }
         break;
       }
+      case "dbTable": {
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        const sql = buildTableSelectSql(
+          sqlserver ? "sqlserver" : "postgres",
+          node.data.schema,
+          node.data.name,
+        );
+        if (sqlserver) {
+          flags.needsMssql = true;
+          body.push(`// sqlserver connection "${label}" (POLAR_SEXTANT_MSSQL_* env vars)`);
+          body.push(
+            `const ${v} = pl.readRecords((await mssqlPool.request().query(${JSON.stringify(sql)})).recordset).lazy();`,
+          );
+        } else {
+          flags.needsPg = true;
+          body.push(`// postgres connection "${label}" (POLAR_SEXTANT_DATABASE_URL)`);
+          body.push(
+            `const ${v} = pl.readRecords((await pgClient.query(${JSON.stringify(sql)})).rows).lazy();`,
+          );
+        }
+        break;
+      }
       case "filter": {
         const exprs = node.data.conditions.map(tsCondition);
         const predicate = exprs.reduce((acc, e) => `${acc}.and(${e})`);
@@ -1043,16 +1068,64 @@ function tsFlowBody(
       case "join": {
         const rightVar = rightVarResolved ?? "pl.DataFrame({}).lazy()";
         const mainVar = input ?? "pl.DataFrame({}).lazy()";
-        if (node.data.how === "right") {
-          body.push("// right join: frames swapped (mirrors the server engine)");
+        const hasDifferentKeys =
+          (node.data.leftOn?.length ?? 0) > 0 || (node.data.rightOn?.length ?? 0) > 0;
+        const leftKeys = [...node.data.on, ...(node.data.leftOn ?? [])];
+        const rightKeys = [...node.data.on, ...(node.data.rightOn ?? [])];
+        const swapped = node.data.how === "right";
+        const leftFrame = swapped ? rightVar : mainVar;
+        const rightFrame = swapped ? mainVar : rightVar;
+        const how: "left" | "inner" | "full" = swapped
+          ? "left"
+          : node.data.how === "inner" || node.data.how === "full"
+            ? node.data.how
+            : "left";
+        const keyList = (keys: string[]) => `[${keys.map((k) => JSON.stringify(k)).join(", ")}]`;
+        if (swapped) body.push("// right join: frames swapped (mirrors the server engine)");
+        if (!hasDifferentKeys) {
           body.push(
-            `const ${v} = ${rightVar}.join(${mainVar}, { on: [${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how: "left" });`,
+            `const ${v} = ${leftFrame}.join(${rightFrame}, { on: ${keyList(node.data.on)}, how: ${JSON.stringify(how)} });`,
           );
-        } else {
-          body.push(
-            `const ${v} = ${mainVar}.join(${rightVar}, { on: [${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how: ${JSON.stringify(node.data.how)} });`,
-          );
+          break;
         }
+        const joinLeftKeys = swapped ? rightKeys : leftKeys;
+        const joinRightKeys = swapped ? leftKeys : rightKeys;
+        // Differently named pairs keep both key columns; shared-name keys are
+        // renamed on the right frame and merged back after the join.
+        const renameMap: Record<string, string> = {};
+        const sharedKeys: Array<{ original: string; temp: string }> = [];
+        joinLeftKeys.forEach((leftKey, i) => {
+          const rightKey = joinRightKeys[i]!;
+          if (leftKey !== rightKey) return;
+          const temp = `__polar_sextant_join_key_${v}_${i}`;
+          renameMap[rightKey] = temp;
+          sharedKeys.push({ original: leftKey, temp });
+        });
+        let preparedRight = rightFrame;
+        if (sharedKeys.length > 0) {
+          body.push(
+            `const ${v}_join_right = ${rightFrame}.rename(${JSON.stringify(renameMap)});`,
+          );
+          preparedRight = `${v}_join_right`;
+        }
+        const effectiveRightKeys = joinRightKeys.map((key) => renameMap[key] ?? key);
+        const options = `{ leftOn: ${keyList(joinLeftKeys)}, rightOn: ${keyList(effectiveRightKeys)}, how: ${JSON.stringify(how)}, coalesce: false }`;
+        if (sharedKeys.length === 0) {
+          body.push(`const ${v} = ${leftFrame}.join(${preparedRight}, ${options});`);
+          break;
+        }
+        body.push(`const ${v}_joined = ${leftFrame}.join(${preparedRight}, ${options});`);
+        let chain = `${v}_joined`;
+        if (how === "full") {
+          const merges = sharedKeys.map(
+            ({ original, temp }) =>
+              `pl.when(pl.col(${JSON.stringify(original)}).isNull()).then(pl.col(${JSON.stringify(temp)})).otherwise(pl.col(${JSON.stringify(original)})).alias(${JSON.stringify(original)})`,
+          );
+          chain += `.withColumns(${merges.join(", ")})`;
+        }
+        const drops = sharedKeys.map(({ temp }) => JSON.stringify(temp)).join(", ");
+        chain += `.drop(${drops})`;
+        body.push(`const ${v} = ${chain};`);
         break;
       }
       case "union":
@@ -1512,6 +1585,28 @@ function pyFlowBody(
         );
         break;
       }
+      case "dbTable": {
+        flags.needsOs = true;
+        const info = sourceInfo.get(node.data.connectionId);
+        const label = info?.connectionName ?? info?.fileName ?? node.data.connectionId;
+        const sqlserver = info?.connectionKind === "sqlserver";
+        const scheme = sqlserver
+          ? "mssql://user:password@server:port/database"
+          : "postgresql://user:password@server:port/database";
+        const sql = buildTableSelectSql(
+          sqlserver ? "sqlserver" : "postgres",
+          node.data.schema,
+          node.data.name,
+        );
+        body.push(
+          `# ${sqlserver ? "sqlserver" : "postgres"} connection "${label}" — requires: pip install connectorx`,
+        );
+        body.push(`# URI scheme: ${scheme}`);
+        body.push(
+          `${v} = pl.read_database_uri(query=${JSON.stringify(sql)}, uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")`,
+        );
+        break;
+      }
       case "filter": {
         const exprs = node.data.conditions.map(pyCondition);
         body.push(`${v} = ${input ?? "pl.DataFrame()"}.filter(${exprs.join(" & ")})`);
@@ -1584,11 +1679,59 @@ function pyFlowBody(
         }
         break;
       }
-      case "join":
-        body.push(
-          `${v} = ${input ?? "pl.DataFrame()"}.join(${rightVarResolved ?? "pl.DataFrame()"}, on=[${node.data.on.map((k) => JSON.stringify(k)).join(", ")}], how=${JSON.stringify(node.data.how)})`,
-        );
+      case "join": {
+        const mainVar = input ?? "pl.DataFrame()";
+        const rightVar = rightVarResolved ?? "pl.DataFrame()";
+        const hasDifferentKeys =
+          (node.data.leftOn?.length ?? 0) > 0 || (node.data.rightOn?.length ?? 0) > 0;
+        const leftKeys = [...node.data.on, ...(node.data.leftOn ?? [])];
+        const rightKeys = [...node.data.on, ...(node.data.rightOn ?? [])];
+        const keyList = (keys: string[]) =>
+          `[${keys.map((k) => JSON.stringify(k)).join(", ")}]`;
+        if (!hasDifferentKeys) {
+          body.push(
+            `${v} = ${mainVar}.join(${rightVar}, on=${keyList(node.data.on)}, how=${JSON.stringify(node.data.how)})`,
+          );
+          break;
+        }
+        // Differently named pairs keep both key columns (`coalesce=False`);
+        // shared-name keys are renamed on the right and merged back after.
+        const renameMap: Record<string, string> = {};
+        const sharedKeys: Array<{ original: string; temp: string }> = [];
+        leftKeys.forEach((leftKey, i) => {
+          const rightKey = rightKeys[i]!;
+          if (leftKey !== rightKey) return;
+          const temp = `__polar_sextant_join_key_${v}_${i}`;
+          renameMap[rightKey] = temp;
+          sharedKeys.push({ original: leftKey, temp });
+        });
+        let preparedRight = rightVar;
+        if (sharedKeys.length > 0) {
+          body.push(
+            `${v}_join_right = ${rightVar}.rename(${JSON.stringify(renameMap)})`,
+          );
+          preparedRight = `${v}_join_right`;
+        }
+        const effectiveRightKeys = rightKeys.map((key) => renameMap[key] ?? key);
+        const options = `left_on=${keyList(leftKeys)}, right_on=${keyList(effectiveRightKeys)}, coalesce=False, how=${JSON.stringify(node.data.how)}`;
+        if (sharedKeys.length === 0) {
+          body.push(`${v} = ${mainVar}.join(${preparedRight}, ${options})`);
+          break;
+        }
+        body.push(`${v}_joined = ${mainVar}.join(${preparedRight}, ${options})`);
+        let chain = `${v}_joined`;
+        if (node.data.how === "full" || node.data.how === "right") {
+          const merges = sharedKeys.map(
+            ({ original, temp }) =>
+              `pl.coalesce([pl.col(${JSON.stringify(original)}), pl.col(${JSON.stringify(temp)})]).alias(${JSON.stringify(original)})`,
+          );
+          chain += `.with_columns(${merges.join(", ")})`;
+        }
+        const drops = sharedKeys.map(({ temp }) => JSON.stringify(temp)).join(", ");
+        chain += `.drop(${drops})`;
+        body.push(`${v} = ${chain}`);
         break;
+      }
       case "union":
         body.push(
           `${v} = pl.concat([${input ?? "pl.DataFrame()"}, ${rightVarResolved ?? "pl.DataFrame()"}])`,

@@ -21,6 +21,7 @@ import type {
 } from "@polar-sextant/flow";
 import {
   PORTS,
+  buildTableSelectSql,
   extractSqlParameterRefs,
   filterValueParamName,
   forEachRowBindingParamNames,
@@ -637,6 +638,26 @@ async function buildFrames(
             produced.push(["out", df.lazy()]);
             break;
           }
+          case "dbTable": {
+            const sql = buildTableSelectSql(
+              dialectFor(node.data.connectionId),
+              node.data.schema,
+              node.data.name,
+            );
+            const df = await memoizedPromise(
+              dbQueryFrameCache,
+              `${node.data.connectionId}\u0000${sql}`,
+              async () => {
+                const { rows, fields } = await sources.fetchRows(
+                  node.data.connectionId,
+                  sql,
+                );
+                return frameFromRows(rows, fields);
+              },
+            );
+            produced.push(["out", df.lazy()]);
+            break;
+          }
           case "filter":
             produced.push([
               "out",
@@ -764,17 +785,72 @@ async function buildFrames(
             ]);
             break;
           }
-          case "join":
+          case "join": {
             // nodejs-polars' `on` join overload lacks "right"; a right join is
             // a left join with the frames swapped (column order follows the
-            // right frame in that case).
-            produced.push([
-              "out",
-              node.data.how === "right"
-                ? rightInput().join(mainInput(), { on: node.data.on, how: "left" })
-                : mainInput().join(rightInput(), { on: node.data.on, how: node.data.how }),
-            ]);
+            // right frame in that case) — join keys swap alongside the frames.
+            const hasDifferentKeys =
+              (node.data.leftOn?.length ?? 0) > 0 || (node.data.rightOn?.length ?? 0) > 0;
+            const leftKeys = [...node.data.on, ...(node.data.leftOn ?? [])];
+            const rightKeys = [...node.data.on, ...(node.data.rightOn ?? [])];
+            const swapped = node.data.how === "right";
+            const leftFrame = swapped ? rightInput() : mainInput();
+            const rightFrame = swapped ? mainInput() : rightInput();
+            const how: "left" | "inner" | "full" = swapped
+              ? "left"
+              : node.data.how === "inner" || node.data.how === "full"
+                ? node.data.how
+                : "left";
+            if (!hasDifferentKeys) {
+              produced.push([
+                "out",
+                leftFrame.join(rightFrame, { on: node.data.on, how }),
+              ]);
+              break;
+            }
+            const joinLeftKeys = swapped ? rightKeys : leftKeys;
+            const joinRightKeys = swapped ? leftKeys : rightKeys;
+            // Differently named pairs keep both key columns (`coalesce: false`).
+            // Shared-name keys (same-name `on` keys, or same-name pairs) are
+            // renamed on the right frame first so both sides survive, then
+            // merged back into a single column after the join.
+            const renameMap: Record<string, string> = {};
+            const sharedKeys: Array<{ original: string; temp: string }> = [];
+            joinLeftKeys.forEach((leftKey, i) => {
+              const rightKey = joinRightKeys[i]!;
+              if (leftKey !== rightKey) return;
+              const temp = `__polar_sextant_join_key_${nodeId.replace(/[^A-Za-z0-9_]/g, "_")}_${i}`;
+              renameMap[rightKey] = temp;
+              sharedKeys.push({ original: leftKey, temp });
+            });
+            const rightPrepared =
+              sharedKeys.length > 0 ? rightFrame.rename(renameMap) : rightFrame;
+            const effectiveRightKeys = joinRightKeys.map(
+              (key) => renameMap[key] ?? key,
+            );
+            let joined = leftFrame.join(rightPrepared, {
+              leftOn: joinLeftKeys,
+              rightOn: effectiveRightKeys,
+              how,
+              coalesce: false,
+            });
+            if (sharedKeys.length > 0) {
+              if (how === "full") {
+                joined = joined.withColumns(
+                  ...sharedKeys.map(({ original, temp }) =>
+                    pl
+                      .when(pl.col(original).isNull())
+                      .then(pl.col(temp))
+                      .otherwise(pl.col(original))
+                      .alias(original),
+                  ),
+                );
+              }
+              joined = joined.drop(sharedKeys.map(({ temp }) => temp));
+            }
+            produced.push(["out", joined]);
             break;
+          }
           case "union": {
             const combined = pl.concat([await mainInput().collect(), await rightInput().collect()]);
             produced.push(["out", combined.lazy()]);

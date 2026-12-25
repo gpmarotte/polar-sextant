@@ -98,6 +98,7 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   source: { label: "Source file", color: "blue" },
   excelSource: { label: "Excel source", color: "blue" },
   dbQuery: { label: "Source query", color: "blue" },
+  dbTable: { label: "Table/View", color: "blue" },
   filter: { label: "Filter Rows", color: "violet" },
   columnFilter: { label: "Filter Columns", color: "violet" },
   select: { label: "Select", color: "violet" },
@@ -184,6 +185,15 @@ export function defaultFlowData(
       }
       return { connectionId: "", query: "SELECT * FROM my_table" } satisfies DataOf<"dbQuery">;
     }
+    case "dbTable": {
+      const connection = connections[0];
+      return {
+        connectionId: connection?.id ?? "",
+        schema: connection?.kind === "sqlserver" ? "dbo" : "public",
+        name: "my_table",
+        objectType: "table",
+      } satisfies DataOf<"dbTable">;
+    }
     case "filter":
       return {
         conditions: [{ column: firstCol, op: "eq", value: { kind: "literal", value: "" } }],
@@ -233,7 +243,7 @@ export function defaultFlowData(
         valueName: "value",
       } satisfies DataOf<"unpivot">;
     case "join":
-      return { on: [firstCol], how: "left" } satisfies DataOf<"join">;
+      return { on: [], how: "left" } satisfies DataOf<"join">;
     case "union":
       return {} satisfies DataOf<"union">;
     case "split":
@@ -368,6 +378,14 @@ export function summarizeFlowData(
       const kind = conn ? connectionKindLabel(conn.kind) : "DB";
       return `${kind} · ${name} · ${queryData.query}`;
     }
+    case "dbTable": {
+      const tableData = data as DataOf<"dbTable">;
+      const conn = connectionsById?.get(tableData.connectionId);
+      const name = conn?.name ?? (tableData.connectionId ? tableData.connectionId.slice(0, 8) + "…" : "(no connection)");
+      const kind = conn ? connectionKindLabel(conn.kind) : "DB";
+      const object = tableData.schema && tableData.name ? `${tableData.schema}.${tableData.name}` : "(no table picked)";
+      return `${kind} · ${name} · ${tableData.objectType === "view" ? "view" : "table"} ${object}`;
+    }
     case "filter": {
       const conditions = (data as DataOf<"filter">).conditions ?? [];
       return conditions
@@ -422,7 +440,12 @@ export function summarizeFlowData(
     }
     case "join": {
       const joinData = data as DataOf<"join">;
-      return `${joinData.how} on ${(joinData.on ?? []).join(", ")}`;
+      const rightOn = joinData.rightOn ?? [];
+      const keys = [
+        ...(joinData.on ?? []),
+        ...(joinData.leftOn ?? []).map((left, i) => `${left} → ${rightOn[i] ?? "?"}`),
+      ];
+      return `${joinData.how} on ${keys.join(", ")}`;
     }
     case "union":
       return "vertical concat";

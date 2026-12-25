@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Flow, FlowNode } from "@polar-sextant/flow";
-import { generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
+import { FlowSchema, generatePythonCode, generateTypeScriptCode } from "@polar-sextant/flow";
 import {
   createConnection,
   deleteConnection,
@@ -16,6 +16,7 @@ import {
   listConnections,
   testConnection,
   testStoredConnection,
+  toDbObjects,
   updateConnection,
 } from "../src/connections.js";
 import { runFlow } from "../src/flow/engine.js";
@@ -65,6 +66,125 @@ describe("dbQuery source validation", () => {
   it("accepts a known connectionId", () => {
     const flow = flowOf([dbSource("db"), out()], [{ source: "db", target: "out" }]);
     expect(() => validateFlow(flow, stubSources())).not.toThrow();
+  });
+});
+
+describe("dbTable source validation and execution", () => {
+  const tableSource = (
+    id: string,
+    overrides: Partial<FlowNode["data"]> = {},
+    connectionId = "pg1",
+  ): FlowNode => ({
+    id,
+    type: "dbTable",
+    data: {
+      connectionId,
+      schema: "public",
+      name: "orders",
+      objectType: "table",
+      ...(overrides as Record<string, unknown>),
+    },
+  });
+
+  it("rejects an unknown connectionId", () => {
+    const flow = flowOf(
+      [tableSource("tbl", {}, "missing"), out()],
+      [{ source: "tbl", target: "out" }],
+    );
+    expect(() => validateFlow(flow, stubSources())).toThrowError(
+      expect.objectContaining({ status: 400, nodeId: "tbl" }),
+    );
+  });
+
+  it("rejects incoming edges to a dbTable node", () => {
+    const flow = flowOf(
+      [
+        { id: "src", type: "source", data: { fileId: "f" } },
+        tableSource("tbl"),
+        out(),
+      ],
+      [
+        { source: "src", target: "tbl" },
+        { source: "tbl", target: "out" },
+      ],
+    );
+    expect(() => validateFlow(flow, stubSources())).toThrowError(/incoming edges/);
+  });
+
+  it("rejects non-identifier schema and object names at parse time", () => {
+    const flow = flowOf(
+      [tableSource("tbl", { schema: "public; DROP TABLE x" }), out()],
+      [{ source: "tbl", target: "out" }],
+    );
+    expect(FlowSchema.safeParse(flow).success).toBe(false);
+    expect(
+      FlowSchema.safeParse(
+        flowOf([tableSource("tbl", { name: "bad name" }), out()], [
+          { source: "tbl", target: "out" },
+        ]),
+      ).success,
+    ).toBe(false);
+  });
+
+  it("reads the full contents with a dialect-quoted SELECT *", async () => {
+    const queries: Array<{ connectionId: string; sql: string }> = [];
+    const sources = stubSources({
+      fetchRows: async (connectionId, sql) => {
+        queries.push({ connectionId, sql });
+        return {
+          rows: [{ order_id: 1, category: "fruit", price: 1.5 }],
+          fields: [
+            { name: "order_id", dtype: "int64" },
+            { name: "category", dtype: "string" },
+            { name: "price", dtype: "float64" },
+          ],
+        };
+      },
+    });
+    const flow = flowOf(
+      [tableSource("tbl", { schema: "sales", name: "orders_view", objectType: "view" }), out()],
+      [{ source: "tbl", target: "out" }],
+    );
+    const result = await runFlow(flow, sources);
+    expect(queries).toEqual([
+      { connectionId: "pg1", sql: 'SELECT * FROM "sales"."orders_view"' },
+    ]);
+    expect(result.preview.rows).toEqual([{ order_id: 1, category: "fruit", price: 1.5 }]);
+  });
+
+  it("quotes identifiers with brackets on SQL Server connections", async () => {
+    const queries: string[] = [];
+    const sources = stubSources({
+      connectionExists: (id) => id === "ms1",
+      connectionKind: (id) => (id === "ms1" ? "sqlserver" : "postgres"),
+      fetchRows: async (_connectionId, sql) => {
+        queries.push(sql);
+        return { rows: [], fields: [{ name: "id", dtype: "int64" }] };
+      },
+    });
+    const flow = flowOf(
+      [tableSource("tbl", { schema: "dbo", name: "Orders" }, "ms1"), out()],
+      [{ source: "tbl", target: "out" }],
+    );
+    await runFlow(flow, sources);
+    expect(queries).toEqual(["SELECT * FROM [dbo].[Orders]"]);
+  });
+});
+
+describe("table/view catalog filtering", () => {
+  it("keeps only valid table and view rows with plain identifiers", () => {
+    expect(
+      toDbObjects([
+        { schema: "public", name: "orders", objectType: "table" },
+        { schema: "analytics", name: "orders_view", objectType: "view" },
+        { schema: "public", name: "has space", objectType: "table" },
+        { schema: "bad-schema", name: "orders", objectType: "table" },
+        { schema: "public", name: "seq", objectType: "sequence" },
+      ]),
+    ).toEqual([
+      { schema: "public", name: "orders", objectType: "table" },
+      { schema: "analytics", name: "orders_view", objectType: "view" },
+    ]);
   });
 });
 

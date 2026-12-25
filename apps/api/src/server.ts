@@ -23,6 +23,7 @@ import {
   insertRows,
   listColumns,
   listConnections,
+  listObjects,
   listTables,
   testConnection,
   testStoredConnection,
@@ -317,6 +318,16 @@ export async function buildApp(): Promise<FastifyInstance> {
       await getProjectRecord(request.params.projectId);
       return {
         tables: await listTables(request.params.projectId, request.params.id),
+      };
+    },
+  );
+
+  app.get<{ Params: { projectId: string; id: string } }>(
+    "/api/projects/:projectId/connections/:id/objects",
+    async (request) => {
+      await getProjectRecord(request.params.projectId);
+      return {
+        objects: await listObjects(request.params.projectId, request.params.id),
       };
     },
   );

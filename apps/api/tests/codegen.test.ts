@@ -348,3 +348,135 @@ describe("executeSql codegen", () => {
     );
   });
 });
+
+describe("differently named join keys codegen", () => {
+  const flowWith = (how: "left" | "right"): Flow => ({
+    version: 1,
+    nodes: [
+      { id: "s1", type: "source", data: { fileId: "orders-id" } },
+      { id: "s2", type: "source", data: { fileId: "customers-id" } },
+      {
+        id: "j",
+        type: "join",
+        data: { on: [], leftOn: ["customer_id"], rightOn: ["cid"], how },
+      },
+      { id: "out", type: "output", data: {} },
+    ],
+    edges: [
+      { source: "s1", target: "j" },
+      { source: "s2", target: "j", targetHandle: "right" },
+      { source: "j", target: "out" },
+    ],
+  });
+
+  it("emits leftOn/rightOn for a left join in TypeScript", () => {
+    const ts = generateTypeScriptCode(flowWith("left"), sources);
+    expect(ts).toContain(
+      'const j = s1.join(s2, { leftOn: ["customer_id"], rightOn: ["cid"], how: "left", coalesce: false });',
+    );
+  });
+
+  it("swaps frames and key pairs for a right join in TypeScript", () => {
+    const ts = generateTypeScriptCode(flowWith("right"), sources);
+    expect(ts).toContain("// right join: frames swapped");
+    expect(ts).toContain(
+      'const j = s2.join(s1, { leftOn: ["cid"], rightOn: ["customer_id"], how: "left", coalesce: false });',
+    );
+  });
+
+  it("emits native left_on/right_on joins in Python", () => {
+    const leftPy = generatePythonCode(flowWith("left"), sources);
+    expect(leftPy).toContain(
+      'left_on=["customer_id"], right_on=["cid"], coalesce=False, how="left"',
+    );
+    const rightPy = generatePythonCode(flowWith("right"), sources);
+    expect(rightPy).toContain(
+      'left_on=["customer_id"], right_on=["cid"], coalesce=False, how="right"',
+    );
+  });
+
+  it("renames and merges same-name keys mixed into a different-key join", () => {
+    const flow: Flow = {
+      version: 1,
+      nodes: [
+        { id: "s1", type: "source", data: { fileId: "orders-id" } },
+        { id: "s2", type: "source", data: { fileId: "customers-id" } },
+        {
+          id: "j",
+          type: "join",
+          data: { on: ["id"], leftOn: ["customer_id"], rightOn: ["cid"], how: "full" },
+        },
+        { id: "out", type: "output", data: {} },
+      ],
+      edges: [
+        { source: "s1", target: "j" },
+        { source: "s2", target: "j", targetHandle: "right" },
+        { source: "j", target: "out" },
+      ],
+    };
+    const ts = generateTypeScriptCode(flow, sources);
+    expect(ts).toContain(
+      'const j_join_right = s2.rename({"id":"__polar_sextant_join_key_j_0"});',
+    );
+    expect(ts).toContain(
+      'const j_joined = s1.join(j_join_right, { leftOn: ["id", "customer_id"], rightOn: ["__polar_sextant_join_key_j_0", "cid"], how: "full", coalesce: false });',
+    );
+    expect(ts).toContain(".withColumns(");
+    expect(ts).toContain('.drop("__polar_sextant_join_key_j_0")');
+
+    const py = generatePythonCode(flow, sources);
+    expect(py).toContain(
+      'j_join_right = s2.rename({"id":"__polar_sextant_join_key_j_0"})',
+    );
+    expect(py).toContain(
+      'j_joined = s1.join(j_join_right, left_on=["id", "customer_id"], right_on=["__polar_sextant_join_key_j_0", "cid"], coalesce=False, how="full")',
+    );
+    expect(py).toContain("pl.coalesce(");
+    expect(py).toContain('.drop("__polar_sextant_join_key_j_0")');
+  });
+});
+
+describe("dbTable source codegen", () => {
+  const tableSources = new Map([
+    ["pg1", { fileName: "PG", connectionName: "PG", connectionKind: "postgres" as const }],
+    ["ms1", { fileName: "MS", connectionName: "MS", connectionKind: "sqlserver" as const }],
+  ]);
+  const tableFlow = (connectionId: string, objectType: "table" | "view" = "table"): Flow => ({
+    version: 1,
+    nodes: [
+      {
+        id: "tbl",
+        type: "dbTable",
+        data: { connectionId, schema: "sales", name: "monthly_orders", objectType },
+      },
+      { id: "out", type: "output", data: {} },
+    ],
+    edges: [{ source: "tbl", target: "out" }],
+  });
+
+  it("emits a Postgres SELECT * in TypeScript", () => {
+    const ts = generateTypeScriptCode(tableFlow("pg1", "view"), tableSources);
+    expect(ts).toContain('// postgres connection "PG" (POLAR_SEXTANT_DATABASE_URL)');
+    expect(ts).toContain(
+      'const tbl = pl.readRecords((await pgClient.query("SELECT * FROM \\"sales\\".\\"monthly_orders\\"")).rows).lazy();',
+    );
+  });
+
+  it("emits a bracket-quoted SQL Server SELECT * in TypeScript", () => {
+    const ts = generateTypeScriptCode(tableFlow("ms1"), tableSources);
+    expect(ts).toContain('// sqlserver connection "MS" (POLAR_SEXTANT_MSSQL_* env vars)');
+    expect(ts).toContain(
+      'const tbl = pl.readRecords((await mssqlPool.request().query("SELECT * FROM [sales].[monthly_orders]")).recordset).lazy();',
+    );
+  });
+
+  it("emits connectorx read_database_uri in Python", () => {
+    const py = generatePythonCode(tableFlow("pg1"), tableSources);
+    expect(py).toContain("import os");
+    expect(py).toContain(
+      'tbl = pl.read_database_uri(query="SELECT * FROM \\"sales\\".\\"monthly_orders\\"", uri=os.environ["POLAR_SEXTANT_DATABASE_URL"], engine="connectorx")',
+    );
+    const pyMs = generatePythonCode(tableFlow("ms1"), tableSources);
+    expect(pyMs).toContain('query="SELECT * FROM [sales].[monthly_orders]"');
+  });
+});

@@ -295,7 +295,7 @@ function validateFlowInternal(
     if (!targetNode) {
       throw new FlowError(400, `Edge references unknown target node "${edge.target}".`, edge.target);
     }
-    if (targetNode.type === "source" || targetNode.type === "dbQuery") {
+    if (targetNode.type === "source" || targetNode.type === "dbQuery" || targetNode.type === "dbTable") {
       throw new FlowError(400, `Source node "${targetNode.id}" must not have incoming edges.`, targetNode.id);
     }
 
@@ -369,6 +369,13 @@ function validateFlowInternal(
       throw new FlowError(
         400,
         `Source query node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
+        node.id,
+      );
+    }
+    if (node.type === "dbTable" && !sources.connectionExists(node.data.connectionId)) {
+      throw new FlowError(
+        400,
+        `Table/View source node "${node.id}" references unknown connection "${node.data.connectionId}" (add it in the Sources vault).`,
         node.id,
       );
     }
@@ -537,9 +544,35 @@ function validateFlowInternal(
     }
 
     if (node.type === "join") {
-      const dupKey = duplicates(node.data.on);
-      if (dupKey) {
-        throw new FlowError(400, `Join node "${node.id}" repeats join key "${dupKey}".`, node.id);
+      const leftOn = node.data.leftOn ?? [];
+      const rightOn = node.data.rightOn ?? [];
+      if (leftOn.length !== rightOn.length) {
+        throw new FlowError(
+          400,
+          `Join node "${node.id}" has ${leftOn.length} left key column(s) but ${rightOn.length} right key column(s).`,
+          node.id,
+        );
+      }
+      const leftKeys = [...node.data.on, ...leftOn];
+      const rightKeys = [...node.data.on, ...rightOn];
+      if (leftKeys.length === 0) {
+        throw new FlowError(400, `Join node "${node.id}" requires at least one join key.`, node.id);
+      }
+      const dupLeft = duplicates(leftKeys);
+      if (dupLeft) {
+        throw new FlowError(
+          400,
+          `Join node "${node.id}" repeats main-side join key "${dupLeft}".`,
+          node.id,
+        );
+      }
+      const dupRight = duplicates(rightKeys);
+      if (dupRight) {
+        throw new FlowError(
+          400,
+          `Join node "${node.id}" repeats right-side join key "${dupRight}".`,
+          node.id,
+        );
       }
     }
 

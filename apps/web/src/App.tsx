@@ -90,6 +90,7 @@ import {
   IconSettings,
   IconSql,
   IconSum,
+  IconTable,
   IconTrash,
   IconX,
 } from "@tabler/icons-react";
@@ -163,7 +164,7 @@ const MENU_ICON_SPACER = (
 
 /** Palette categories, rendered as collapsible Accordion sections. */
 const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[] = [
-  { id: "io", label: "Input & output", kinds: ["source", "excelSource", "dbQuery", "insert", "executeSql", "writeFile", "output"] },
+  { id: "io", label: "Input & output", kinds: ["source", "excelSource", "dbQuery", "dbTable", "insert", "executeSql", "writeFile", "output"] },
   {
     id: "transform",
     label: "Transform",
@@ -195,6 +196,21 @@ function connectionLabel(
   return conn ? `${connectionKindLabel(conn.kind)} · ${conn.name}` : "DB · missing connection";
 }
 
+/** `Postgres · name · table public.orders` label for a Table/View source node. */
+function dbTableLabel(
+  data: Record<string, unknown>,
+  connectionsById: ReadonlyMap<string, DbConnectionInfo>,
+): string {
+  const connectionId =
+    typeof data.connectionId === "string" ? data.connectionId : undefined;
+  const schema = typeof data.schema === "string" ? data.schema : "";
+  const name = typeof data.name === "string" ? data.name : "";
+  const objectType = data.objectType === "view" ? "view" : "table";
+  const object =
+    schema && name ? `${objectType} ${schema}.${name}` : "(no table picked)";
+  return `${connectionLabel(connectionId, connectionsById)} · ${object}`;
+}
+
 const nodeTypes = { flowNode: FlowNodeCard };
 
 /** Representative Tabler icon per node kind, shown in the left palette. */
@@ -202,6 +218,7 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   source: IconFileUpload,
   excelSource: IconFileSpreadsheet,
   dbQuery: IconDatabase,
+  dbTable: IconTable,
   insert: IconDatabaseImport,
   executeSql: IconSql,
   writeFile: IconFileDownload,
@@ -423,6 +440,7 @@ function nodeMatchesReference(
   if (kind === "connection") {
     return (
       (node.kind === "dbQuery" ||
+        node.kind === "dbTable" ||
         node.kind === "insert" ||
         node.kind === "executeSql") &&
       (node.data as { connectionId?: string }).connectionId === target
@@ -503,7 +521,9 @@ function graphNodesFromFlow(
         ? { fileLabel: uploadsById.get(node.data.fileId)?.fileName ?? "missing upload" }
         : node.type === "dbQuery"
           ? { fileLabel: connectionLabel(node.data.connectionId, connectionsById) }
-          : {}),
+          : node.type === "dbTable"
+            ? { fileLabel: dbTableLabel(node.data, connectionsById) }
+            : {}),
     },
   }));
 }
@@ -528,6 +548,42 @@ function flowForRunKey(flow: Flow): Flow {
       return rest as FlowNode;
     }),
   };
+}
+
+/**
+ * Signature of a node's column-producing configuration and upstream chain.
+ * Cached preview schemas are only reused while this signature still matches,
+ * so editing a source query (or anything upstream) drops its old columns.
+ */
+function nodeSchemaSignature(
+  nodeId: string,
+  nodes: readonly GraphNode[],
+  edges: readonly Edge[],
+  stack = new Set<string>(),
+): string {
+  if (stack.has(nodeId)) return "";
+  const nextStack = new Set(stack);
+  nextStack.add(nodeId);
+  const node = nodes.find((n) => n.id === nodeId);
+  if (!node) return "";
+  const incoming = edges
+    .filter((e) => e.target === nodeId)
+    .map((e) => ({
+      source: e.source,
+      sourceHandle: e.sourceHandle ?? null,
+      targetHandle: e.targetHandle ?? null,
+      signature: nodeSchemaSignature(e.source, nodes, edges, nextStack),
+    }))
+    .sort((a, b) =>
+      `${a.targetHandle}:${a.sourceHandle}:${a.source}`.localeCompare(
+        `${b.targetHandle}:${b.sourceHandle}:${b.source}`,
+      ),
+    );
+  return JSON.stringify({
+    kind: node.data.kind,
+    flowData: node.data.flowData,
+    incoming,
+  });
 }
 
 function flowSnapshot(
@@ -1076,13 +1132,31 @@ export function App() {
   const hasNodes = nodes.length > 0;
   const hasExcelUpload = uploads.some((u) => u.format === "xlsx");
 
-  /** Output column names of a node (last run schema, else its source file), recursively. */
+  /**
+   * Last known column schemas from successful previews, keyed by node id and
+   * tagged with the node's graph signature. Lets pickers keep upstream column
+   * lists (notably dbQuery/Source Query nodes) across edits and per-node
+   * previews without presenting stale schemas after that node is changed.
+   */
+  const schemaCacheRef = useRef(
+    new Map<string, { signature: string; schema: ColumnSchema[] }>(),
+  );
+
+  /** Output column names of a node (last run schema, cached preview schema, else source file), recursively. */
   const schemaOfNode = useCallback(
     (nodeId: string, seen = new Set<string>()): ColumnSchema[] => {
       if (seen.has(nodeId)) return [];
       seen.add(nodeId);
       const fromRun = resultsStale ? undefined : lastRun?.nodeSchemas[nodeId];
       if (fromRun) return fromRun;
+      const cached = schemaCacheRef.current.get(nodeId);
+      if (
+        cached &&
+        cached.signature ===
+          nodeSchemaSignature(nodeId, nodesRef.current, edgesRef.current)
+      ) {
+        return cached.schema;
+      }
       const node = nodesRef.current.find((n) => n.id === nodeId);
       if (!node) return [];
       if (node.data.kind === "source" || node.data.kind === "excelSource") {
@@ -1116,6 +1190,16 @@ export function App() {
     [schemaOfNode],
   );
 
+  const rightInputColumnsFor = useCallback(
+    (nodeId: string): string[] => {
+      const right = edgesRef.current.find(
+        (e) => e.target === nodeId && e.targetHandle === "right",
+      );
+      return right ? schemaOfNode(right.source).map((c) => c.name) : [];
+    },
+    [schemaOfNode],
+  );
+
   /** Input columns with dtypes (drives dtype-aware filter operators). */
   const inputSchemaFor = useCallback(
     (nodeId: string): ColumnSchema[] => {
@@ -1135,6 +1219,7 @@ export function App() {
     const existing = new Set(nodes.map((n) => n.id));
     const id = makeNodeId(kind, existing);
     const count = nodes.length;
+    const flowData = defaultFlowData(kind, uploads, connections);
     const label =
       opts?.fileLabel ??
       (kind === "source"
@@ -1142,10 +1227,12 @@ export function App() {
         : kind === "excelSource"
           ? [...uploads].reverse().find((u) => u.format === "xlsx")?.fileName
           : kind === "dbQuery"
-          ? (connections[0]
-              ? `${connectionKindLabel(connections[0].kind)} · ${connections[0].name}`
-              : undefined)
-          : undefined);
+            ? (connections[0]
+                ? `${connectionKindLabel(connections[0].kind)} · ${connections[0].name}`
+                : undefined)
+            : kind === "dbTable"
+              ? dbTableLabel(flowData, connectionsById)
+              : undefined);
     const node: GraphNode = {
       id,
       type: "flowNode",
@@ -1158,7 +1245,7 @@ export function App() {
       selected: true,
       data: {
         kind,
-        flowData: defaultFlowData(kind, uploads, connections),
+        flowData,
         ...(label ? { fileLabel: label } : {}),
       },
     };
@@ -1186,7 +1273,7 @@ export function App() {
     if (!PALETTE_KINDS.includes(kind)) return;
     if (kind === "source" && uploads.length === 0) return;
     if (kind === "excelSource" && !hasExcelUpload) return;
-    if ((kind === "dbQuery" || kind === "insert" || kind === "executeSql") && connections.length === 0) return;
+    if ((kind === "dbQuery" || kind === "dbTable" || kind === "insert" || kind === "executeSql") && connections.length === 0) return;
     const position = rfRef.current?.screenToFlowPosition({
       x: event.clientX,
       y: event.clientY,
@@ -1254,7 +1341,9 @@ export function App() {
               ? fd.connectionId
                 ? connectionLabel(fd.connectionId, connectionsById)
                 : n.data.fileLabel
-              : n.data.fileLabel;
+              : n.data.kind === "dbTable"
+                ? dbTableLabel(flowData, connectionsById)
+                : n.data.fileLabel;
         return {
           ...n,
           data: {
@@ -2301,7 +2390,10 @@ export function App() {
     const connectionRefs = nodes
       .filter(
         (n) =>
-          n.data.kind === "dbQuery" || n.data.kind === "insert" || n.data.kind === "executeSql",
+          n.data.kind === "dbQuery" ||
+          n.data.kind === "dbTable" ||
+          n.data.kind === "insert" ||
+          n.data.kind === "executeSql",
       )
       .map((n) => {
         const connectionId = (n.data.flowData as { connectionId?: string }).connectionId;
@@ -2396,23 +2488,32 @@ export function App() {
       flow = {
         ...flow,
         nodes: flow.nodes.map((n) => {
-          if (n.type !== "dbQuery" && n.type !== "insert" && n.type !== "executeSql") return n;
+          if (
+            n.type !== "dbQuery" &&
+            n.type !== "dbTable" &&
+            n.type !== "insert" &&
+            n.type !== "executeSql"
+          ) {
+            return n;
+          }
           const currentConnectionId = n.data.connectionId;
           const meta = connectionsMeta!.find((m) => m.connectionId === currentConnectionId);
           const mapped = meta ? byConnectionName.get(meta.name) : undefined;
           if (!mapped || mapped === currentConnectionId) return n;
           return n.type === "dbQuery"
             ? { ...n, data: { connectionId: mapped, query: n.data.query } }
-            : n.type === "insert"
-              ? {
-                  ...n,
-                  data: {
-                    connectionId: mapped,
-                    table: n.data.table,
-                    ...(n.data.columns ? { columns: n.data.columns } : {}),
-                  },
-                }
-              : { ...n, data: { connectionId: mapped, sql: n.data.sql } };
+            : n.type === "dbTable"
+              ? { ...n, data: { ...n.data, connectionId: mapped } }
+              : n.type === "insert"
+                ? {
+                    ...n,
+                    data: {
+                      connectionId: mapped,
+                      table: n.data.table,
+                      ...(n.data.columns ? { columns: n.data.columns } : {}),
+                    },
+                  }
+                : { ...n, data: { connectionId: mapped, sql: n.data.sql } };
         }),
       };
     }
@@ -2508,6 +2609,8 @@ export function App() {
     setResultsTab("preview");
     const runFlow = serializedFlow;
     const runKey = currentRunKey;
+    const runNodes = nodesRef.current;
+    const runEdges = edgesRef.current;
     try {
       const result = await runFlowRequest(
         project.id,
@@ -2519,6 +2622,12 @@ export function App() {
       setLastRun(result);
       setLastRunKey(runKey);
       setRunError(null);
+      for (const [resultNodeId, schema] of Object.entries(result.nodeSchemas)) {
+        schemaCacheRef.current.set(resultNodeId, {
+          signature: nodeSchemaSignature(resultNodeId, runNodes, runEdges),
+          schema,
+        });
+      }
       const signals = result.signals ?? {};
       const signalFor = (
         sourceId: string,
@@ -3178,6 +3287,7 @@ export function App() {
                                           ? "Upload an Excel (.xlsx) file in Sources first."
                                           : null
                                         : (kind === "dbQuery" ||
+                                              kind === "dbTable" ||
                                               kind === "insert" ||
                                               kind === "executeSql") &&
                                             connections.length === 0
@@ -3307,6 +3417,7 @@ export function App() {
               connections={connections}
               parameters={parameters}
               columnNames={inputColumnsFor(selectedNode.id)}
+              rightColumnNames={rightInputColumnsFor(selectedNode.id)}
               inputSchema={inputSchemaFor(selectedNode.id)}
               onApply={applyNodeData}
               onDescriptionChange={setNodeDescription}
