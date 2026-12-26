@@ -645,6 +645,13 @@ function validateFlowInternal(
       }
     }
 
+    if (node.type === "columnPick") {
+      const dup = duplicates(node.data.columns);
+      if (dup) {
+        throw new FlowError(400, `Column Pick node "${node.id}" repeats column "${dup}".`, node.id);
+      }
+    }
+
     if (node.type === "insert" && node.data.columns) {
       const dup = duplicates(node.data.columns.map((c) => c.target));
       if (dup) {

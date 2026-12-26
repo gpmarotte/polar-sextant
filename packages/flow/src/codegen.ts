@@ -1016,6 +1016,13 @@ function tsFlowBody(
             .join(", ")});`,
         );
         break;
+      case "columnPick":
+        body.push(
+          `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.select([${node.data.columns
+            .map((name) => `pl.col(${JSON.stringify(name)})`)
+            .join(", ")}]);`,
+        );
+        break;
       case "withColumn":
         body.push(
           `const ${v} = ${input ?? "pl.DataFrame({}).lazy()"}.withColumns(${node.data.columns.map(tsDerived).join(", ")});`,
@@ -1631,6 +1638,13 @@ function pyFlowBody(
           `${v} = ${input ?? "pl.DataFrame()"}.select(${node.data.columns
             .map((c) => (c.alias ? `pl.col(${JSON.stringify(c.name)}).alias(${JSON.stringify(c.alias)})` : `pl.col(${JSON.stringify(c.name)})`))
             .join(", ")})`,
+        );
+        break;
+      case "columnPick":
+        body.push(
+          `${v} = ${input ?? "pl.DataFrame()"}.select([${node.data.columns
+            .map((name) => `pl.col(${JSON.stringify(name)})`)
+            .join(", ")}])`,
         );
         break;
       case "withColumn":

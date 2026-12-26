@@ -5,6 +5,7 @@ import {
   Alert,
   Autocomplete,
   Button,
+  Checkbox,
   Divider,
   Group,
   Loader,
@@ -944,6 +945,90 @@ function IfForm({
   );
 }
 
+function ColumnPickForm({
+  initial,
+  columnNames,
+  onApply,
+}: {
+  initial: DataOf<"columnPick">;
+  columnNames: string[];
+  onApply: (data: Record<string, unknown>) => void;
+}) {
+  const [columns, setColumns] = useAutoAppliedState<string[]>(
+    initial.columns ?? [],
+    (next) => ({ columns: next }),
+    onApply,
+  );
+  const options = [...new Set([...columnNames, ...columns])];
+  const selected = new Set(columns);
+  const allSelected = options.length > 0 && options.every((name) => selected.has(name));
+  const toggleColumn = (name: string, checked: boolean) => {
+    const next = new Set(selected);
+    if (checked) next.add(name);
+    else next.delete(name);
+    setColumns(options.filter((option) => next.has(option)));
+  };
+  return (
+    <Stack gap="xs">
+      <Group justify="space-between" align="center" wrap="nowrap">
+        <Text size="sm" fw={600}>
+          Columns to keep
+        </Text>
+        <Group gap={4} wrap="nowrap">
+          <Button
+            size="xs"
+            variant="subtle"
+            disabled={options.length === 0 || allSelected}
+            onClick={() => setColumns(options)}
+          >
+            Select all
+          </Button>
+          <Button
+            size="xs"
+            variant="subtle"
+            disabled={columns.length === 0}
+            onClick={() => setColumns([])}
+          >
+            Clear all
+          </Button>
+        </Group>
+      </Group>
+      <Text size="xs" c="dimmed">
+        Check the columns to keep from the main input table. No selection returns an empty
+        dataframe.
+      </Text>
+      {options.length === 0 ? (
+        <Text size="xs" c="dimmed">
+          Connect an input table and preview it upstream to populate the column list.
+        </Text>
+      ) : (
+        <div
+          role="group"
+          aria-label="Columns to keep"
+          style={{
+            maxHeight: 240,
+            overflowY: "auto",
+            border: "1px solid var(--mantine-color-default-border)",
+            borderRadius: "var(--mantine-radius-sm)",
+            padding: "6px 8px",
+          }}
+        >
+          <Stack gap={4}>
+            {options.map((name) => (
+              <Checkbox
+                key={name}
+                label={name}
+                checked={selected.has(name)}
+                onChange={(event) => toggleColumn(name, event.currentTarget.checked)}
+              />
+            ))}
+          </Stack>
+        </div>
+      )}
+    </Stack>
+  );
+}
+
 function SelectForm({
   initial,
   columnNames,
@@ -1710,7 +1795,6 @@ function JoinForm({
               aria-label={`Main key column ${i + 1}`}
               placeholder="Select column"
               searchable
-              clearable
               data={leftOptions}
               value={pair.left || null}
               onChange={(v) => patchPair(i, { left: v ?? "" })}
@@ -1724,7 +1808,6 @@ function JoinForm({
               aria-label={`Right key column ${i + 1}`}
               placeholder="Select column"
               searchable
-              clearable
               data={rightOptions}
               value={pair.right || null}
               onChange={(v) => patchPair(i, { right: v ?? "" })}
@@ -3664,6 +3747,13 @@ export function NodeInspector({
       )}
       {kind === "select" && (
         <SelectForm initial={flowData as DataOf<"select">} columnNames={columnNames} onApply={apply} />
+      )}
+      {kind === "columnPick" && (
+        <ColumnPickForm
+          initial={flowData as DataOf<"columnPick">}
+          columnNames={columnNames}
+          onApply={apply}
+        />
       )}
       {kind === "withColumn" && (
         <WithColumnForm initial={flowData as DataOf<"withColumn">} columnNames={columnNames} onApply={apply} />

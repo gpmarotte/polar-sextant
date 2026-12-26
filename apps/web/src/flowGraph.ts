@@ -102,6 +102,7 @@ export const KIND_META: Record<FlowNodeKind, { label: string; color: string }> =
   filter: { label: "Filter Rows", color: "violet" },
   columnFilter: { label: "Filter Columns", color: "violet" },
   select: { label: "Select", color: "violet" },
+  columnPick: { label: "Column Pick", color: "violet" },
   withColumn: { label: "With column", color: "violet" },
   sort: { label: "Sort", color: "violet" },
   groupBy: { label: "Group by", color: "violet" },
@@ -205,6 +206,8 @@ export function defaultFlowData(
       } satisfies DataOf<"columnFilter">;
     case "select":
       return { columns: [{ name: firstCol }] } satisfies DataOf<"select">;
+    case "columnPick":
+      return { columns: [] } satisfies DataOf<"columnPick">;
     case "withColumn":
       return {
         columns: [
@@ -407,6 +410,8 @@ export function summarizeFlowData(
       const columns = (data as DataOf<"select">).columns ?? [];
       return columns.map((c) => (c.alias ? `${c.name} → ${c.alias}` : c.name)).join(", ");
     }
+    case "columnPick":
+      return ((data as DataOf<"columnPick">).columns ?? []).join(", ");
     case "withColumn": {
       const columns = (data as DataOf<"withColumn">).columns ?? [];
       return columns.map((c) => `${c.alias} = ${exprText(c.expr)}`).join(", ");

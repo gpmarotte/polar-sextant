@@ -68,6 +68,7 @@ export const FLOW_NODE_KINDS = [
   "filter",
   "columnFilter",
   "select",
+  "columnPick",
   "withColumn",
   "sort",
   "groupBy",
@@ -120,6 +121,7 @@ export const PORTS: Record<FlowNodeKind, { inputs: PortDef[]; outputs: PortDef[]
   filter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   columnFilter: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   select: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
+  columnPick: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   withColumn: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   sort: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
   groupBy: { inputs: [voidIn, tableIn("main")], outputs: [voidOut, tableOut("out")] },
@@ -600,6 +602,12 @@ export const ColumnFilterDataSchema = z.object({
 });
 export type ColumnFilterData = z.infer<typeof ColumnFilterDataSchema>;
 
+export const ColumnPickDataSchema = z.object({
+  /** Columns to keep from the main input, in output order. */
+  columns: z.array(id),
+});
+export type ColumnPickData = z.infer<typeof ColumnPickDataSchema>;
+
 const SelectColumnSchema = z.object({
   name: id,
   alias: id.optional(),
@@ -907,6 +915,11 @@ export const FlowNodeSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     ...nodeBase,
+    type: z.literal("columnPick"),
+    data: ColumnPickDataSchema,
+  }),
+  z.object({
+    ...nodeBase,
     type: z.literal("withColumn"),
     data: z.object({ columns: z.array(DerivedColumnSchema).min(1) }),
   }),
@@ -1031,6 +1044,7 @@ export type DbTableNode = Extract<FlowNode, { type: "dbTable" }>;
 export type FilterNode = Extract<FlowNode, { type: "filter" }>;
 export type ColumnFilterNode = Extract<FlowNode, { type: "columnFilter" }>;
 export type SelectNode = Extract<FlowNode, { type: "select" }>;
+export type ColumnPickNode = Extract<FlowNode, { type: "columnPick" }>;
 export type WithColumnNode = Extract<FlowNode, { type: "withColumn" }>;
 export type SortNode = Extract<FlowNode, { type: "sort" }>;
 export type GroupByNode = Extract<FlowNode, { type: "groupBy" }>;

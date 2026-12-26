@@ -728,6 +728,12 @@ async function buildFrames(
               ),
             ]);
             break;
+          case "columnPick":
+            produced.push([
+              "out",
+              mainInput().select(node.data.columns.map((name) => pl.col(name))),
+            ]);
+            break;
           case "withColumn":
             produced.push([
               "out",

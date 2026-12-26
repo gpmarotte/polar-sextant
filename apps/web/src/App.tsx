@@ -91,6 +91,7 @@ import {
   IconSql,
   IconSum,
   IconTable,
+  IconTableColumn,
   IconTrash,
   IconX,
 } from "@tabler/icons-react";
@@ -173,6 +174,7 @@ const PALETTE_CATEGORIES: { id: string; label: string; kinds: FlowNodeKind[] }[]
       "columnFilter",
       "split",
       "select",
+      "columnPick",
       "withColumn",
       "sort",
       "groupBy",
@@ -225,6 +227,7 @@ const KIND_ICONS: Record<FlowNodeKind, TablerIcon> = {
   filter: IconFilter,
   columnFilter: IconColumns2,
   select: IconColumns3,
+  columnPick: IconTableColumn,
   withColumn: IconColumnInsertRight,
   sort: IconArrowsSort,
   groupBy: IconSum,
@@ -1174,6 +1177,13 @@ export function App() {
           if (!merged.has(column.name)) merged.set(column.name, column);
         }
         return [...merged.values()];
+      }
+      if (node.data.kind === "columnPick") {
+        const picked = (node.data.flowData as { columns?: string[] }).columns ?? [];
+        const byName = new Map(base.map((column) => [column.name, column]));
+        return picked
+          .map((name) => byName.get(name))
+          .filter((column): column is ColumnSchema => Boolean(column));
       }
       return base;
     },
